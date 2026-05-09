@@ -6,7 +6,6 @@ from openai import AsyncOpenAI
 
 from app.config import get_settings
 from app.llm.base import LLMMessage, LLMProvider, LLMResponse, extract_json_object
-from app.llm.usage_tracker import record as _record_usage
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +68,6 @@ class SambanovaProvider(LLMProvider):
                 "completion_tokens": response.usage.completion_tokens,
             }
 
-        _record_usage(usage, self._model_name)
         return LLMResponse(content=content, usage=usage)
 
     async def stream(
