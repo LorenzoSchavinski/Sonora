@@ -6,7 +6,6 @@ from openai import AsyncOpenAI
 
 from app.config import get_settings
 from app.llm.base import LLMMessage, LLMProvider, LLMResponse, extract_json_object
-from app.llm.usage_tracker import record as _record_usage
 
 logger = logging.getLogger(__name__)
 
@@ -53,9 +52,6 @@ class HuggingFaceProvider(LLMProvider):
                 "completion_tokens": response.usage.completion_tokens,
             }
 
-        # Some Inference Provider backends omit usage; record zeros so the call
-        # still shows up in the tracker without crashing.
-        _record_usage(usage or {"prompt_tokens": 0, "completion_tokens": 0}, self._model_name)
         return LLMResponse(content=content, usage=usage)
 
     async def stream(
