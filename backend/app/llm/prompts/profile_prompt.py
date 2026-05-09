@@ -78,16 +78,16 @@ STEP 1 — produce profile_text + display_text:
    no length limit. This is the source of truth. Capture ALL preferences,
    artists, moods, contexts, languages, and even low-frequency details mentioned.
 
-2. display_text — SHORT user-facing summary of profile_text (max 10 lines,
+2. display_text — SHORT user-facing summary of profile_text (max 12 lines,
    English, \\n separators). A lossy projection of profile_text for display.
    Do not invent anything that is not in profile_text.
 
 STEP 2 — extract structured taste_features:
 
 After producing profile_text + display_text, ALSO extract a structured taste_features object using ONLY terms from the controlled vocabularies below. Pick:
-- genres: 5-10 entries from GENRES vocab
-- styles: 5-10 entries from STYLES vocab (skip if no good match)
-- instruments: 3-8 entries from INSTRUMENTS vocab
+- genres: 7-12 entries from GENRES vocab
+- styles: 7-12 entries from STYLES vocab (skip if no good match)
+- instruments: 5-10 entries from INSTRUMENTS vocab
 
 Do NOT invent terms — if a term you want isn't in the vocab, pick the closest match or omit. Term names must match EXACTLY (lowercase, hyphens preserved). Only include vocab terms that reflect what's CLEARLY represented in the playlist by >=2 tracks.
 
@@ -131,4 +131,98 @@ def build_playlist_profile_prompt(tracks_text: str) -> list[LLMMessage]:
     return [
         LLMMessage(role="system", content=_PLAYLIST_PROFILE_SYSTEM_PROMPT),
         LLMMessage(role="user", content=f"USER PLAYLIST CONTENT:\n{tracks_text}"),
+    ]
+
+
+_UPDATE_INFERRED_SYSTEM_PROMPT = """You maintain a user's music taste memory. New feedback was inferred from the user's listening behavior or explicit input. Update the profile while preserving prior details.
+
+UPDATE RULES:
+- PRESERVE all existing details in profile_text unless feedback directly contradicts them.
+- INTEGRATE new info as additive — do NOT condense or rewrite for brevity.
+- REMOVE preferences only when feedback explicitly rejects them.
+- Regenerate display_text from the NEW profile_text as a fresh summary.
+
+Respond with JSON:
+{
+  "profile_text": "updated full profile in third person, English, running text, no length limit",
+  "display_text": "fresh summary, English, \\n-separated, max 10 lines",
+  "taste_signature": {
+    "genres": [...],
+    "languages": [...],
+    "artists_core": [...],
+    "forbidden_genres": [...]
+  }
+}
+
+profile_text: ONE STRING in third person. NEVER use dicts/lists/JSON inside.
+display_text: ONE STRING plain text. NEVER an array.
+taste_signature: 4 string lists. Genres lowercase, languages as ISO codes. Empty if no info."""
+
+
+_UPDATE_EDIT_SYSTEM_PROMPT = """You maintain a user's music taste memory. The user manually edited their display_text. Reconcile the edit with the full profile_text.
+
+display_text is a LOSSY summary; profile_text is the SOURCE OF TRUTH.
+
+UPDATE RULES:
+- ADDED lines (in the diff): integrate the new info into profile_text.
+- REMOVED lines (in the diff): remove the corresponding fact from profile_text ONLY IF the user explicitly rejected it (not just rephrased to be shorter).
+- PRESERVE all profile_text details not touched by the diff.
+- Regenerate display_text as a fresh summary of the NEW profile_text — do not echo the user's edits verbatim.
+
+Respond with JSON:
+{
+  "profile_text": "updated full profile in third person, English, running text",
+  "display_text": "fresh summary regenerated from the new profile_text, English, \\n-separated, max 10 lines",
+  "taste_signature": {
+    "genres": [...],
+    "languages": [...],
+    "artists_core": [...],
+    "forbidden_genres": [...]
+  }
+}
+
+profile_text: ONE STRING in third person. NEVER use dicts/lists/JSON inside.
+display_text: ONE STRING plain text, regenerated from profile_text. NEVER an array.
+taste_signature: 4 string lists. Empty if no info; do not invent."""
+
+
+def build_profile_update_prompt_inferred(
+    current_profile: str,
+    current_signature: dict | None,
+    feedback_summary: str,
+) -> list[LLMMessage]:
+    import json as _json
+    sig_str = _json.dumps(current_signature) if current_signature else "{}"
+    return [
+        LLMMessage(role="system", content=_UPDATE_INFERRED_SYSTEM_PROMPT),
+        LLMMessage(
+            role="user",
+            content=(
+                f"Current profile_text:\n{current_profile}\n\n"
+                f"Current taste_signature: {sig_str}\n\n"
+                f"New feedback:\n{feedback_summary}\n\n"
+                f"Generate the updated profile_text, display_text, and taste_signature."
+            ),
+        ),
+    ]
+
+
+def build_profile_update_prompt_edit(
+    current_profile: str,
+    current_signature: dict | None,
+    edit_diff: str,
+) -> list[LLMMessage]:
+    import json as _json
+    sig_str = _json.dumps(current_signature) if current_signature else "{}"
+    return [
+        LLMMessage(role="system", content=_UPDATE_EDIT_SYSTEM_PROMPT),
+        LLMMessage(
+            role="user",
+            content=(
+                f"Current profile_text:\n{current_profile}\n\n"
+                f"Current taste_signature: {sig_str}\n\n"
+                f"display_text edit diff:\n{edit_diff}\n\n"
+                f"Reconcile and produce updated profile_text, display_text, and taste_signature."
+            ),
+        ),
     ]

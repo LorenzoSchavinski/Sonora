@@ -7,6 +7,10 @@ class Settings(BaseSettings):
     APP_NAME: str = "Sonora"
     DEBUG: bool = True
 
+    # Persistence
+    DATABASE_URL: str = "sqlite+aiosqlite:///./backend/sonora.db"
+    SESSION_COOKIE_NAME: str = "sonora_session"
+
     # LLM
     LLM_PROVIDER: str = "sambanova"  # "sambanova" | "nvidia" | "huggingface"
     NVIDIA_API_KEY: str = ""
