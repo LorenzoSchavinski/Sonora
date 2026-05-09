@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sonora — Meu Perfil</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="brand">
+      <h1>Sonora</h1>
+      <p class="tagline">Meu Perfil</p>
+    </header>
+
+    <p><a href="/" style="color:var(--muted);text-decoration:none;">&larr; Voltar</a></p>
+
+    <section id="loading" class="output">
+      <p style="color:var(--muted);">Carregando...</p>
+    </section>
+
+    <section id="empty" class="output" hidden>
+      <p>Voce ainda nao gerou um perfil. <a href="/" style="color:var(--accent);">Gerar agora</a>.</p>
+    </section>
+
+    <section id="view" class="output" hidden>
+      <h2>Resumo</h2>
+      <pre id="display"></pre>
+      <button id="edit-btn" class="primary" type="button" style="margin-top:16px;">Editar</button>
+    </section>
+
+    <section id="edit" class="output" hidden>
+      <h2>Editar resumo</h2>
+      <textarea id="edit-text" rows="12"></textarea>
+      <div style="margin-top:16px;display:flex;gap:8px;">
+        <button id="save-btn" class="primary" type="button">Salvar</button>
+        <button id="cancel-btn" class="pill" type="button">Cancelar</button>
+      </div>
+      <p id="saving" style="color:var(--muted);margin-top:12px;" hidden>Atualizando perfil...</p>
+    </section>
+
+    <div id="error" class="error" hidden></div>
+  </main>
+
+  <script>
+    const loadingEl = document.getElementById('loading');
+    const emptyEl = document.getElementById('empty');
+    const viewEl = document.getElementById('view');
+    const editEl = document.getElementById('edit');
+    const displayEl = document.getElementById('display');
+    const editText = document.getElementById('edit-text');
+    const editBtn = document.getElementById('edit-btn');
+    const saveBtn = document.getElementById('save-btn');
+    const cancelBtn = document.getElementById('cancel-btn');
+    const savingEl = document.getElementById('saving');
+    const errorEl = document.getElementById('error');
+
+    let currentDisplay = '';
+
+    function showError(msg) {
+      errorEl.textContent = msg;
+      errorEl.hidden = false;
+    }
+
+    function clearError() {
+      errorEl.hidden = true;
+    }
+
+    function render(displayText) {
+      currentDisplay = displayText || '';
+      displayEl.textContent = currentDisplay;
+      loadingEl.hidden = true;
+      emptyEl.hidden = true;
+      editEl.hidden = true;
+      viewEl.hidden = false;
+    }
+
+    async function load() {
+      try {
+        const res = await fetch('/api/profile/me');
+        if (res.status === 404) {
+          loadingEl.hidden = true;
+          emptyEl.hidden = false;
+          return;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        render(data.display_text);
+      } catch (e) {
+        loadingEl.hidden = true;
+        showError(e.message);
+      }
+    }
+
+    editBtn.addEventListener('click', () => {
+      clearError();
+      editText.value = currentDisplay;
+      viewEl.hidden = true;
+      editEl.hidden = false;
+    });
+
+    cancelBtn.addEventListener('click', () => {
+      clearError();
+      editEl.hidden = true;
+      viewEl.hidden = false;
+    });
+
+    saveBtn.addEventListener('click', async () => {
+      clearError();
+      const newText = editText.value.trim();
+      if (!newText) {
+        showError('Resumo nao pode ficar vazio.');
+        return;
+      }
+      saveBtn.disabled = true;
+      cancelBtn.disabled = true;
+      savingEl.hidden = false;
+      try {
+        const res = await fetch('/api/profile/edit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ display_text: newText }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || `HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        render(data.display_text);
+      } catch (e) {
+        showError(e.message);
+      } finally {
+        saveBtn.disabled = false;
+        cancelBtn.disabled = false;
+        savingEl.hidden = true;
+      }
+    });
+
+    load();
+  </script>
+</body>
+</html>
