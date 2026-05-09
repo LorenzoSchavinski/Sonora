@@ -1,0 +1,56 @@
+from pydantic_settings import BaseSettings
+from functools import lru_cache
+
+
+class Settings(BaseSettings):
+    # App
+    APP_NAME: str = "Sonora"
+    DEBUG: bool = True
+
+    # LLM
+    LLM_PROVIDER: str = "sambanova"  # "sambanova" | "nvidia" | "huggingface"
+    NVIDIA_API_KEY: str = ""
+    NVIDIA_MODEL: str = "minimaxai/minimax-m2.7"
+    HUGGINGFACE_API_KEY: str | None = None
+    HUGGINGFACE_MODEL: str = "deepseek-ai/DeepSeek-V3.2-Exp:novita"
+    SAMBANOVA_API_KEY: str | None = None
+    # Default chat model for SambaNova (used by everything except profile gen).
+    SAMBANOVA_MODEL: str = "gpt-oss-120b"
+    # Profile-generation-only model (initial profile from taste description or
+    # imported playlist). Other LLM calls use SAMBANOVA_MODEL.
+    SAMBANOVA_PROFILE_MODEL: str = "DeepSeek-V3.2"
+    # "low" | "medium" | "high". Applied only to gpt-oss-* models.
+    SAMBANOVA_REASONING_EFFORT: str = "low"
+
+    # Catalog
+    CATALOG_PROVIDERS: str = "itunes,youtube"  # comma-separated: itunes, spotify, youtube
+    SPOTIFY_CLIENT_ID: str = ""
+    SPOTIFY_CLIENT_SECRET: str = ""
+    YOUTUBE_API_KEY: str = ""  # 
+    YTMUSIC_OAUTH_FILE: str = ""  #
+
+    # Last.fm enrich
+    LASTFM_API_KEY: str = ""
+
+    # MusicBrainz (local DB enricher; primary source for genres/tags/release-date)
+    MUSICBRAINZ_DB_URL: str = "postgresql://musicbrainz:musicbrainz@localhost:5432/musicbrainz_db"
+    MUSICBRAINZ_ENABLED: bool = True
+    MUSICBRAINZ_POOL_MIN: int = 1
+    MUSICBRAINZ_POOL_MAX: int = 5
+    MUSICBRAINZ_QUERY_TIMEOUT: float = 15.0
+    MUSICBRAINZ_USER_AGENT: str = "Sonora/0.1 (lorenzoeulalio@gmail.com)"
+    # Auto-start the musicbrainz-docker stack on backend startup (best-effort).
+    MUSICBRAINZ_AUTOSTART: bool = True
+    # Override path to the cloned musicbrainz-docker repository (must contain
+    # docker-compose.yml + compose/publishing-db-port.yml).
+    MUSICBRAINZ_DOCKER_REPO: str = ""
+
+    model_config = {
+        "env_file": ".env",
+        "env_file_encoding": "utf-8",
+    }
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
