@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sonora — Profile Generator</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="brand">
+      <h1>Sonora</h1>
+      <p class="tagline">Profile Generator</p>
+    </header>
+
+    <section class="modes" role="tablist" aria-label="Input mode">
+      <button class="pill active" data-mode="text" type="button">Texto</button>
+      <button class="pill" data-mode="playlist" type="button">Playlist URL</button>
+    </section>
+
+    <section class="input-area">
+      <textarea id="text-input"
+                placeholder="Descreva seu gosto musical em uma ou duas frases..."
+                rows="6"></textarea>
+      <input id="url-input"
+             type="url"
+             placeholder="https://open.spotify.com/playlist/... ou https://music.youtube.com/playlist?list=..."
+             hidden />
+    </section>
+
+    <button id="submit" class="primary" type="button">Gerar perfil</button>
+
+    <div id="error" class="error" hidden></div>
+
+    <section class="output" hidden>
+      <h2>Perfil</h2>
+      <pre id="result"></pre>
+    </section>
+  </main>
+
+  <script>
+    const pills = document.querySelectorAll('.pill');
+    const textInput = document.getElementById('text-input');
+    const urlInput = document.getElementById('url-input');
+    const submit = document.getElementById('submit');
+    const errorBox = document.getElementById('error');
+    const output = document.querySelector('.output');
+    const result = document.getElementById('result');
+    let mode = 'text';
+
+    pills.forEach(p => {
+      p.addEventListener('click', () => {
+        pills.forEach(x => x.classList.remove('active'));
+        p.classList.add('active');
+        mode = p.dataset.mode;
+        if (mode === 'text') {
+          textInput.hidden = false;
+          urlInput.hidden = true;
+        } else {
+          textInput.hidden = true;
+          urlInput.hidden = false;
+        }
+      });
+    });
+
+    submit.addEventListener('click', async () => {
+      errorBox.hidden = true;
+      output.hidden = true;
+
+      const endpoint = mode === 'text'
+        ? '/api/profile/generate-from-text'
+        : '/api/profile/generate-from-playlist';
+      const body = mode === 'text'
+        ? { description: textInput.value.trim() }
+        : { url: urlInput.value.trim() };
+
+      const value = mode === 'text' ? body.description : body.url;
+      if (!value) {
+        showError(mode === 'text' ? 'Digite uma descricao.' : 'Cole uma URL de playlist.');
+        return;
+      }
+
+      submit.disabled = true;
+      submit.textContent = 'Gerando...';
+
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || `HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        result.textContent = JSON.stringify(data, null, 2);
+        output.hidden = false;
+      } catch (e) {
+        showError(e.message);
+      } finally {
+        submit.disabled = false;
+        submit.textContent = 'Gerar perfil';
+      }
+    });
+
+    function showError(msg) {
+      errorBox.textContent = msg;
+      errorBox.hidden = false;
+    }
+  </script>
+</body>
+</html>
