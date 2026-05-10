@@ -3,6 +3,8 @@ import logging
 import re
 from collections import Counter
 
+from app.catalog import lastfm_lookup, mb_lookup
+
 logger = logging.getLogger(__name__)
 
 
@@ -165,7 +167,7 @@ def _extract_artist_from_title(title: str) -> tuple[str, str] | None:
 
 def _is_primarily_cjk(text: str) -> bool:
     """Check if text is primarily CJK characters (Japanese/Chinese/Korean).
-    Used to distinguish song titles in Japanese from artist names in Latin."""
+    Used to distinguish song titles in Japanese/Chinese/Korean from artist names in Latin."""
     if not text:
         return False
     cjk_count = 0
@@ -230,16 +232,67 @@ def _preprocess_youtube_tracks(tracks: list[dict]) -> list[dict]:
     return processed
 
 
+async def _enrich_one(track: dict) -> dict:
+    """Try MB first, fall back to Last.fm. Mutates `track` in place when a hit
+    actually contains genre/tag signal."""
+    mb_data = await mb_lookup.lookup_track(track["title"], track["artist"])
+    if mb_data and (mb_data.get("genres") or mb_data.get("tags")):
+        track["genres"] = mb_data.get("genres") or []
+        track["tags"] = mb_data.get("tags") or []
+        track["country"] = mb_data.get("country")
+        track["instruments"] = mb_data.get("instruments") or []
+        track["source"] = "mb"
+        return track
+    lfm_data = await lastfm_lookup.lookup_track(track["title"], track["artist"])
+    if lfm_data and lfm_data.get("tags"):
+        track["tags"] = lfm_data.get("tags") or []
+        track["source"] = "lastfm"
+    return track
+
+
+async def _enrich_tracks(tracks: list[dict]) -> list[dict]:
+    """Best-effort enrichment for each track. Tracks without a match pass
+    through unchanged. Concurrency capped to stay under Last.fm's 5 req/s."""
+    sem = asyncio.Semaphore(8)
+
+    async def _bounded(t: dict) -> dict:
+        async with sem:
+            return await _enrich_one(t)
+
+    return await asyncio.gather(*[_bounded(t) for t in tracks])
+
+
 async def extract_tracks_from_playlist(url: str) -> list[dict]:
-    """Extract tracks from a playlist URL. Returns list of {title, artist}."""
+    """Extract + enrich tracks from a playlist URL. Returns list of dicts with
+    at least {title, artist}; enriched tracks may also carry genres / tags /
+    country / instruments."""
     source = _detect_source(url)
     if source == "spotify":
-        return await _fetch_spotify_tracks(url)
+        tracks = await _fetch_spotify_tracks(url)
     elif source == "youtube":
         raw = await _fetch_youtube_tracks(url)
-        return _preprocess_youtube_tracks(raw)
+        tracks = _preprocess_youtube_tracks(raw)
     else:
         raise ValueError("URL nao reconhecida. Use link de playlist publica do Spotify ou YouTube Music.")
+    return await _enrich_tracks(tracks)
+
+
+def _format_enrichment(t: dict) -> str:
+    """Render the optional enrichment sections appended to a track line."""
+    parts: list[str] = []
+    genres = t.get("genres") or []
+    if genres:
+        parts.append(f"[genres: {', '.join(genres[:4])}]")
+    tags = t.get("tags") or []
+    if tags:
+        parts.append(f"[tags: {', '.join(tags[:3])}]")
+    country = t.get("country")
+    if country:
+        parts.append(f"[country: {country}]")
+    instruments = t.get("instruments") or []
+    if instruments:
+        parts.append(f"[instruments: {', '.join(instruments[:3])}]")
+    return (" " + " ".join(parts)) if parts else ""
 
 
 def format_tracks_for_prompt(tracks: list[dict]) -> str:
@@ -252,9 +305,10 @@ def format_tracks_for_prompt(tracks: list[dict]) -> str:
         key = f"{t['title']}|{t['artist']}"
         if key not in seen:
             seen.add(key)
-            line = f"- {t['title']} — {t['artist']}"
+            line = f'- "{t["title"]}" — {t["artist"]}'
             if t.get("album"):
                 line += f" [{t['album']}]"
+            line += _format_enrichment(t)
             lines.append(line)
 
     top_artists = artist_counts.most_common(15)

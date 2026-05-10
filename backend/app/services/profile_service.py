@@ -65,8 +65,7 @@ async def update_from_edit(
 ) -> UserProfile | None:
     """User edited display_text. Diff with old, ask LLM to reconcile profile_text + signature.
 
-    Per design: LLM regenerates display_text fresh from updated profile_text. The user's
-    edit is treated as input signal, not as final state. taste_features is left stale —
+    LLM regenerates display_text fresh from updated profile_text.
     Sonora doesn't consume it.
     """
     profile = await get_profile(db, session_id)
