@@ -35,6 +35,7 @@ class Settings(BaseSettings):
 
     # Last.fm enrich
     LASTFM_API_KEY: str = ""
+    DISCOGS_TOKEN: str = ""
 
     # MusicBrainz (local DB enricher; primary source for genres/tags/release-date)
     MUSICBRAINZ_DB_URL: str = "postgresql://musicbrainz:musicbrainz@localhost:5432/musicbrainz_db"
