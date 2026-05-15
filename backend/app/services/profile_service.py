@@ -41,14 +41,12 @@ async def save_profile(
 ) -> UserProfile:
     """Insert or update profile for the session from an LLM-generated dict."""
     profile = await get_profile(db, session_id)
-    sig = data.get("taste_signature", {})
     features = data.get("taste_features", {})
     if profile is None:
         profile = UserProfile(session_id=session_id)
         db.add(profile)
     profile.profile_text = data.get("profile_text", "")
     profile.display_text = data.get("display_text", "")
-    profile.taste_signature = json.dumps(sig) if isinstance(sig, dict) else (sig or "{}")
     profile.taste_features = (
         json.dumps(features) if isinstance(features, dict) else (features or "{}")
     )
@@ -63,7 +61,7 @@ async def update_from_edit(
     session_id: str,
     edited_display: str,
 ) -> UserProfile | None:
-    """User edited display_text. Diff with old, ask LLM to reconcile profile_text + signature.
+    """User edited display_text. Diff with old, ask LLM to reconcile profile_text + features.
 
     LLM regenerates display_text fresh from updated profile_text.
     Sonora doesn't consume it.
@@ -75,11 +73,11 @@ async def update_from_edit(
     old_display = profile.display_text or ""
     edit_diff = _diff_display_text(old_display, edited_display)
 
-    sig_dict = json.loads(profile.taste_signature) if profile.taste_signature else {}
+    features_dict = json.loads(profile.taste_features) if profile.taste_features else {}
 
     messages = build_profile_update_prompt_edit(
         profile.profile_text,
-        sig_dict,
+        features_dict,
         edit_diff,
     )
 
@@ -88,7 +86,7 @@ async def update_from_edit(
         data = await llm.generate_json(messages, temperature=0.4)
     except Exception as e:
         logger.warning(f"Update LLM failed: {e}")
-        # Fallback: keep the user's edit, leave profile_text + signature unchanged.
+        # Fallback: keep the user's edit, leave profile_text + features unchanged.
         profile.display_text = edited_display
         await db.commit()
         await db.refresh(profile)
@@ -96,7 +94,7 @@ async def update_from_edit(
 
     new_profile_text = (data.get("profile_text") or "").strip()
     new_display_text = (data.get("display_text") or "").strip()
-    new_signature = data.get("taste_signature")
+    new_features = data.get("taste_features")
 
     if new_profile_text:
         profile.profile_text = new_profile_text
@@ -104,8 +102,8 @@ async def update_from_edit(
         profile.display_text = new_display_text  # LLM-regenerated, not the user's raw edit
     else:
         profile.display_text = edited_display
-    if isinstance(new_signature, dict):
-        profile.taste_signature = json.dumps(new_signature)
+    if isinstance(new_features, dict):
+        profile.taste_features = json.dumps(new_features)
 
     profile.profile_version = (profile.profile_version or 0) + 1
     await db.commit()

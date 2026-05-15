@@ -31,7 +31,6 @@ def _serialize(profile: UserProfile) -> dict:
     return {
         "profile_text": profile.profile_text,
         "display_text": profile.display_text,
-        "taste_signature": json.loads(profile.taste_signature) if profile.taste_signature else {},
         "taste_features": json.loads(profile.taste_features) if profile.taste_features else {},
         "profile_version": profile.profile_version,
     }
@@ -68,8 +67,8 @@ async def generate_from_text(
         logger.exception("profile generation from text failed")
         raise HTTPException(status_code=400, detail=f"{type(e).__name__}: {e}")
 
-    await profile_service.save_profile(db, session_id, data)
-    return data
+    profile = await profile_service.save_profile(db, session_id, data)
+    return _serialize(profile)
 
 
 @router.post("/generate-from-playlist")
@@ -103,8 +102,8 @@ async def generate_from_playlist(
         logger.exception("profile generation from playlist failed")
         raise HTTPException(status_code=400, detail=f"{type(e).__name__}: {e}")
 
-    await profile_service.save_profile(db, session_id, data)
-    return data
+    profile = await profile_service.save_profile(db, session_id, data)
+    return _serialize(profile)
 
 
 @router.get("/me")

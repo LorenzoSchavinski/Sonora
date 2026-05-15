@@ -4,26 +4,26 @@ from app.llm.prompts.taste_vocab import GENRES_CSV, INSTRUMENTS_CSV, STYLES_CSV
 
 _GENERATION_SYSTEM_PROMPT = f"""Generate a music profile based on the user's description.
 
-STEP 1 — produce profile_text + display_text + taste_signature.
+STEP 1 — produce profile_text + display_text.
 
-There are TWO text fields plus a structured signature:
+There are TWO text fields plus structured taste features:
 
 1. profile_text — FULL internal memory. Third-person, running text in English,
    no length limit. This is the source of truth. Capture ALL preferences,
    artists, moods, contexts, languages, and even low-frequency details mentioned.
 
-2. display_text — SHORT user-facing summary of profile_text (max 10 lines,
+2. display_text — SHORT user-facing summary of profile_text (max 20 lines,
    English, \\n separators). A lossy projection of profile_text for display.
    Do not invent anything that is not in profile_text.
 
-3. taste_signature — structured lists (see schema below).
+3. taste_features — structured recommendation guidance and lists (see schema below).
 
 STEP 2 — extract structured taste_features:
 
-After producing profile_text + display_text, ALSO extract a structured taste_features object using ONLY terms from the controlled vocabularies below. Pick:
-- genres: 5-10 entries from GENRES vocab
-- styles: 5-10 entries from STYLES vocab (skip if no good match)
-- instruments: 3-8 entries from INSTRUMENTS vocab
+After producing profile_text + display_text, ALSO extract a structured taste_features object. For genres, styles, and instruments, use ONLY terms from the controlled vocabularies below. Pick:
+- genres: 5-12 entries from GENRES vocab
+- styles: 0-12 entries from STYLES vocab; do not force uncertain styles
+- instruments: 0-10 entries from INSTRUMENTS vocab; do not force uncertain instruments
 
 CRITICAL: do NOT invent terms. If a term you want isn't in the vocab, pick the closest match or omit. Term names must match EXACTLY (lowercase, hyphens preserved).
 
@@ -39,24 +39,21 @@ INSTRUMENTS vocab:
 Respond with JSON:
 {{
   "profile_text": "detailed profile in third person, English, running text, no length limit",
-  "display_text": "summary of profile_text, English, \\n-separated, max 10 lines",
-  "taste_signature": {{
-    "genres": ["list of general genres in english, lowercase, e.g. metal, jrock, pop, metalcore"],
-    "languages": ["ISO 639-1 codes: ja, en, pt, es, ko, zh, fr, de"],
-    "artists_core": ["names of core artists for the taste, preserve original capitalization"],
-    "forbidden_genres": ["genres the user explicitly said they do NOT like"]
-  }},
+  "display_text": "summary of profile_text, English, \\n-separated, max 20 lines",
   "taste_features": {{
+    "recommendation_brief": "one concise recommender-facing paragraph",
     "genres": ["...", "..."],
     "styles": ["...", "..."],
-    "instruments": ["...", "..."]
+    "instruments": ["...", "..."],
+    "artists_core": ["...", "..."],
+    "languages": ["...", "..."],
+    "avoid": ["...", "..."]
   }}
 }}
 
 profile_text: ONE STRING in third person, in English. NEVER use dicts, lists or JSON inside.
-display_text: ONE STRING of running text, in English, max 10 lines separated by \\n. NEVER an array.
-taste_signature: JSON OBJECT with 4 string lists. Use empty lists if no info. Genres in english, lowercase (e.g. "japanese metalcore", not "Metalcore Japones"). Languages as ISO codes (ja, en, pt). Do not invent what was not said. If the description does not give enough hints, use empty lists.
-taste_features: JSON OBJECT with 3 string lists drawn ONLY from the vocabularies above. Empty lists if no good match."""
+display_text: ONE STRING of running text, in English, max 20 lines separated by \\n. NEVER an array.
+taste_features: JSON OBJECT. recommendation_brief is short guidance for future recommendation LLMs: what to seek, and what to avoid when evidence exists. Genres, styles, and instruments are string lists drawn ONLY from the vocabularies above. artists_core preserves original artist capitalization. Languages use ISO codes (ja, en, pt). avoid contains only explicit rejections. Empty lists if no info or no good match."""
 
 
 _PLAYLIST_PROFILE_SYSTEM_PROMPT = f"""You are a music curator. Analyze the user's playlist to generate a music profile and taste profile. The playlist will be provided in the next message.
@@ -78,16 +75,16 @@ STEP 1 — produce profile_text + display_text:
    no length limit. This is the source of truth. Capture ALL preferences,
    artists, moods, contexts, languages, and even low-frequency details mentioned.
 
-2. display_text — SHORT user-facing summary of profile_text (max 12 lines,
+2. display_text — SHORT user-facing summary of profile_text (max 20 lines,
    English, \\n separators). A lossy projection of profile_text for display.
    Do not invent anything that is not in profile_text.
 
 STEP 2 — extract structured taste_features:
 
-After producing profile_text + display_text, ALSO extract a structured taste_features object using ONLY terms from the controlled vocabularies below. Pick:
-- genres: 7-12 entries from GENRES vocab
-- styles: 7-12 entries from STYLES vocab (skip if no good match)
-- instruments: 5-10 entries from INSTRUMENTS vocab
+After producing profile_text + display_text, ALSO extract a structured taste_features object. For genres, styles, and instruments, use ONLY terms from the controlled vocabularies below. Pick:
+- genres: 5-12 entries from GENRES vocab
+- styles: 0-12 entries from STYLES vocab; do not force uncertain styles
+- instruments: 0-10 entries from INSTRUMENTS vocab; do not force uncertain instruments
 
 Do NOT invent terms — if a term you want isn't in the vocab, pick the closest match or omit. Term names must match EXACTLY (lowercase, hyphens preserved). Only include vocab terms that reflect what's CLEARLY represented in the playlist by >=2 tracks.
 
@@ -106,15 +103,19 @@ Respond with JSON:
   "profile_text": "...",
   "display_text": "...",
   "taste_features": {{
+    "recommendation_brief": "one concise recommender-facing paragraph",
     "genres": ["...", "..."],
     "styles": ["...", "..."],
-    "instruments": ["...", "..."]
+    "instruments": ["...", "..."],
+    "artists_core": ["...", "..."],
+    "languages": ["...", "..."],
+    "avoid": ["...", "..."]
   }}
 }}
 
 profile_text: ONE STRING of running text in third person, in English. NEVER use dicts, lists or JSON inside the value.
 display_text: ONE STRING of plain text, in English. Use \\n to separate categories. NEVER return array/list.
-taste_features: JSON OBJECT with 3 string lists drawn ONLY from the vocabularies above. Empty lists if no good match."""
+taste_features: JSON OBJECT. recommendation_brief is short guidance for future recommendation LLMs: what to seek, and what to avoid when evidence exists. Genres, styles, and instruments are string lists drawn ONLY from the vocabularies above. artists_core preserves original artist capitalization. Languages use ISO codes (ja, en, pt). avoid contains only explicit rejections. Empty lists if no info or no good match."""
 
 
 def build_profile_generation_prompt(taste_description: str) -> list[LLMMessage]:
@@ -141,22 +142,29 @@ UPDATE RULES:
 - INTEGRATE new info as additive — do NOT condense or rewrite for brevity.
 - REMOVE preferences only when feedback explicitly rejects them.
 - Regenerate display_text from the NEW profile_text as a fresh summary.
+- Update taste_features from evidence and preserve still-valid existing information.
+- There are no hard minimums for taste_features lists; use a soft maximum of about 20 items per list.
+- recommendation_brief is short guidance for future recommendation LLMs: what to seek, and what to avoid when evidence exists.
+- avoid contains only explicit rejections.
 
 Respond with JSON:
 {
   "profile_text": "updated full profile in third person, English, running text, no length limit",
-  "display_text": "fresh summary, English, \\n-separated, max 10 lines",
-  "taste_signature": {
+  "display_text": "fresh summary, English, \\n-separated, max 20 lines",
+  "taste_features": {
+    "recommendation_brief": "one concise recommender-facing paragraph",
     "genres": [...],
-    "languages": [...],
+    "styles": [...],
+    "instruments": [...],
     "artists_core": [...],
-    "forbidden_genres": [...]
+    "languages": [...],
+    "avoid": [...]
   }
 }
 
 profile_text: ONE STRING in third person. NEVER use dicts/lists/JSON inside.
 display_text: ONE STRING plain text. NEVER an array.
-taste_signature: 4 string lists. Genres lowercase, languages as ISO codes. Empty if no info."""
+taste_features: JSON OBJECT. Keep string lists evidence-based; preserve existing items that remain true. Languages as ISO codes. Empty lists if no info."""
 
 
 _UPDATE_EDIT_SYSTEM_PROMPT = """You maintain a user's music taste memory. The user manually edited their display_text. Reconcile the edit with the full profile_text.
@@ -168,40 +176,47 @@ UPDATE RULES:
 - REMOVED lines (in the diff): remove the corresponding fact from profile_text ONLY IF the user explicitly rejected it (not just rephrased to be shorter).
 - PRESERVE all profile_text details not touched by the diff.
 - Regenerate display_text as a fresh summary of the NEW profile_text — do not echo the user's edits verbatim.
+- Update taste_features from evidence and preserve still-valid existing information.
+- There are no hard minimums for taste_features lists; use a soft maximum of about 20 items per list.
+- recommendation_brief is short guidance for future recommendation LLMs: what to seek, and what to avoid when evidence exists.
+- avoid contains only explicit rejections.
 
 Respond with JSON:
 {
   "profile_text": "updated full profile in third person, English, running text",
-  "display_text": "fresh summary regenerated from the new profile_text, English, \\n-separated, max 10 lines",
-  "taste_signature": {
+  "display_text": "fresh summary regenerated from the new profile_text, English, \\n-separated, max 20 lines",
+  "taste_features": {
+    "recommendation_brief": "one concise recommender-facing paragraph",
     "genres": [...],
-    "languages": [...],
+    "styles": [...],
+    "instruments": [...],
     "artists_core": [...],
-    "forbidden_genres": [...]
+    "languages": [...],
+    "avoid": [...]
   }
 }
 
 profile_text: ONE STRING in third person. NEVER use dicts/lists/JSON inside.
 display_text: ONE STRING plain text, regenerated from profile_text. NEVER an array.
-taste_signature: 4 string lists. Empty if no info; do not invent."""
+taste_features: JSON OBJECT. Keep string lists evidence-based; preserve existing items that remain true. Languages use ISO codes (ja, en, pt). Empty lists if no info; do not invent."""
 
 
 def build_profile_update_prompt_inferred(
     current_profile: str,
-    current_signature: dict | None,
+    current_features: dict | None,
     feedback_summary: str,
 ) -> list[LLMMessage]:
     import json as _json
-    sig_str = _json.dumps(current_signature) if current_signature else "{}"
+    features_str = _json.dumps(current_features) if current_features else "{}"
     return [
         LLMMessage(role="system", content=_UPDATE_INFERRED_SYSTEM_PROMPT),
         LLMMessage(
             role="user",
             content=(
                 f"Current profile_text:\n{current_profile}\n\n"
-                f"Current taste_signature: {sig_str}\n\n"
+                f"Current taste_features: {features_str}\n\n"
                 f"New feedback:\n{feedback_summary}\n\n"
-                f"Generate the updated profile_text, display_text, and taste_signature."
+                f"Generate the updated profile_text, display_text, and taste_features."
             ),
         ),
     ]
@@ -209,20 +224,20 @@ def build_profile_update_prompt_inferred(
 
 def build_profile_update_prompt_edit(
     current_profile: str,
-    current_signature: dict | None,
+    current_features: dict | None,
     edit_diff: str,
 ) -> list[LLMMessage]:
     import json as _json
-    sig_str = _json.dumps(current_signature) if current_signature else "{}"
+    features_str = _json.dumps(current_features) if current_features else "{}"
     return [
         LLMMessage(role="system", content=_UPDATE_EDIT_SYSTEM_PROMPT),
         LLMMessage(
             role="user",
             content=(
                 f"Current profile_text:\n{current_profile}\n\n"
-                f"Current taste_signature: {sig_str}\n\n"
+                f"Current taste_features: {features_str}\n\n"
                 f"display_text edit diff:\n{edit_diff}\n\n"
-                f"Reconcile and produce updated profile_text, display_text, and taste_signature."
+                f"Reconcile and produce updated profile_text, display_text, and taste_features."
             ),
         ),
     ]

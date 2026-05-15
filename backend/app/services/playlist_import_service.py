@@ -3,7 +3,8 @@ import logging
 import re
 from collections import Counter
 
-from app.catalog import lastfm_lookup, mb_lookup
+from app.catalog import enrichment_cascade
+from app.catalog.enrichment_signal import has_enough_genre_signal
 
 logger = logging.getLogger(__name__)
 
@@ -232,34 +233,51 @@ def _preprocess_youtube_tracks(tracks: list[dict]) -> list[dict]:
     return processed
 
 
-async def _enrich_one(track: dict) -> dict:
-    """Try MB first, fall back to Last.fm. Mutates `track` in place when a hit
-    actually contains genre/tag signal."""
-    mb_data = await mb_lookup.lookup_track(track["title"], track["artist"])
-    if mb_data and (mb_data.get("genres") or mb_data.get("tags")):
-        track["genres"] = mb_data.get("genres") or []
-        track["tags"] = mb_data.get("tags") or []
-        track["country"] = mb_data.get("country")
-        track["instruments"] = mb_data.get("instruments") or []
-        track["source"] = "mb"
-        return track
-    lfm_data = await lastfm_lookup.lookup_track(track["title"], track["artist"])
-    if lfm_data and lfm_data.get("tags"):
-        track["tags"] = lfm_data.get("tags") or []
-        track["source"] = "lastfm"
-    return track
-
-
 async def _enrich_tracks(tracks: list[dict]) -> list[dict]:
     """Best-effort enrichment for each track. Tracks without a match pass
-    through unchanged. Concurrency capped to stay under Last.fm's 5 req/s."""
+    through unchanged. Concurrency capped to stay under catalog providers."""
     sem = asyncio.Semaphore(8)
 
-    async def _bounded(t: dict) -> dict:
+    async def _bounded(t: dict) -> tuple[dict, dict[str, str]]:
         async with sem:
-            return await _enrich_one(t)
+            if not t.get("title") or not t.get("artist"):
+                logger.debug("malformed playlist item missing title or artist: %r", t)
+            return await enrichment_cascade.enrich_track(t)
 
-    return await asyncio.gather(*[_bounded(t) for t in tracks])
+    results = await asyncio.gather(*[_bounded(t) for t in tracks])
+    enriched_tracks = [track for track, _ in results]
+    stats = [track_stats for _, track_stats in results]
+
+    logger.info(
+        "playlist/profile enrichment finished: total=%d musicbrainz_applied=%d musicbrainz_hit=%d "
+        "deezer_hit=%d deezer_miss=%d deezer_error=%d lastfm_hit=%d lastfm_miss=%d lastfm_error=%d "
+        "discogs_hit=%d discogs_miss=%d discogs_error=%d discogs_skipped=%d discogs_disabled=%d "
+        "unresolved_no_genre_signal=%d",
+        len(enriched_tracks),
+        _count_musicbrainz_applied(stats),
+        _count_status(stats, "musicbrainz", "hit"),
+        _count_status(stats, "deezer", "hit"),
+        _count_status(stats, "deezer", "miss"),
+        _count_status(stats, "deezer", "error"),
+        _count_status(stats, "lastfm", "hit"),
+        _count_status(stats, "lastfm", "miss"),
+        _count_status(stats, "lastfm", "error"),
+        _count_status(stats, "discogs", "hit"),
+        _count_status(stats, "discogs", "miss"),
+        _count_status(stats, "discogs", "error"),
+        _count_status(stats, "discogs", "skipped"),
+        _count_status(stats, "discogs", "disabled"),
+        sum(1 for track in enriched_tracks if not has_enough_genre_signal(track)),
+    )
+    return enriched_tracks
+
+
+def _count_status(stats: list[dict[str, str]], source: str, status: str) -> int:
+    return sum(1 for track_stats in stats if track_stats.get(source) == status)
+
+
+def _count_musicbrainz_applied(stats: list[dict[str, str]]) -> int:
+    return _count_status(stats, "musicbrainz", "hit")
 
 
 async def extract_tracks_from_playlist(url: str) -> list[dict]:
@@ -274,6 +292,7 @@ async def extract_tracks_from_playlist(url: str) -> list[dict]:
         tracks = _preprocess_youtube_tracks(raw)
     else:
         raise ValueError("URL nao reconhecida. Use link de playlist publica do Spotify ou YouTube Music.")
+    logger.info("playlist/profile enrichment started: source=%s track_count=%d", source, len(tracks))
     return await _enrich_tracks(tracks)
 
 
