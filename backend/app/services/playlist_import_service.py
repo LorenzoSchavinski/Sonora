@@ -17,6 +17,8 @@ def _detect_source(url: str) -> str | None:
         return "youtube"
     if "youtube.com/playlist" in url:
         return "youtube"
+    if "deezer.com/playlist" in url or "link.deezer.com" in url:
+        return "deezer"
     return None
 
 
@@ -29,6 +31,12 @@ def _extract_youtube_playlist_id(url: str) -> str | None:
 def _extract_spotify_playlist_id(url: str) -> str | None:
     """Extract playlist ID from Spotify URL."""
     match = re.search(r'/playlist/([a-zA-Z0-9]+)', url)
+    return match.group(1) if match else None
+
+
+def _extract_deezer_playlist_id(url: str) -> str | None:
+    """Extract numeric playlist ID from Deezer URL."""
+    match = re.search(r'/playlist/(\d+)', url)
     return match.group(1) if match else None
 
 
@@ -79,6 +87,43 @@ async def _fetch_spotify_tracks(url: str) -> list[dict]:
         if title:
             tracks.append({"title": title, "artist": artist})
     return tracks
+
+
+async def _fetch_deezer_tracks(url: str) -> list[dict]:
+    """Fetch tracks from a public Deezer playlist via the public API.
+    Resolves link.deezer.com short links first. Cap: 100 tracks.
+    """
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    import httpx
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
+        if "link.deezer.com" in url:
+            resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            url = str(resp.url)
+            if "link.deezer.com" in url:
+                dest = parse_qs(urlparse(url).query).get("dest")
+                if dest:
+                    url = unquote(dest[0])
+
+        playlist_id = _extract_deezer_playlist_id(url)
+        if not playlist_id:
+            return []
+
+        tracks: list[dict] = []
+        api_url = f"https://api.deezer.com/playlist/{playlist_id}/tracks?index=0&limit=100"
+        while api_url and len(tracks) < 100:
+            resp = await client.get(api_url)
+            resp.raise_for_status()
+            data = resp.json()
+            for t in data.get("data", []):
+                title = (t.get("title") or "").strip()
+                artist = ((t.get("artist") or {}).get("name") or "").strip()
+                album = ((t.get("album") or {}).get("title") or "").strip() or None
+                if title and artist:
+                    tracks.append({"title": title, "artist": artist, "album": album})
+            api_url = data.get("next")
+    return tracks[:100]
 
 
 async def _fetch_youtube_tracks(url: str) -> list[dict]:
@@ -290,8 +335,10 @@ async def extract_tracks_from_playlist(url: str) -> list[dict]:
     elif source == "youtube":
         raw = await _fetch_youtube_tracks(url)
         tracks = _preprocess_youtube_tracks(raw)
+    elif source == "deezer":
+        tracks = await _fetch_deezer_tracks(url)
     else:
-        raise ValueError("URL nao reconhecida. Use link de playlist publica do Spotify ou YouTube Music.")
+        raise ValueError("URL nao reconhecida. Use link de playlist publica do Spotify, YouTube Music ou Deezer.")
     logger.info("playlist/profile enrichment started: source=%s track_count=%d", source, len(tracks))
     return await _enrich_tracks(tracks)
 
