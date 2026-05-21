@@ -58,7 +58,11 @@ async def enrich_track(track: dict[str, Any]) -> tuple[dict[str, Any], dict[str,
             continue
 
         try:
-            result = await lookup(title, artist)
+            if source == "deezer":
+                deezer_album_id = enriched.get("deezer_album_id")
+                result = await lookup(title, artist, album_id=deezer_album_id)
+            else:
+                result = await lookup(title, artist)
         except Exception as exc:
             stats[source] = "error"
             logger.warning("%s lookup failed for %r by %r: %s", source, title, artist, exc)

@@ -20,13 +20,27 @@
     </section>
 
     <section id="empty" class="output" hidden>
-      <p>Voce ainda nao gerou um perfil. <a href="/" style="color:var(--accent);">Gerar agora</a>.</p>
+      <p>Voce ainda nao gerou um perfil. <a href="/generate" style="color:var(--accent);">Gerar agora</a>.</p>
     </section>
 
     <section id="view" class="output" hidden>
       <h2>Resumo</h2>
       <pre id="display"></pre>
       <button id="edit-btn" class="primary" type="button" style="margin-top:16px;">Editar</button>
+    </section>
+
+    <section id="catalog" class="output" hidden>
+      <h2>Catalogo preferido</h2>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <select id="catalog-select">
+          <option value="deezer">Deezer</option>
+          <option value="itunes">iTunes</option>
+          <option value="youtube">YouTube</option>
+          <option value="spotify">Spotify</option>
+        </select>
+        <button id="catalog-save" class="primary" type="button">Salvar</button>
+      </div>
+      <p id="catalog-saving" style="color:var(--muted);margin-top:12px;" hidden>Atualizando catalogo...</p>
     </section>
 
     <section id="edit" class="output" hidden>
@@ -47,6 +61,10 @@
     const emptyEl = document.getElementById('empty');
     const viewEl = document.getElementById('view');
     const editEl = document.getElementById('edit');
+    const catalogEl = document.getElementById('catalog');
+    const catalogSelect = document.getElementById('catalog-select');
+    const catalogSaveBtn = document.getElementById('catalog-save');
+    const catalogSavingEl = document.getElementById('catalog-saving');
     const displayEl = document.getElementById('display');
     const editText = document.getElementById('edit-text');
     const editBtn = document.getElementById('edit-btn');
@@ -66,13 +84,15 @@
       errorEl.hidden = true;
     }
 
-    function render(displayText) {
-      currentDisplay = displayText || '';
+    function render(data) {
+      currentDisplay = data.display_text || '';
       displayEl.textContent = currentDisplay;
+      catalogSelect.value = data.preferred_catalog || 'deezer';
       loadingEl.hidden = true;
       emptyEl.hidden = true;
       editEl.hidden = true;
       viewEl.hidden = false;
+      catalogEl.hidden = false;
     }
 
     async function load() {
@@ -85,7 +105,7 @@
         }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        render(data.display_text);
+        render(data);
       } catch (e) {
         loadingEl.hidden = true;
         showError(e.message);
@@ -126,13 +146,37 @@
           throw new Error(err.detail || `HTTP ${res.status}`);
         }
         const data = await res.json();
-        render(data.display_text);
+        render(data);
       } catch (e) {
         showError(e.message);
       } finally {
         saveBtn.disabled = false;
         cancelBtn.disabled = false;
         savingEl.hidden = true;
+      }
+    });
+
+    catalogSaveBtn.addEventListener('click', async () => {
+      clearError();
+      catalogSaveBtn.disabled = true;
+      catalogSavingEl.hidden = false;
+      try {
+        const res = await fetch('/api/profile/edit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ preferred_catalog: catalogSelect.value }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || `HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        render(data);
+      } catch (e) {
+        showError(e.message);
+      } finally {
+        catalogSaveBtn.disabled = false;
+        catalogSavingEl.hidden = true;
       }
     });
 

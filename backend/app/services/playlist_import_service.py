@@ -1,12 +1,16 @@
 import asyncio
+import json
 import logging
 import re
 from collections import Counter
 
 from app.catalog import enrichment_cascade
 from app.catalog.enrichment_signal import has_enough_genre_signal
+from app.models.profile import RECENT_RECS_MAX
 
 logger = logging.getLogger(__name__)
+
+_PLAYLIST_ENRICH_CONCURRENCY = 8
 
 
 def _detect_source(url: str) -> str | None:
@@ -34,9 +38,16 @@ def _extract_spotify_playlist_id(url: str) -> str | None:
     return match.group(1) if match else None
 
 
+_DEEZER_CANONICAL_RE = re.compile(
+    r'^https?://(?:www\.)?deezer\.com/(?:[a-z]{2}/)?playlist/(\d+)'
+)
+
+
 def _extract_deezer_playlist_id(url: str) -> str | None:
-    """Extract numeric playlist ID from Deezer URL."""
-    match = re.search(r'/playlist/(\d+)', url)
+    """Extract numeric playlist ID from a canonical Deezer URL.
+    Short links (link.deezer.com/s/...) are resolved upstream via HTTP redirect
+    before reaching here."""
+    match = _DEEZER_CANONICAL_RE.match(url.strip())
     return match.group(1) if match else None
 
 
@@ -90,9 +101,7 @@ async def _fetch_spotify_tracks(url: str) -> list[dict]:
 
 
 async def _fetch_deezer_tracks(url: str) -> list[dict]:
-    """Fetch tracks from a public Deezer playlist via the public API.
-    Resolves link.deezer.com short links first. Cap: 100 tracks.
-    """
+    """Fetch tracks from a public Deezer playlist via the public API. Cap: 100 tracks."""
     from urllib.parse import parse_qs, unquote, urlparse
 
     import httpx
@@ -119,9 +128,14 @@ async def _fetch_deezer_tracks(url: str) -> list[dict]:
             for t in data.get("data", []):
                 title = (t.get("title") or "").strip()
                 artist = ((t.get("artist") or {}).get("name") or "").strip()
-                album = ((t.get("album") or {}).get("title") or "").strip() or None
+                album_obj = t.get("album") or {}
+                album = (album_obj.get("title") or "").strip() or None
+                album_id = album_obj.get("id") if isinstance(album_obj, dict) else None
                 if title and artist:
-                    tracks.append({"title": title, "artist": artist, "album": album})
+                    track_dict: dict = {"title": title, "artist": artist, "album": album}
+                    if album_id is not None:
+                        track_dict["deezer_album_id"] = str(album_id)
+                    tracks.append(track_dict)
             api_url = data.get("next")
     return tracks[:100]
 
@@ -281,7 +295,7 @@ def _preprocess_youtube_tracks(tracks: list[dict]) -> list[dict]:
 async def _enrich_tracks(tracks: list[dict]) -> list[dict]:
     """Best-effort enrichment for each track. Tracks without a match pass
     through unchanged. Concurrency capped to stay under catalog providers."""
-    sem = asyncio.Semaphore(8)
+    sem = asyncio.Semaphore(_PLAYLIST_ENRICH_CONCURRENCY)
 
     async def _bounded(t: dict) -> tuple[dict, dict[str, str]]:
         async with sem:
@@ -299,7 +313,7 @@ async def _enrich_tracks(tracks: list[dict]) -> list[dict]:
         "discogs_hit=%d discogs_miss=%d discogs_error=%d discogs_skipped=%d discogs_disabled=%d "
         "unresolved_no_genre_signal=%d",
         len(enriched_tracks),
-        _count_musicbrainz_applied(stats),
+        _count_status(stats, "musicbrainz", "hit"),
         _count_status(stats, "musicbrainz", "hit"),
         _count_status(stats, "deezer", "hit"),
         _count_status(stats, "deezer", "miss"),
@@ -321,10 +335,6 @@ def _count_status(stats: list[dict[str, str]], source: str, status: str) -> int:
     return sum(1 for track_stats in stats if track_stats.get(source) == status)
 
 
-def _count_musicbrainz_applied(stats: list[dict[str, str]]) -> int:
-    return _count_status(stats, "musicbrainz", "hit")
-
-
 async def extract_tracks_from_playlist(url: str) -> list[dict]:
     """Extract + enrich tracks from a playlist URL. Returns list of dicts with
     at least {title, artist}; enriched tracks may also carry genres / tags /
@@ -338,7 +348,7 @@ async def extract_tracks_from_playlist(url: str) -> list[dict]:
     elif source == "deezer":
         tracks = await _fetch_deezer_tracks(url)
     else:
-        raise ValueError("URL nao reconhecida. Use link de playlist publica do Spotify, YouTube Music ou Deezer.")
+        raise ValueError("Unrecognized URL. Use a public playlist link from Spotify, YouTube Music, or Deezer.")
     logger.info("playlist/profile enrichment started: source=%s track_count=%d", source, len(tracks))
     return await _enrich_tracks(tracks)
 
@@ -366,11 +376,13 @@ def format_tracks_for_prompt(tracks: list[dict]) -> str:
     artist_counts = Counter(t["artist"] for t in tracks if t["artist"] != "Unknown")
 
     lines = []
+    deduped: list[dict] = []
     seen = set()
     for t in tracks:
         key = f"{t['title']}|{t['artist']}"
         if key not in seen:
             seen.add(key)
+            deduped.append(t)
             line = f'- "{t["title"]}" — {t["artist"]}'
             if t.get("album"):
                 line += f" [{t['album']}]"
@@ -384,4 +396,43 @@ def format_tracks_for_prompt(tracks: list[dict]) -> str:
     if freq_lines:
         result += f"Top frequent artists: {', '.join(freq_lines)}\n\n"
     result += "Tracks:\n" + "\n".join(lines)
+
+    # Dev visibility: dump the exact deduped+enriched tracks about to be sent
+    # to the profile LLM.
+    total = len(deduped)
+    print(f"[playlist-import] starting profile LLM with {total} deduped tracks (raw={len(tracks)})", flush=True)
+    for idx, t in enumerate(deduped, start=1):
+        genres = t.get("genres") or []
+        tags = t.get("tags") or []
+        instruments = t.get("instruments") or []
+        country = t.get("country") or "-"
+        genres_str = ",".join(genres) if genres else "-"
+        tags_str = ",".join(tags) if tags else "-"
+        instruments_str = ",".join(instruments) if instruments else "-"
+        print(
+            f"[playlist-import] {idx}/{total} | {t.get('artist', '-')} — {t.get('title', '-')} | "
+            f"genres={genres_str} | tags={tags_str} | country={country} | instruments={instruments_str}",
+            flush=True,
+        )
+    print(f"[playlist-import] sending to LLM (chars={len(result)})", flush=True)
+
     return result
+
+
+def build_recent_recs_payload(tracks: list[dict]) -> str:
+    """Render the imported playlist as a recent_recs JSON payload."""
+    seen: set[str] = set()
+    entries: list[str] = []
+    for t in tracks:
+        artist = (t.get("artist") or "").strip()
+        title = (t.get("title") or "").strip()
+        if not artist or not title:
+            continue
+        entry = f"{artist} — {title}"
+        if entry in seen:
+            continue
+        seen.add(entry)
+        entries.append(entry)
+        if len(entries) >= RECENT_RECS_MAX:
+            break
+    return json.dumps(entries)

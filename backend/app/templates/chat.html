@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sonora — Chat</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="brand">
+      <h1>Sonora</h1>
+      <p class="tagline">Chat</p>
+    </header>
+
+    <p><a href="/profile" style="color:var(--muted);text-decoration:none;">Meu perfil</a> &middot; <a href="/generate" style="color:var(--muted);text-decoration:none;">Recriar perfil</a></p>
+
+    <section class="input-area">
+      <textarea id="message-input"
+                placeholder="Diga o que voce quer ouvir..."
+                rows="4"></textarea>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:12px;">
+        <label for="limit-input" style="color:var(--muted);font-size:0.9rem;">Limite</label>
+        <input id="limit-input" type="number" min="1" max="20" value="5"
+               style="width:80px;background:transparent;color:var(--fg);border:1px solid var(--border);border-radius:10px;padding:8px 10px;font-family:inherit;font-size:0.95rem;" />
+      </div>
+    </section>
+
+    <button id="submit" class="primary" type="button">Recomendar</button>
+
+    <div id="error" class="error" hidden></div>
+
+    <section id="loading" class="output" hidden>
+      <p style="color:var(--muted);">Carregando...</p>
+    </section>
+
+    <section id="results" class="output" hidden>
+      <h2 id="summary"></h2>
+      <div id="items"></div>
+    </section>
+  </main>
+
+  <script>
+    const messageInput = document.getElementById('message-input');
+    const limitInput = document.getElementById('limit-input');
+    const submit = document.getElementById('submit');
+    const errorEl = document.getElementById('error');
+    const loadingEl = document.getElementById('loading');
+    const resultsEl = document.getElementById('results');
+    const summaryEl = document.getElementById('summary');
+    const itemsEl = document.getElementById('items');
+
+    function showError(msg) {
+      errorEl.textContent = msg;
+      errorEl.hidden = false;
+    }
+
+    function clearError() {
+      errorEl.hidden = true;
+    }
+
+    function chip(text) {
+      const span = document.createElement('span');
+      span.className = 'pill';
+      span.style.padding = '4px 12px';
+      span.style.fontSize = '0.8rem';
+      span.textContent = text;
+      return span;
+    }
+
+    function chipRow(values) {
+      const row = document.createElement('div');
+      row.style.display = 'flex';
+      row.style.flexWrap = 'wrap';
+      row.style.gap = '6px';
+      row.style.marginTop = '8px';
+      values.forEach(v => row.appendChild(chip(v)));
+      return row;
+    }
+
+    function renderItem(item) {
+      const card = document.createElement('article');
+      card.style.border = '1px solid var(--border)';
+      card.style.borderRadius = '10px';
+      card.style.padding = '16px';
+      card.style.marginTop = '12px';
+      card.style.display = 'flex';
+      card.style.gap = '14px';
+
+      if (item.cover_url) {
+        const img = document.createElement('img');
+        img.src = item.cover_url;
+        img.alt = '';
+        img.style.width = '96px';
+        img.style.height = '96px';
+        img.style.borderRadius = '8px';
+        img.style.objectFit = 'cover';
+        img.style.flexShrink = '0';
+        card.appendChild(img);
+      }
+
+      const body = document.createElement('div');
+      body.style.flex = '1';
+      body.style.minWidth = '0';
+
+      const title = document.createElement('div');
+      title.style.fontWeight = '600';
+      title.textContent = item.title || '';
+      body.appendChild(title);
+
+      const artist = document.createElement('div');
+      artist.style.color = 'var(--muted)';
+      artist.style.fontSize = '0.9rem';
+      artist.textContent = [item.artist, item.album].filter(Boolean).join(' — ');
+      body.appendChild(artist);
+
+      const sources = [item.source, ...(item.alt_sources || [])].filter(Boolean);
+      if (sources.length) {
+        const src = document.createElement('div');
+        src.style.color = 'var(--muted)';
+        src.style.fontSize = '0.8rem';
+        src.style.marginTop = '4px';
+        src.textContent = sources.join(', ');
+        body.appendChild(src);
+      }
+
+      const tags = [
+        ...(item.genres || []),
+        ...(item.styles || []),
+        ...(item.tags || []),
+        ...(item.instruments || []),
+      ];
+      if (tags.length) body.appendChild(chipRow(tags));
+
+      if (item.reason) {
+        const reason = document.createElement('p');
+        reason.style.marginTop = '10px';
+        reason.style.fontSize = '0.9rem';
+        reason.textContent = item.reason;
+        body.appendChild(reason);
+      }
+
+      if (item.preview_url) {
+        const audio = document.createElement('audio');
+        audio.controls = true;
+        audio.src = item.preview_url;
+        audio.style.marginTop = '10px';
+        audio.style.width = '100%';
+        body.appendChild(audio);
+      }
+
+      if (item.external_url) {
+        const link = document.createElement('a');
+        link.href = item.external_url;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.textContent = 'Abrir';
+        link.style.display = 'inline-block';
+        link.style.marginTop = '10px';
+        link.style.color = 'var(--accent)';
+        link.style.textDecoration = 'none';
+        body.appendChild(link);
+      }
+
+      card.appendChild(body);
+      return card;
+    }
+
+    function render(data) {
+      summaryEl.textContent = data.summary || 'Recomendacoes';
+      itemsEl.innerHTML = '';
+      (data.items || []).forEach(it => itemsEl.appendChild(renderItem(it)));
+      resultsEl.hidden = false;
+    }
+
+    submit.addEventListener('click', async () => {
+      clearError();
+      resultsEl.hidden = true;
+      loadingEl.hidden = false;
+      submit.disabled = true;
+      submit.textContent = 'Carregando...';
+
+      const message = messageInput.value.trim();
+      const limit = parseInt(limitInput.value, 10);
+      const body = {
+        message: message || null,
+        limit: Number.isFinite(limit) ? limit : null,
+      };
+
+      try {
+        const res = await fetch('/api/recommendations', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || `HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        render(data);
+      } catch (e) {
+        showError(e.message);
+      } finally {
+        loadingEl.hidden = true;
+        submit.disabled = false;
+        submit.textContent = 'Recomendar';
+      }
+    });
+  </script>
+</body>
+</html>

@@ -13,7 +13,15 @@ logger = logging.getLogger(__name__)
 API_BASE = "https://api.discogs.com"
 _TIMEOUT = 10.0
 _THROTTLE_SECONDS = 1.0
-_missing_token_warned = False
+
+_client: httpx.AsyncClient | None = None
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _client
+    if _client is None:
+        _client = httpx.AsyncClient(timeout=_TIMEOUT, headers={"User-Agent": "Sonora/0.1"})
+    return _client
 _INSTRUMENT_WORDS = {
     "bass",
     "drums",
@@ -32,18 +40,10 @@ def is_enabled() -> bool:
 
 
 def _token() -> str | None:
-    global _missing_token_warned
-    token = get_settings().DISCOGS_TOKEN.strip()
-    if token:
-        return token
-    if not _missing_token_warned:
-        logger.warning("Discogs lookup disabled: DISCOGS_TOKEN is not set")
-        _missing_token_warned = True
-    return None
+    return get_settings().DISCOGS_TOKEN.strip() or None
 
 
 async def _get_json(
-    client: httpx.AsyncClient,
     path: str,
     token: str,
     *,
@@ -53,13 +53,16 @@ async def _get_json(
     query = dict(params or {})
     query["token"] = token
     try:
-        response = await client.get(f"{API_BASE}{path}", params=query, timeout=_TIMEOUT)
+        response = await _get_client().get(f"{API_BASE}{path}", params=query)
         response.raise_for_status()
         data = response.json()
     except Exception as exc:
+        # log endpoint not full URL: query carries the discogs token
+        print(f"[discogs-lookup] http error for {path}: {type(exc).__name__}: {exc}", flush=True)
         logger.warning("Discogs API request failed for %s: %s", path, exc)
         return None
     if not isinstance(data, dict):
+        print(f"[discogs-lookup] api error for {path}: invalid payload type {type(data).__name__}", flush=True)
         logger.warning("Discogs API returned an invalid payload for %s", path)
         return None
     return data
@@ -124,23 +127,36 @@ def _pick(release: dict[str, Any]) -> dict[str, Any]:
 
 
 async def lookup_track(title: str, artist: str) -> dict[str, Any] | None:
+    label_artist = artist or "?"
+    label_title = title or "?"
+    result = await _lookup_track_inner(title, artist)
+    n_genres = len((result or {}).get("genres") or [])
+    n_tags = len((result or {}).get("tags") or [])
+    if result is None or (n_genres == 0 and n_tags == 0):
+        print(f"[discogs-lookup] miss: {label_artist} — {label_title}", flush=True)
+    else:
+        print(
+            f"[discogs-lookup] hit: {label_artist} — {label_title} (genres={n_genres}, styles={n_tags})",
+            flush=True,
+        )
+    return result
+
+
+async def _lookup_track_inner(title: str, artist: str) -> dict[str, Any] | None:
     if not title or not artist:
         return None
     token = _token()
     if token is None:
         return None
 
-    headers = {"User-Agent": "Sonora/0.1"}
-    async with httpx.AsyncClient(headers=headers) as client:
-        search = await _get_json(
-            client,
-            "/database/search",
-            token,
-            params={"type": "release", "q": f"{artist} {title}", "per_page": 1},
-        )
-        release_id = _first_release_id(search)
-        if release_id is None:
-            logger.debug("Discogs missed track: %s - %s", artist, title)
-            return None
-        release = await _get_json(client, f"/releases/{release_id}", token)
+    search = await _get_json(
+        "/database/search",
+        token,
+        params={"type": "release", "q": f"{artist} {title}", "per_page": 1},
+    )
+    release_id = _first_release_id(search)
+    if release_id is None:
+        logger.debug("Discogs missed track: %s - %s", artist, title)
+        return None
+    release = await _get_json(f"/releases/{release_id}", token)
     return _pick(release) if release else None

@@ -13,6 +13,8 @@
       <p class="tagline">Profile Generator</p>
     </header>
 
+    <p><a href="/" style="color:var(--muted);text-decoration:none;">Chat</a> &middot; <a href="/profile" style="color:var(--muted);text-decoration:none;">Meu perfil</a></p>
+
     <section class="modes" role="tablist" aria-label="Input mode">
       <button class="pill active" data-mode="text" type="button">Texto</button>
       <button class="pill" data-mode="playlist" type="button">Playlist URL</button>
@@ -35,7 +37,6 @@
     <section class="output" hidden>
       <h2>Perfil</h2>
       <pre id="result"></pre>
-      <a id="view-profile" class="primary" href="/profile" style="display:inline-block;margin-top:16px;text-decoration:none;">Ver meu perfil</a>
     </section>
   </main>
 
@@ -97,6 +98,7 @@
         const data = await res.json();
         result.textContent = JSON.stringify(data, null, 2);
         output.hidden = false;
+        window.location.href = "/";
       } catch (e) {
         showError(e.message);
       } finally {

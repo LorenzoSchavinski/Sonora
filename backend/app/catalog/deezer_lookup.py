@@ -12,23 +12,46 @@ API_BASE = "https://api.deezer.com"
 _TIMEOUT = 8.0
 _THROTTLE_SECONDS = 0.2
 
+_client: httpx.AsyncClient | None = None
+_quota_hit = False
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _client
+    if _client is None:
+        _client = httpx.AsyncClient(
+            timeout=_TIMEOUT,
+            headers={"Accept-Language": "en-US,en;q=0.9"},
+        )
+    return _client
+
 
 async def _get_json(
-    client: httpx.AsyncClient,
     path: str,
     *,
     params: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     await asyncio.sleep(_THROTTLE_SECONDS)
     try:
-        response = await client.get(f"{API_BASE}{path}", params=params, timeout=_TIMEOUT)
+        response = await _get_client().get(f"{API_BASE}{path}", params=params)
         response.raise_for_status()
         data = response.json()
     except Exception as exc:
+        print(f"[deezer-lookup] http error for {path}: {type(exc).__name__}: {exc}", flush=True)
         logger.warning("Deezer API request failed for %s: %s", path, exc)
         return None
     if not isinstance(data, dict) or data.get("error"):
-        logger.warning("Deezer API returned an error for %s", path)
+        error_payload = data.get("error") if isinstance(data, dict) else data
+        if isinstance(error_payload, dict) and error_payload.get("code") == 4:
+            global _quota_hit
+            if not _quota_hit:
+                print(
+                    f"[deezer-lookup] quota exceeded (code 4) for {path} — suppressing further quota warnings this session",
+                    flush=True,
+                )
+                _quota_hit = True
+            return None
+        print(f"[deezer-lookup] api error for {path}: {error_payload}", flush=True)
         return None
     return data
 
@@ -83,34 +106,69 @@ def _pick(track: dict[str, Any], genres: list[str]) -> dict[str, Any]:
     return out
 
 
-async def lookup_track(title: str, artist: str) -> dict[str, Any] | None:
+async def _lookup_via_album_id(album_id: str) -> dict[str, Any] | None:
+    """Fast path used when the caller already knows the deezer album id."""
+    album = await _get_json(f"/album/{album_id}")
+    if not album:
+        return None
+    genres = _genres(album)
+    if not genres:
+        return None
+    return {"genres": genres}
+
+
+async def lookup_track(
+    title: str,
+    artist: str,
+    album_id: str | None = None,
+) -> dict[str, Any] | None:
+    label_artist = artist or "?"
+    label_title = title or "?"
+    result = await _lookup_track_inner(title, artist, album_id)
+    n_genres = len((result or {}).get("genres") or [])
+    if result is None or n_genres == 0:
+        print(f"[deezer-lookup] miss: {label_artist} — {label_title}", flush=True)
+    else:
+        print(
+            f"[deezer-lookup] hit: {label_artist} — {label_title} (genres={n_genres})",
+            flush=True,
+        )
+    return result
+
+
+async def _lookup_track_inner(
+    title: str,
+    artist: str,
+    album_id: str | None,
+) -> dict[str, Any] | None:
     if not title or not artist:
         return None
 
-    async with httpx.AsyncClient() as client:
-        search = await _get_json(
-            client,
-            "/search/track",
-            params={"q": _search_query(title, artist), "limit": 1},
-        )
-        track = _first_search_result(search)
-        if not track:
-            logger.debug("Deezer missed track: %s - %s", artist, title)
-            return None
+    if album_id:
+        return await _lookup_via_album_id(album_id)
 
-        track_id = _deezer_id(track.get("id"))
-        if track_id is None:
-            logger.debug("Deezer search result had no usable track id: %s - %s", artist, title)
-            return None
+    search = await _get_json(
+        "/search/track",
+        params={"q": _search_query(title, artist), "limit": 1},
+    )
+    track = _first_search_result(search)
+    if not track:
+        logger.debug("Deezer missed track: %s - %s", artist, title)
+        return None
 
-        payload = await _get_json(client, f"/track/{track_id}")
-        if not payload:
-            return None
-        track = payload
+    track_id = _deezer_id(track.get("id"))
+    if track_id is None:
+        logger.debug("Deezer search result had no usable track id: %s - %s", artist, title)
+        return None
 
-        album = None
-        album_id = _album_id(track)
-        if album_id is not None:
-            album = await _get_json(client, f"/album/{album_id}")
+    payload = await _get_json(f"/track/{track_id}")
+    if not payload:
+        return None
+    track = payload
+
+    album = None
+    album_id = _album_id(track)
+    if album_id is not None:
+        album = await _get_json(f"/album/{album_id}")
 
     return _pick(track, _genres(album))

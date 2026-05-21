@@ -1,85 +1,148 @@
-import logging
 import time
-import importlib
+from functools import lru_cache
+from typing import AsyncIterator
 
 from app.config import get_settings
-from app.llm.base import LLMProvider
+from app.llm.base import LLMMessage, LLMProvider, LLMResponse
+from app.llm.huggingface import HuggingFaceProvider
+from app.llm.nvidia import NvidiaProvider
+from app.llm.sambanova import SambanovaProvider
 
-logger = logging.getLogger(__name__)
-
-# Provider config: (setting_key for API key, import path, class name)
-_PROVIDERS = {
-    "sambanova": ("SAMBANOVA_API_KEY", "app.llm.sambanova", "SambanovaProvider"),
-    "nvidia": ("NVIDIA_API_KEY", "app.llm.nvidia", "NvidiaProvider"),
-    "huggingface": ("HUGGINGFACE_API_KEY", "app.llm.huggingface", "HuggingFaceProvider"),
-}
-
-_FALLBACK_ORDER = ["sambanova", "nvidia", "huggingface"]
-COOLDOWN_SECONDS = 60
-_cooldowns: dict[str, float] = {}  
+# 5-minute cooldown after a provider raises. Module-level so it persists
+# across get_llm_provider() calls within the same process.
+_COOLDOWN_SECONDS = 300
+_cooled_down_until: dict[str, float] = {}
 
 
-def mark_provider_failed(provider_name: str) -> None:
-    """Called by provider implementations when a request fails 
-    Next call to get_llm_provider() within COOLDOWN_SECONDS will skip this provider.
+class LLMFallbackChain(LLMProvider):
+    """Ordered chain of LLM providers with per-provider 5-min cooldown.
+    On each call iterates the chain, skips cooled-down providers, and tries the first
+    eligible one. Any exception trips a cooldown for that provider.
     """
-    _cooldowns[provider_name] = time.monotonic() + COOLDOWN_SECONDS
-    logger.warning("LLM provider '%s' marked unhealthy for %ds", provider_name, COOLDOWN_SECONDS)
+    def __init__(self, entries: list[tuple[str, LLMProvider]]):
+        if not entries:
+            raise ValueError(
+                "No LLM API key configured. Set at least one of: "
+                "SAMBANOVA_API_KEY_1, SAMBANOVA_API_KEY_2, SAMBANOVA_API_KEY_3, "
+                "HUGGINGFACE_API_KEY, NVIDIA_API_KEY in .env"
+            )
+        self._entries = entries
+
+    def _eligible(self, name: str, now: float) -> bool:
+        return _cooled_down_until.get(name, 0.0) <= now
+
+    def _trip(self, name: str, reason: str, next_name: str | None) -> None:
+        _cooled_down_until[name] = time.time() + _COOLDOWN_SECONDS
+        tail = f" Trying {next_name} next." if next_name else " No fallback left."
+        print(
+            f"[llm-chain] provider={name} failed ({reason}), "
+            f"cooling down for {_COOLDOWN_SECONDS}s.{tail}",
+            flush=True,
+        )
+
+    def _exhausted(self, attempt_reasons: dict[str, str]) -> RuntimeError:
+        now = time.time()
+        parts: list[str] = []
+        for name, _ in self._entries:
+            if name in attempt_reasons:
+                parts.append(f"{name} (failed: {attempt_reasons[name]})")
+            elif _cooled_down_until.get(name, 0.0) > now:
+                parts.append(f"{name} (cooldown)")
+            else:
+                parts.append(f"{name} (skipped)")
+        summary = ", ".join(parts)
+        print(f"[llm-chain] all providers exhausted: {summary}", flush=True)
+        return RuntimeError(f"All LLM providers exhausted: {summary}")
+
+    async def _call(self, method_name: str, *args, **kwargs):
+        now = time.time()
+        eligible = [(name, p) for name, p in self._entries if self._eligible(name, now)]
+        attempt_reasons: dict[str, str] = {}
+        for idx, (name, provider) in enumerate(eligible):
+            try:
+                return await getattr(provider, method_name)(*args, **kwargs)
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                attempt_reasons[name] = reason
+                next_name = eligible[idx + 1][0] if idx + 1 < len(eligible) else None
+                self._trip(name, reason, next_name)
+                continue
+        raise self._exhausted(attempt_reasons)
+
+    async def generate(
+        self,
+        messages: list[LLMMessage],
+        temperature: float = 0.7,
+        max_tokens: int = 2048,
+    ) -> LLMResponse:
+        return await self._call("generate", messages, temperature=temperature, max_tokens=max_tokens)
+
+    async def generate_json(
+        self,
+        messages: list[LLMMessage],
+        temperature: float = 0.3,
+        max_tokens: int = 2048,
+    ) -> dict:
+        return await self._call("generate_json", messages, temperature=temperature, max_tokens=max_tokens)
+
+    async def stream(
+        self,
+        messages: list[LLMMessage],
+        temperature: float = 0.7,
+        max_tokens: int = 2048,
+    ) -> AsyncIterator[str]:
+        now = time.time()
+        eligible = [(name, p) for name, p in self._entries if self._eligible(name, now)]
+        attempt_reasons: dict[str, str] = {}
+        iterator: AsyncIterator[str] | None = None
+        for idx, (name, provider) in enumerate(eligible):
+            try:
+                iterator = provider.stream(messages, temperature=temperature, max_tokens=max_tokens)
+                break
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                attempt_reasons[name] = reason
+                next_name = eligible[idx + 1][0] if idx + 1 < len(eligible) else None
+                self._trip(name, reason, next_name)
+                continue
+        if iterator is None:
+            raise self._exhausted(attempt_reasons)
+        async for chunk in iterator:
+            yield chunk
 
 
-def _is_unhealthy(provider_name: str) -> bool:
-    until = _cooldowns.get(provider_name)
-    if until is None:
-        return False
-    if time.monotonic() >= until:
-        _cooldowns.pop(provider_name, None)
-        return False
-    return True
+@lru_cache(maxsize=4)
+def _build_chain(phase: str) -> LLMFallbackChain:
+    """Construct the chain in order: sn3, sn2, sn1, hf, nvidia.
 
+    Phase only affects SambaNova: phase="profile" swaps SAMBANOVA_MODEL for
+    SAMBANOVA_PROFILE_MODEL. Other providers ignore phase.
 
-def get_llm_provider(
-    preferred: str | None = None,
-    phase: str = "default",
-) -> LLMProvider:
-    """Factory function — returns the configured LLM provider, with fallback.
-
-    Skips providers that are in cooldown
-
-    `phase` lets callers request a phase-specific model.
-    Only SambaNova does it today: `phase="profile"` swaps `SAMBANOVA_MODEL` for `SAMBANOVA_PROFILE_MODEL`
-    (used during initial profile generation). Other providers ignore `phase`.
-
+    Cached per phase: providers are stateless OpenAI client wrappers and
+    settings load from .env once, so the chain can live for the process. The
+    cooldown table lives at module scope, not on the chain, so caching does
+    not interfere with provider-failure handling.
     """
     settings = get_settings()
-    if preferred not in _PROVIDERS:
-        preferred = settings.LLM_PROVIDER
+    sn_model = settings.SAMBANOVA_PROFILE_MODEL if phase == "profile" else settings.SAMBANOVA_MODEL
 
-    # Try preferred provider first, then fallbacks
-    order = [preferred] + [p for p in _FALLBACK_ORDER if p != preferred]
+    sn_keys = [
+        ("sambanova-3", settings.SAMBANOVA_API_KEY_3),
+        ("sambanova-2", settings.SAMBANOVA_API_KEY_2),
+        ("sambanova-1", settings.SAMBANOVA_API_KEY_1),
+    ]
 
-    for provider_name in order:
-        if provider_name not in _PROVIDERS:
-            continue
-        if _is_unhealthy(provider_name):
-            logger.info("Skipping '%s' (in cooldown)", provider_name)
-            continue
-        key_attr, module_path, class_name = _PROVIDERS[provider_name]
-        api_key = getattr(settings, key_attr, "")
-        if api_key:
-            if provider_name != preferred:
-                logger.warning(f"{preferred} not available, falling back to {provider_name}")
-            module = importlib.import_module(module_path)
-            cls = getattr(module, class_name)
-            # Per-phase model override: SambaNova profile-gen uses a different model.
-            if provider_name == "sambanova" and phase == "profile":
-                instance = cls(model=settings.SAMBANOVA_PROFILE_MODEL)
-            else:
-                instance = cls()
-            # Tag instance so callers can report failures back to the circuit breaker
-            instance.provider_name = provider_name  # type: ignore[attr-defined]
-            return instance
+    entries: list[tuple[str, LLMProvider]] = []
+    for name, key in sn_keys:
+        if key:
+            entries.append((name, SambanovaProvider(model=sn_model, api_key=key)))
+    if settings.HUGGINGFACE_API_KEY:
+        entries.append(("huggingface", HuggingFaceProvider()))
+    if settings.NVIDIA_API_KEY:
+        entries.append(("nvidia", NvidiaProvider()))
 
-    raise ValueError(
-        "No LLM API key configured (or all in cooldown). Set at least one of: "
-        "SAMBANOVA_API_KEY, NVIDIA_API_KEY, or HUGGINGFACE_API_KEY in .env"
-    )
+    return LLMFallbackChain(entries)
+
+
+def get_llm_provider(phase: str = "default") -> LLMProvider:
+    return _build_chain(phase)

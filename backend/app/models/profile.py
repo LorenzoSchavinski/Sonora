@@ -1,9 +1,12 @@
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import DateTime, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+
+# FIFO cap for the recent_recs column.
+RECENT_RECS_MAX = 200
 
 
 class UserProfile(Base):
@@ -13,12 +16,15 @@ class UserProfile(Base):
     session_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     profile_text: Mapped[str] = mapped_column(Text, default="")
     display_text: Mapped[str] = mapped_column(Text, default="")
-    _legacy_taste_signature: Mapped[str] = mapped_column(
-        "taste_signature", Text, default="{}"
-    )
     taste_features: Mapped[str] = mapped_column(Text, default="{}")  # JSON string
+    recent_recs: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    preferred_catalog: Mapped[str] = mapped_column(String(16), default="deezer", nullable=False)
     profile_version: Mapped[int] = mapped_column(Integer, default=1)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
     )
