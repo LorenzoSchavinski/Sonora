@@ -12,12 +12,15 @@ class Settings(BaseSettings):
     SESSION_COOKIE_NAME: str = "sonora_session"
 
     # LLM
-    LLM_PROVIDER: str = "sambanova"  # "sambanova" | "nvidia" | "huggingface"
     NVIDIA_API_KEY: str = ""
     NVIDIA_MODEL: str = "minimaxai/minimax-m2.7"
     HUGGINGFACE_API_KEY: str | None = None
     HUGGINGFACE_MODEL: str = "deepseek-ai/DeepSeek-V3.2-Exp:novita"
-    SAMBANOVA_API_KEY: str | None = None
+    # Per-account SambaNova keys for the fallback chain. Highest preference is
+    # SAMBANOVA_API_KEY_3, then _2, then _1.
+    SAMBANOVA_API_KEY_1: str = ""
+    SAMBANOVA_API_KEY_2: str = ""
+    SAMBANOVA_API_KEY_3: str = ""
     # Default chat model for SambaNova (used by everything except profile gen).
     SAMBANOVA_MODEL: str = "gpt-oss-120b"
     # Profile-generation-only model (initial profile from taste description or
@@ -27,7 +30,8 @@ class Settings(BaseSettings):
     SAMBANOVA_REASONING_EFFORT: str = "low"
 
     # Catalog
-    CATALOG_PROVIDERS: str = "itunes,youtube"  # comma-separated: itunes, spotify, youtube
+    # comma-separated subset of: deezer, itunes, youtube, spotify (case/space tolerant)
+    CATALOG_PROVIDERS: str = "deezer,itunes,youtube,spotify"
     SPOTIFY_CLIENT_ID: str = ""
     SPOTIFY_CLIENT_SECRET: str = ""
     YOUTUBE_API_KEY: str = ""  # 
@@ -42,7 +46,7 @@ class Settings(BaseSettings):
     MUSICBRAINZ_ENABLED: bool = True
     MUSICBRAINZ_POOL_MIN: int = 1
     MUSICBRAINZ_POOL_MAX: int = 5
-    MUSICBRAINZ_QUERY_TIMEOUT: float = 15.0
+    MUSICBRAINZ_QUERY_TIMEOUT: float = 10.0
     MUSICBRAINZ_USER_AGENT: str = "Sonora/0.1 (lorenzoeulalio@gmail.com)"
     # Auto-start the musicbrainz-docker stack on backend startup (best-effort).
     MUSICBRAINZ_AUTOSTART: bool = True
@@ -53,6 +57,7 @@ class Settings(BaseSettings):
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",
+        "extra": "ignore",
     }
 
 

@@ -1,11 +1,10 @@
-import json
 import logging
 from typing import AsyncIterator
 
 from openai import AsyncOpenAI
 
 from app.config import get_settings
-from app.llm.base import LLMMessage, LLMProvider, LLMResponse, extract_json_object
+from app.llm.base import LLMMessage, LLMProvider, LLMResponse
 
 logger = logging.getLogger(__name__)
 
@@ -15,10 +14,12 @@ SAMBANOVA_BASE_URL = "https://api.sambanova.ai/v1"
 class SambanovaProvider(LLMProvider):
     """SambaNova Cloud LLM provider (Meta-Llama-3.3-70B-Instruct by default). Uses OpenAI-compatible API."""
 
-    def __init__(self, model: str | None = None):
+    def __init__(self, model: str | None = None, *, api_key: str):
+        if not api_key:
+            raise ValueError("SambanovaProvider requires a non-empty api_key")
         settings = get_settings()
         self._client = AsyncOpenAI(
-            api_key=settings.SAMBANOVA_API_KEY,
+            api_key=api_key,
             base_url=SAMBANOVA_BASE_URL,
         )
         # Factory passes a phase-specific model (e.g. SAMBANOVA_PROFILE_MODEL for
@@ -89,35 +90,3 @@ class SambanovaProvider(LLMProvider):
             delta = chunk.choices[0].delta
             if delta.content:
                 yield delta.content
-
-    async def generate_json(
-        self,
-        messages: list[LLMMessage],
-        temperature: float = 0.3,
-        max_tokens: int = 2048,
-    ) -> dict:
-        json_messages = list(messages)
-        if json_messages and json_messages[-1].role == "user":
-            json_messages[-1] = LLMMessage(
-                role="user",
-                content=json_messages[-1].content + "\n\nResponda APENAS com JSON valido, sem markdown.",
-            )
-
-        response = await self.generate(json_messages, temperature=temperature, max_tokens=max_tokens)
-
-        text = response.content.strip()
-        logger.debug(f"Raw LLM response: {text[:500]}")
-
-        if text.startswith("```"):
-            lines = text.split("\n")
-            text = "\n".join(lines[1:-1]) if len(lines) > 2 else text
-            text = text.strip()
-
-        if not text.startswith("{"):
-            text = extract_json_object(text)
-
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError as e:
-            logger.error(f"JSON parse failed: {e}. Raw text: {text[:300]}")
-            raise

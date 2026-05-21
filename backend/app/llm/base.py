@@ -1,7 +1,11 @@
+import json
+import logging
 from abc import ABC, abstractmethod
 from typing import AsyncIterator
 
 from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
 
 
 class LLMMessage(BaseModel):
@@ -67,7 +71,6 @@ class LLMProvider(ABC):
         """Streaming token-by-token for WebSocket chat."""
         ...
 
-    @abstractmethod
     async def generate_json(
         self,
         messages: list[LLMMessage],
@@ -75,4 +78,28 @@ class LLMProvider(ABC):
         max_tokens: int = 2048,
     ) -> dict:
         """Generate structured JSON output. Used by planning agent."""
-        ...
+        json_messages = list(messages)
+        if json_messages and json_messages[-1].role == "user":
+            json_messages[-1] = LLMMessage(
+                role="user",
+                content=json_messages[-1].content + "\n\nRespond ONLY with valid JSON, no markdown.",
+            )
+
+        response = await self.generate(json_messages, temperature=temperature, max_tokens=max_tokens)
+
+        text = response.content.strip()
+        logger.debug(f"Raw LLM response: {text[:500]}")
+
+        if text.startswith("```"):
+            lines = text.split("\n")
+            text = "\n".join(lines[1:-1]) if len(lines) > 2 else text
+            text = text.strip()
+
+        if not text.startswith("{"):
+            text = extract_json_object(text)
+
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as e:
+            logger.error(f"JSON parse failed: {e}. Raw text: {text[:300]}")
+            raise

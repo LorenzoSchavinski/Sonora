@@ -1,17 +1,91 @@
+import subprocess
+import sys
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
 
-from app.api.profile import router as profile_router
-from app.database import create_tables
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.profile import get_session_id, router as profile_router
+from app.api.recommendations import router as recommendations_router
+from app.config import get_settings
+from app.database import create_tables, get_db
+from app.services import profile_service
+
+
+def _credentials_check() -> None:
+    s = get_settings()
+    statuses: list[tuple[str, bool]] = [
+        ("sambanova-1", bool(s.SAMBANOVA_API_KEY_1)),
+        ("sambanova-2", bool(s.SAMBANOVA_API_KEY_2)),
+        ("sambanova-3", bool(s.SAMBANOVA_API_KEY_3)),
+        ("huggingface", bool(s.HUGGINGFACE_API_KEY)),
+        ("nvidia", bool(s.NVIDIA_API_KEY)),
+        ("discogs", bool(s.DISCOGS_TOKEN)),
+        ("lastfm", bool(s.LASTFM_API_KEY)),
+        ("spotify", bool(s.SPOTIFY_CLIENT_ID and s.SPOTIFY_CLIENT_SECRET)),
+    ]
+    lines = ["[startup] credentials check:"]
+    for name, ok in statuses:
+        lines.append(f"  {name}: {'ok' if ok else 'missing'}")
+    print("\n".join(lines), flush=True)
+    if not (s.SAMBANOVA_API_KEY_1 or s.SAMBANOVA_API_KEY_2 or s.SAMBANOVA_API_KEY_3
+            or s.HUGGINGFACE_API_KEY or s.NVIDIA_API_KEY):
+        print(
+            "[startup] WARNING: no LLM provider keys configured — "
+            "recommendation endpoint will fail",
+            flush=True,
+        )
+
+
+def _autostart_musicbrainz() -> None:
+    settings = get_settings()
+    if not settings.MUSICBRAINZ_AUTOSTART:
+        print("[mb-autostart] skipped: MUSICBRAINZ_AUTOSTART is disabled", flush=True)
+        return
+    if not settings.MUSICBRAINZ_DOCKER_REPO:
+        print("[mb-autostart] skipped: no MUSICBRAINZ_DOCKER_REPO configured", flush=True)
+        return
+    repo = Path(settings.MUSICBRAINZ_DOCKER_REPO)
+    if not repo.exists():
+        print(f"[mb-autostart] skipped: repo path not found ({repo})", flush=True)
+        return
+    # Best-effort: never let docker errors or absence of the CLI block API startup.
+    try:
+        result = subprocess.run(
+            ["docker", "compose", "up", "-d"],
+            cwd=str(repo),
+            timeout=60,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            print("[mb-autostart] docker compose up -d ok", flush=True)
+        else:
+            print(
+                f"[mb-autostart] docker compose up -d failed (rc={result.returncode}): "
+                f"{(result.stderr or '').strip()[:200]}",
+                flush=True,
+            )
+    except FileNotFoundError:
+        print("[mb-autostart] skipped: docker not available on PATH", flush=True)
+    except subprocess.TimeoutExpired:
+        print("[mb-autostart] timed out after 60s, continuing", flush=True)
+    except Exception as exc:
+        print(f"[mb-autostart] error: {exc!r}", flush=True)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    _credentials_check()
+    _autostart_musicbrainz()
     await create_tables()
     yield
 
@@ -37,13 +111,26 @@ async def session_middleware(request: Request, call_next):
 
 
 app.include_router(profile_router, prefix="/api")
+app.include_router(recommendations_router, prefix="/api")
 
 _BASE = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=_BASE / "static"), name="static")
 
 
 @app.get("/")
-async def index():
+async def index(
+    session_id: str = Depends(get_session_id),
+    db: AsyncSession = Depends(get_db),
+):
+    
+    profile = await profile_service.get_profile(db, session_id)
+    if profile is None:
+        return RedirectResponse(url="/generate", status_code=302)
+    return FileResponse(_BASE / "templates" / "chat.html")
+
+
+@app.get("/generate")
+async def generate_page():
     return FileResponse(_BASE / "templates" / "index.html")
 
 
