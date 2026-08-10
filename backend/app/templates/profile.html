@@ -13,10 +13,10 @@
       <p class="tagline">Meu Perfil</p>
     </header>
 
-    <p><a href="/" style="color:var(--muted);text-decoration:none;">&larr; Voltar</a></p>
+    <p class="nav"><a href="/">&larr; Voltar</a></p>
 
     <section id="loading" class="output">
-      <p style="color:var(--muted);">Carregando...</p>
+      <p class="loading-text">Carregando...</p>
     </section>
 
     <section id="empty" class="output" hidden>
@@ -25,13 +25,13 @@
 
     <section id="view" class="output" hidden>
       <h2>Resumo</h2>
-      <pre id="display"></pre>
+      <pre id="display" class="prose"></pre>
       <button id="edit-btn" class="primary" type="button" style="margin-top:16px;">Editar</button>
     </section>
 
     <section id="catalog" class="output" hidden>
       <h2>Catalogo preferido</h2>
-      <div style="display:flex;gap:8px;align-items:center;">
+      <div class="field-inline">
         <select id="catalog-select">
           <option value="deezer">Deezer</option>
           <option value="itunes">iTunes</option>
@@ -40,17 +40,17 @@
         </select>
         <button id="catalog-save" class="primary" type="button">Salvar</button>
       </div>
-      <p id="catalog-saving" style="color:var(--muted);margin-top:12px;" hidden>Atualizando catalogo...</p>
+      <p id="catalog-saving" class="loading-text" style="margin-top:12px;" hidden>Atualizando catalogo...</p>
     </section>
 
     <section id="edit" class="output" hidden>
       <h2>Editar resumo</h2>
       <textarea id="edit-text" rows="12"></textarea>
-      <div style="margin-top:16px;display:flex;gap:8px;">
+      <div class="button-row">
         <button id="save-btn" class="primary" type="button">Salvar</button>
         <button id="cancel-btn" class="pill" type="button">Cancelar</button>
       </div>
-      <p id="saving" style="color:var(--muted);margin-top:12px;" hidden>Atualizando perfil...</p>
+      <p id="saving" class="loading-text" style="margin-top:12px;" hidden>Atualizando perfil...</p>
     </section>
 
     <div id="error" class="error" hidden></div>

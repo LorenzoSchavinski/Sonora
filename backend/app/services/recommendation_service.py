@@ -27,7 +27,7 @@ class QueryGenerationError(Exception):
 
 
 _PER_PROVIDER_LIMIT = 10
-_ENRICH_CAP = 80
+_ENRICH_CAP = 100
 _ENRICH_CONCURRENCY = 10
 _LLM_TOP_K = 25
 _DEFAULT_LIMIT = 5
@@ -67,10 +67,10 @@ async def generate_recommendations(
         f"[recommend-filter] dropped {dropped} candidates already in recent_recs (kept {len(deduped)})",
         flush=True,
     )
-    to_enrich = deduped[:_ENRICH_CAP]
-    await _enrich_candidates(to_enrich)
+    deduped = deduped[:_ENRICH_CAP]
+    await _enrich_candidates(deduped)
 
-    ranked = rank_candidates(to_enrich, taste_features)
+    ranked = rank_candidates(deduped, taste_features)
 
     # Dev visibility: dump every ranked candidate with its score + enrichment
     # before the top-K slice, so ranking quality (and the long tail dropped
