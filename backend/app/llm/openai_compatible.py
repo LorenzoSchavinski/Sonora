@@ -1,0 +1,67 @@
+import logging
+from typing import AsyncIterator
+
+from openai import AsyncOpenAI
+
+from app.llm.base import LLMMessage, LLMProvider, LLMResponse
+
+logger = logging.getLogger(__name__)
+
+
+class OpenAICompatibleProvider(LLMProvider):
+    """Chat-completions provider for vendors exposing an OpenAI-compatible API.
+
+    Concrete providers subclass this and supply their base URL, key and model.
+    """
+
+    def __init__(self, *, base_url: str, api_key: str, model: str):
+        if not api_key:
+            raise ValueError(f"{type(self).__name__} requires a non-empty api_key")
+        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        self._model_name = model
+
+    def _build_messages(self, messages: list[LLMMessage]) -> list[dict]:
+        return [{"role": msg.role, "content": msg.content} for msg in messages]
+
+    async def generate(
+        self,
+        messages: list[LLMMessage],
+        temperature: float = 0.7,
+        max_tokens: int = 2048,
+    ) -> LLMResponse:
+        logger.info("llm_call provider=%s model=%s", self.__class__.__name__, self._model_name)
+        response = await self._client.chat.completions.create(
+            model=self._model_name,
+            messages=self._build_messages(messages),
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+
+        content = response.choices[0].message.content or ""
+        usage = None
+        if response.usage:
+            usage = {
+                "prompt_tokens": response.usage.prompt_tokens,
+                "completion_tokens": response.usage.completion_tokens,
+            }
+
+        return LLMResponse(content=content, usage=usage)
+
+    async def stream(
+        self,
+        messages: list[LLMMessage],
+        temperature: float = 0.7,
+        max_tokens: int = 2048,
+    ) -> AsyncIterator[str]:
+        stream = await self._client.chat.completions.create(
+            model=self._model_name,
+            messages=self._build_messages(messages),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+        )
+
+        async for chunk in stream:
+            delta = chunk.choices[0].delta
+            if delta.content:
+                yield delta.content

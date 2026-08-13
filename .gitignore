@@ -17,4 +17,6 @@ dist/
 .DS_Store
 Thumbs.db
 backend/sonora.db
+_tmp/
 server.pid
+start_server.ps1
