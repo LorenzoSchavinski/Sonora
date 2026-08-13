@@ -28,6 +28,19 @@ class Settings(BaseSettings):
     SAMBANOVA_PROFILE_MODEL: str = "DeepSeek-V3.2"
     # "low" | "medium" | "high". Applied only to gpt-oss-* models.
     SAMBANOVA_REASONING_EFFORT: str = "low"
+    GOOGLE_AI_STUDIO_API_KEY: str | None = None
+    GROQ_API_KEY: str | None = None
+
+    # Per-role model assignment (v2 pipeline), chosen by benchmark. Provider must
+    # be one of the names registered in app/llm/roles.py.
+    PLANNER_PROVIDER: str = "groq"
+    PLANNER_MODEL: str = "llama-3.3-70b-versatile"
+    PROPOSER_PROVIDER: str = "gemini"
+    PROPOSER_MODEL: str = "gemini-flash-latest"
+    PROFILE_PROVIDER: str = "gemini"
+    PROFILE_MODEL: str = "gemini-flash-latest"
+    RESPONDER_PROVIDER: str = "gemini"
+    RESPONDER_MODEL: str = "gemini-flash-latest"
 
     # Catalog
     # comma-separated subset of: deezer, itunes, youtube, spotify (case/space tolerant)
