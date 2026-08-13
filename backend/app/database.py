@@ -17,7 +17,11 @@ SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=
 
 async def create_tables() -> None:
     # Import models so SQLAlchemy registers them on Base.metadata before create_all.
+    from app.models.conversation import Conversation, Message  # noqa: F401
+    from app.models.feedback import Feedback  # noqa: F401
     from app.models.profile import UserProfile  # noqa: F401
+    from app.models.recommendation import Recommendation  # noqa: F401
+    from app.models.seen_track import SeenTrack  # noqa: F401
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

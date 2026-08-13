@@ -240,4 +240,87 @@ def normalize_loose(text: str) -> str:
     return _WS.sub(" ", text).strip()
 
 
-__all__ = ["normalize_loose"]
+def normalize_dedup_key(text: str) -> str:
+    """Stable cross-provider dedup key: NFKC + kyuujitai fold + casefold +
+    diacritic strip, drops punctuation, preserves CJK (and any other Unicode
+    word characters).
+
+    Unlike normalize_loose this never romanizes — "桜の歌" keeps its CJK form
+    so unrelated CJK titles whose transliterations happen to match do NOT
+    collapse, while "Hello!" and "Hello," still produce the same key. This is
+    the spec §0 "normalized comparison" used for the blocklist and dedup.
+    """
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFKC", text)
+    text = text.translate(_KYUUJITAI_TABLE)
+    text = text.casefold()
+    text = _strip_diacritics(text)
+    text = _NON_ALNUM_SPACE.sub(" ", text)
+    return _WS.sub(" ", text).strip()
+
+
+# Trailing qualifier delimiters: "(...)", "[...]" or a dash-introduced suffix.
+# The dash arm stops at the next dash so only the last segment is considered,
+# and requires whitespace before the dash so intra-word hyphens ("Semi-Live")
+# are never read as a qualifier delimiter.
+_QUALIFIER_SUFFIX = re.compile(
+    r"""(?:
+          \s*\(([^()]*)\)
+        | \s*\[([^\[\]]*)\]
+        | \s+[-–—]\s*([^-–—]*)
+    )\s*$""",
+    re.VERBOSE,
+)
+
+# Versioned whitelist of qualifiers that do NOT change the identity of a track
+# (spec §8). Anything outside this list is part of the title and is kept —
+# "Song (Reprise)" is a different track, "Song (Remastered 2011)" is not.
+_QUALIFIER_BODY = re.compile(
+    r"""^(?:
+          (?:[\w'.]+(?:\s[\w'.]+)*\s)?remix          # "Remix", "Fatboy Slim Remix"
+        | (?:\d{4}\s)?(?:digital\s)?remaster(?:ed)?(?:\s\d{4})?
+        | live(?:\s.*)?                             # "Live", "Live at Wembley"
+        | radio\sedit
+        | (?:single|album)\sversion
+        | acoustic(?:\sversion)?
+        | demo
+        | deluxe(?:\sedition)?
+        | mono
+        | stereo
+        | (?:feat\.?|ft\.?|featuring|with)\s.+      # credits
+    )$""",
+    re.VERBOSE,
+)
+
+
+def canonical_title(title: str) -> str:
+    """Drop trailing whitelisted qualifiers so track versions share one identity.
+
+    Runs before normalization (spec §0 / §8) and repeats so stacked qualifiers
+    collapse: "Song (Live) [Remastered 2011]" → "Song". Stripping never empties
+    the title — a title that is nothing but a qualifier keeps its own text.
+
+    NFKC first so full-width delimiters （） ［］ － strip like their ASCII
+    forms; the never-empty guard then operates on the NFKC'd text.
+    """
+    if not title:
+        return ""
+    current = unicodedata.normalize("NFKC", title).strip()
+    while match := _QUALIFIER_SUFFIX.search(current):
+        body = next(g for g in match.groups() if g is not None).strip()
+        if not _QUALIFIER_BODY.match(body.casefold()):
+            break
+        stripped = current[: match.start()].strip()
+        if not stripped:
+            break
+        current = stripped
+    return current
+
+
+def track_key(artist: str, title: str) -> tuple[str, str]:
+    """The (artist_key, title_key) dedup pair used on every read and write."""
+    return normalize_dedup_key(artist), normalize_dedup_key(canonical_title(title))
+
+
+__all__ = ["normalize_loose", "normalize_dedup_key", "canonical_title", "track_key"]
