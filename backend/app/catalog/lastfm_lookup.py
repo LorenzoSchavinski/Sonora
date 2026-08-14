@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -17,6 +18,9 @@ _TOP_TAG_LIMIT = 5
 # Last.fm's `count` field is a popularity weight (0-100). Filtering by a small
 # floor drops noise tags without losinglegitimate genre tags.
 _MIN_TAG_COUNT = 5
+_BIO_MAX_CHARS = 400
+# Every bio summary ends with a `<a href="...">Read more on Last.fm</a>` link.
+_BIO_LINK_RE = re.compile(r"\s*<a\s+href=.*?</a>\.?\s*$", re.IGNORECASE | re.DOTALL)
 
 _client: httpx.AsyncClient | None = None
 
@@ -55,6 +59,8 @@ def _parse_tags(data: dict | None) -> list[str]:
     if not data:
         return []
     items = data.get("toptags", {}).get("tag", []) or []
+    if not isinstance(items, list):
+        items = [items]
     out: list[str] = []
     for it in items:
         try:
@@ -93,3 +99,54 @@ async def lookup_track(title: str, artist: str) -> dict[str, Any] | None:
         flush=True,
     )
     return {"title": title, "artist": artist, "tags": tags}
+
+
+async def track_top_tags(title: str, artist: str) -> list[str]:
+    """Top tags for a track, count-filtered and capped. Empty on failure.
+
+    Track-only by design (spec §5.2): the caller combines these with MB
+    recording tags, so an artist-tag fallback here would blur the song.
+    """
+    if not title or not artist:
+        return []
+    return _parse_tags(
+        await _call("track.gettoptags", artist=artist, track=title, autocorrect=1)
+    )
+
+
+async def artist_top_tags(artist: str) -> list[str]:
+    """Top tags for an artist, count-filtered and capped. Empty on failure."""
+    if not artist:
+        return []
+    return _parse_tags(await _call("artist.gettoptags", artist=artist, autocorrect=1))
+
+
+async def similar_artists(artist: str, limit: int = 10) -> list[str]:
+    """Last.fm's similar-artist names. Empty on failure."""
+    if not artist:
+        return []
+    data = await _call("artist.getsimilar", artist=artist, autocorrect=1, limit=limit)
+    items = (data or {}).get("similarartists", {}).get("artist") or []
+    if not isinstance(items, list):  # Last.fm collapses a single result to an object
+        items = [items]
+    out: list[str] = []
+    for it in items:
+        name = (it.get("name") or "").strip() if isinstance(it, dict) else ""
+        if name:
+            out.append(name)
+    return out
+
+
+async def artist_bio(artist: str) -> str | None:
+    """Bio summary, link-stripped and cut to a word boundary. None when absent."""
+    if not artist:
+        return None
+    data = await _call("artist.getinfo", artist=artist, autocorrect=1)
+    bio = ((data or {}).get("artist") or {}).get("bio") or {}
+    text = _BIO_LINK_RE.sub("", bio.get("summary") or "").strip()
+    if not text:
+        logger.debug("Last.fm bio missing for %s", artist)
+        return None
+    if len(text) <= _BIO_MAX_CHARS:
+        return text
+    return text[:_BIO_MAX_CHARS].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"

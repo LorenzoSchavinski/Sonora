@@ -121,7 +121,9 @@ def _katakana_to_hiragana(text: str) -> str:
     return "".join(out)
 
 
-_NON_ALNUM_SPACE = re.compile(r"[^\w\s]+", re.UNICODE)
+# Keep Unicode letters, numbers, and whitespace. Punctuation is removed rather
+# than replaced with a separator; underscore is punctuation for this contract.
+_NON_ALNUM = regex.compile(r"[^\p{L}\p{N}\s]+", regex.VERSION1)
 _WS = re.compile(r"\s+")
 
 
@@ -236,7 +238,7 @@ def normalize_loose(text: str) -> str:
     text = _romanize_multiscript(text)
 
     text = text.casefold()
-    text = _NON_ALNUM_SPACE.sub(" ", text)
+    text = _NON_ALNUM.sub("", text)
     return _WS.sub(" ", text).strip()
 
 
@@ -256,7 +258,7 @@ def normalize_dedup_key(text: str) -> str:
     text = text.translate(_KYUUJITAI_TABLE)
     text = text.casefold()
     text = _strip_diacritics(text)
-    text = _NON_ALNUM_SPACE.sub(" ", text)
+    text = _NON_ALNUM.sub("", text)
     return _WS.sub(" ", text).strip()
 
 

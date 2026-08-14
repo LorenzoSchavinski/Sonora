@@ -32,6 +32,7 @@ class CandidateTrack:
     instruments: list[str] = field(default_factory=list)
     alt_sources: list[str] = field(default_factory=list)
     rank_score: float = 0.0
+    primary_artist: str | None = None
 
     @property
     def id(self) -> str:

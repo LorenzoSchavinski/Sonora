@@ -137,6 +137,20 @@ class MemoryService:
             await self.db.flush()
         return message, recs
 
+    async def recent_recommendation_labels(self, session_id: str, limit: int = 50) -> list[str]:
+        """Newest-first "Artist — Title" labels for the query prompt.
+
+        Display form, not the normalized keys: this feeds an LLM prompt, while
+        filtering uses active_blocklist.
+        """
+        result = await self.db.execute(
+            select(Recommendation.artist, Recommendation.title)
+            .where(Recommendation.session_id == session_id)
+            .order_by(Recommendation.created_at.desc(), Recommendation.id.desc())
+            .limit(limit)
+        )
+        return [f"{artist} — {title}" for artist, title in result.all()]
+
     # -- blocklist / seen tracks -------------------------------------------
 
     async def active_blocklist(self, session_id: str) -> set[tuple[str, str]]:

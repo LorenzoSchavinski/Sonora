@@ -1,12 +1,10 @@
 import asyncio
-import json
 import logging
 import re
 from collections import Counter
 
 from app.catalog import enrichment_cascade
 from app.catalog.enrichment_signal import has_enough_genre_signal
-from app.models.profile import RECENT_RECS_MAX
 
 logger = logging.getLogger(__name__)
 
@@ -417,22 +415,3 @@ def format_tracks_for_prompt(tracks: list[dict]) -> str:
     print(f"[playlist-import] sending to LLM (chars={len(result)})", flush=True)
 
     return result
-
-
-def build_recent_recs_payload(tracks: list[dict]) -> str:
-    """Render the imported playlist as a recent_recs JSON payload."""
-    seen: set[str] = set()
-    entries: list[str] = []
-    for t in tracks:
-        artist = (t.get("artist") or "").strip()
-        title = (t.get("title") or "").strip()
-        if not artist or not title:
-            continue
-        entry = f"{artist} — {title}"
-        if entry in seen:
-            continue
-        seen.add(entry)
-        entries.append(entry)
-        if len(entries) >= RECENT_RECS_MAX:
-            break
-    return json.dumps(entries)

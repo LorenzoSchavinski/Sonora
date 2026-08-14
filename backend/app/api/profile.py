@@ -7,15 +7,15 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.llm import get_llm_provider
 from app.llm.prompts.profile_prompt import (
     build_playlist_profile_prompt,
     build_profile_generation_prompt,
 )
+from app.llm.roles import get_llm_for_role
 from app.models.profile import UserProfile
 from app.services import profile_service
+from app.services.memory_service import MemoryService
 from app.services.playlist_import_service import (
-    build_recent_recs_payload,
     extract_tracks_from_playlist,
     format_tracks_for_prompt,
 )
@@ -33,11 +33,14 @@ PreferredCatalog = Literal["deezer", "itunes", "youtube", "spotify"]
 
 
 def _serialize(profile: UserProfile) -> dict:
+    try:
+        taste_features = json.loads(profile.taste_features) if profile.taste_features else {}
+    except ValueError:
+        taste_features = {}
     return {
         "profile_text": profile.profile_text,
         "display_text": profile.display_text,
-        "taste_features": json.loads(profile.taste_features) if profile.taste_features else {},
-        "recent_recs": json.loads(profile.recent_recs) if profile.recent_recs else [],
+        "taste_features": taste_features,
         "profile_version": profile.profile_version,
         "preferred_catalog": profile.preferred_catalog,
     }
@@ -65,7 +68,7 @@ async def generate_from_text(
     """Generate a taste profile from a free-text description."""
     messages = build_profile_generation_prompt(payload.description)
     try:
-        llm = get_llm_provider(phase="profile")
+        llm = get_llm_for_role("profile")
         data = await llm.generate_json(messages, temperature=0.2, max_tokens=3072)
     except Exception as e:
         logger.exception("profile generation from text failed")
@@ -100,17 +103,17 @@ async def generate_from_playlist(
     messages = build_playlist_profile_prompt(tracks_text)
 
     try:
-        llm = get_llm_provider(phase="profile")
+        llm = get_llm_for_role("profile")
         data = await llm.generate_json(messages, temperature=0.2, max_tokens=3072)
     except Exception as e:
         logger.exception("profile generation from playlist failed")
         raise HTTPException(status_code=400, detail=f"{type(e).__name__}: {e}")
 
     profile = await profile_service.save_profile(db, session_id, data)
-    # Seed recent_recs with the imported playlist so those tracks are not recommended again immediately.
-    profile.recent_recs = build_recent_recs_payload(tracks)
+    # The imported playlist counts as already heard, so those tracks land on the
+    # memory blocklist instead of being recommended straight back.
+    await MemoryService(db).add_seen_tracks(session_id, tracks, source="playlist_import")
     await db.commit()
-    await db.refresh(profile)
     return _serialize(profile)
 
 
