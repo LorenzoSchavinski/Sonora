@@ -172,3 +172,22 @@ async def _lookup_track_inner(
         album = await _get_json(f"/album/{album_id}")
 
     return _pick(track, _genres(album))
+
+
+async def related_artists(artist: str, limit: int = 10) -> list[str]:
+    """Deezer's related-artist names for `artist`. Empty on miss or failure."""
+    if not artist:
+        return []
+    search = await _get_json("/search/artist", params={"q": artist, "limit": 1})
+    artist_id = _deezer_id((_first_search_result(search) or {}).get("id"))
+    if artist_id is None:
+        logger.debug("Deezer missed artist: %s", artist)
+        return []
+
+    related = await _get_json(f"/artist/{artist_id}/related", params={"limit": limit})
+    names: list[str] = []
+    for item in (related or {}).get("data") or []:
+        name = (item.get("name") or "").strip() if isinstance(item, dict) else ""
+        if name:
+            names.append(name)
+    return names[:limit]

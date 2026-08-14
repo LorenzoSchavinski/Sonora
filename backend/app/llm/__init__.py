@@ -74,8 +74,16 @@ class LLMFallbackChain(LLMProvider):
         messages: list[LLMMessage],
         temperature: float = 0.7,
         max_tokens: int = 2048,
+        *,
+        response_format: dict | None = None,
     ) -> LLMResponse:
-        return await self._call("generate", messages, temperature=temperature, max_tokens=max_tokens)
+        return await self._call(
+            "generate",
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+        )
 
     async def generate_json(
         self,

@@ -57,8 +57,13 @@ class LLMProvider(ABC):
         messages: list[LLMMessage],
         temperature: float = 0.7,
         max_tokens: int = 2048,
+        *,
+        response_format: dict | None = None,
     ) -> LLMResponse:
-        """Single-turn completion. Returns full response."""
+        """Single-turn completion. Returns full response.
+
+        ``response_format`` controls provider structured output.
+        """
         ...
 
     @abstractmethod

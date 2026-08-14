@@ -1,11 +1,9 @@
-import re
 from collections import OrderedDict
 
 from app.catalog.search.candidate import CandidateTrack
+from app.catalog.text_normalize import track_key
 
 _FALLBACK_PRIORITY = ("deezer", "itunes", "youtube", "spotify")
-_PUNCT = re.compile(r"[^\w\s]", re.UNICODE)
-_WS = re.compile(r"\s+")
 
 _SCALAR_FIELDS = (
     "preview_url",
@@ -34,14 +32,10 @@ def dedup_and_merge(
     if not candidates:
         return []
 
-    def _norm(text: str) -> str:
-        cleaned = _PUNCT.sub(" ", (text or "").lower().strip())
-        return _WS.sub(" ", cleaned).strip()
-
     groups: "OrderedDict[tuple[str, str], list[CandidateTrack]]" = OrderedDict()
-    for cand in candidates:
-        key = (_norm(cand.title), _norm(cand.artist))
-        groups.setdefault(key, []).append(cand)
+    for candidate in candidates:
+        key = track_key(candidate.artist, candidate.title)
+        groups.setdefault(key, []).append(candidate)
 
     merged: list[CandidateTrack] = []
     for group in groups.values():

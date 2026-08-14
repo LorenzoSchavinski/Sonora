@@ -28,14 +28,19 @@ class OpenAICompatibleProvider(LLMProvider):
         messages: list[LLMMessage],
         temperature: float = 0.7,
         max_tokens: int = 2048,
+        *,
+        response_format: dict | None = None,
     ) -> LLMResponse:
         logger.info("llm_call provider=%s model=%s", self.__class__.__name__, self._model_name)
-        response = await self._client.chat.completions.create(
-            model=self._model_name,
-            messages=self._build_messages(messages),
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
+        request = {
+            "model": self._model_name,
+            "messages": self._build_messages(messages),
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if response_format is not None:
+            request["response_format"] = response_format
+        response = await self._client.chat.completions.create(**request)
 
         content = response.choices[0].message.content or ""
         usage = None

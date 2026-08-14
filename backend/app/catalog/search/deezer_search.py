@@ -27,32 +27,34 @@ async def search_deezer(query: str, limit: int = 10) -> list[CandidateTrack]:
         data = response.json()
     except httpx.HTTPError as exc:
         print(f"[deezer-search] http error for {query!r}: {type(exc).__name__}: {exc}", flush=True)
-        return []
+        raise
 
-    items = data.get("data") or []
-    if not items:
-        return []
-    return [_parse(item) for item in items if isinstance(item, dict)]
+    if not isinstance(data, dict):
+        raise ValueError("Deezer response must be a dictionary")
+    if "error" in data:
+        raise ValueError(f"Deezer API error: {data['error']!r}")
+
+    return [_parse(item) for item in data.get("data", []) if item.get("id")]
 
 
 def _parse(item: dict) -> CandidateTrack:
     artist = item.get("artist") or {}
     album = item.get("album") or {}
-    track_id = str(item["id"])
-    artist_id = artist.get("id")
-    album_id = album.get("id")
+    artist_name = artist.get("name", "")
     duration = item.get("duration")
+    duration_ms = int(duration) * 1000 if isinstance(duration, (int, float)) else None
     return CandidateTrack(
         source="deezer",
-        source_id=track_id,
+        source_id=str(item["id"]),
         title=item.get("title", ""),
-        artist=artist.get("name", ""),
+        artist=artist_name,
+        primary_artist=artist_name,
         album=album.get("title"),
-        cover_url=album.get("cover_xl") or album.get("cover_big"),
-        preview_url=item.get("preview"),
-        external_url=item.get("link"),
-        duration_ms=duration * 1000 if isinstance(duration, int) else None,
-        deezer_track_id=track_id,
-        deezer_artist_id=str(artist_id) if artist_id is not None else None,
-        deezer_album_id=str(album_id) if album_id is not None else None,
+        cover_url=album.get("cover_xl") or album.get("cover_big") or album.get("cover"),
+        preview_url=item.get("preview") or None,
+        external_url=item.get("link", ""),
+        duration_ms=duration_ms,
+        deezer_track_id=str(item["id"]),
+        deezer_artist_id=str(artist["id"]) if artist.get("id") is not None else None,
+        deezer_album_id=str(album["id"]) if album.get("id") is not None else None,
     )

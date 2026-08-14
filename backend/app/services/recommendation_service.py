@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections import Counter
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,18 +13,28 @@ from app.catalog.search.deezer_search import search_deezer
 from app.catalog.search.itunes_search import search_itunes
 from app.catalog.search.spotify_search import search_spotify
 from app.catalog.search.youtube_search import search_youtube
+from app.catalog.text_normalize import track_key
 from app.config import get_settings
 from app.llm import get_llm_provider
 from app.llm.base import extract_json_object
 from app.llm.prompts.query_prompt import build_query_prompt
 from app.llm.prompts.recommendation_prompt import build_recommendation_prompt
-from app.models.profile import RECENT_RECS_MAX, UserProfile
+from app.models.profile import UserProfile
+from app.services.artist_discography import more_by_artist_proposals
+from app.services.catalog_verifier import VerificationBatch, verify_proposals
+from app.services.constraints import ConstraintSet
 from app.services.dedup import dedup_and_merge
+from app.services.memory_service import MemoryService
+from app.services.planner import PlanDecision
+from app.services.proposer import propose_tracks
 from app.services.ranker import rank_candidates
 
 
 class QueryGenerationError(Exception):
     pass
+
+
+logger = logging.getLogger(__name__)
 
 
 _PER_PROVIDER_LIMIT = 10
@@ -34,37 +45,112 @@ _DEFAULT_LIMIT = 5
 _LIMIT_MIN = 1
 _LIMIT_MAX = 10
 _DEFAULT_SUMMARY = "Tracks selected from your profile."
+_EMPTY_VERIFICATION_SUMMARY = "No verified tracks were found for this request."
 _DEFAULT_REASON = "Selected from your profile."
 _MAX_QUERIES = 8
-_KNOWN_PROVIDERS = {"deezer", "itunes", "youtube", "spotify"}
+_KNOWN_PROVIDERS = ("deezer", "itunes", "youtube", "spotify")
 
 
-def _enabled_providers() -> set[str]:
+def _provider_order() -> list[str]:
     raw = get_settings().CATALOG_PROVIDERS or ""
-    return {p.strip().lower() for p in raw.split(",") if p.strip()} & _KNOWN_PROVIDERS
+    return [
+        provider
+        for provider in (part.strip().lower() for part in raw.split(","))
+        if provider in _KNOWN_PROVIDERS
+    ]
+
+
+def _source_counts(candidates: list[CandidateTrack]) -> dict[str, int]:
+    return dict(Counter(candidate.source for candidate in candidates))
+
+
+def _verification_counts(
+    proposed_count: int, verification: VerificationBatch
+) -> dict[str, int]:
+    counts = verification.counts
+    return {
+        "proposed": proposed_count,
+        "strict_resolved": counts.strict_resolved,
+        "ambiguous": counts.ambiguous,
+        "hallucinated": counts.hallucinated,
+        "dropped_no_preview": counts.dropped_no_preview,
+        "dropped_invalid_source_id": counts.dropped_invalid_source_id,
+        "search_error": counts.search_error,
+    }
 
 
 async def generate_recommendations(
     profile: UserProfile,
     message: str | None,
-    limit: int,
+    limit: int | None,
+    session_id: str,
     db: AsyncSession,
+    plan: PlanDecision | None = None,
+    constraints: ConstraintSet | None = None,
 ) -> dict:
     taste_features = _parse_taste_features(profile.taste_features)
-    recent_recs = _parse_recent_recs(profile.recent_recs)
     final_limit = _clamp_limit(limit)
     profile_text = (profile.profile_text or profile.display_text or "").strip()
+    verification_counts: dict[str, int] | None = None
+    source_counts: dict[str, int] = {}
 
-    llm = get_llm_provider()
+    memory = MemoryService(db)
+    # The user message (when any) was already persisted by planner.plan, which
+    # reads the conversation context first (spec §3 ordering) — never here, so
+    # it is saved exactly once.
+    blocklist = await memory.active_blocklist(session_id)
 
-    queries = await _generate_queries(llm, message, profile_text, taste_features, recent_recs)
-
-    flat_candidates, source_counts = await _fan_out_searches(queries)
+    if plan is None or constraints is None:
+        recent_labels = await memory.recent_recommendation_labels(session_id)
+        llm = get_llm_provider()
+        queries = await _generate_queries(
+            llm, message, profile_text, taste_features, recent_labels
+        )
+        flat_candidates, source_counts = await _fan_out_searches(queries)
+        flat_candidates = [
+            candidate
+            for candidate in flat_candidates
+            if isinstance(candidate.source_id, str) and candidate.source_id.strip()
+        ]
+        for candidate in flat_candidates:
+            if isinstance(candidate.primary_artist, str):
+                primary_artist = candidate.primary_artist.strip()
+                if primary_artist:
+                    candidate.artist = primary_artist
+    else:
+        if constraints.gates.focus_artist is not None:
+            proposals = await more_by_artist_proposals(
+                constraints.gates.focus_artist,
+                session_id,
+                constraints.proposer.desired_count,
+            )
+        else:
+            proposals = await propose_tracks(plan, constraints)
+        verification = await verify_proposals(
+            proposals,
+            _provider_order(),
+            per_name_limit=5,
+        )
+        flat_candidates = verification.candidates
+        verification_counts = _verification_counts(len(proposals), verification)
+        source_counts = _source_counts(flat_candidates)
+        if not flat_candidates:
+            summary_text = _EMPTY_VERIFICATION_SUMMARY
+            await memory.save_assistant_message(session_id, summary_text, [])
+            await db.commit()
+            return {
+                "items": [],
+                "summary": summary_text,
+                "source_counts": {},
+                "verification_counts": verification_counts,
+            }
+        llm = get_llm_provider()
 
     deduped = dedup_and_merge(flat_candidates, profile.preferred_catalog)
-    deduped, dropped = _filter_already_recommended(deduped, recent_recs)
+    deduped, dropped = _filter_blocked(deduped, blocklist)
     print(
-        f"[recommend-filter] dropped {dropped} candidates already in recent_recs (kept {len(deduped)})",
+        f"[recommend-filter] dropped {dropped} candidates already seen or recommended "
+        f"(kept {len(deduped)})",
         flush=True,
     )
     deduped = deduped[:_ENRICH_CAP]
@@ -105,28 +191,22 @@ async def generate_recommendations(
     reasons = {pick["id"]: pick.get("reason") or _DEFAULT_REASON for pick in llm_picks}
     by_id = {c.id: c for c in top_ranked}
 
-    items = [
-        _candidate_to_item(by_id[cid], reasons.get(cid, _DEFAULT_REASON))
-        for cid in selected_ids
-        if cid in by_id
-    ]
+    selected = [by_id[cid] for cid in selected_ids if cid in by_id]
+    items = [_candidate_to_item(c, reasons.get(c.id, _DEFAULT_REASON)) for c in selected]
+    summary_text = summary or _DEFAULT_SUMMARY
 
-    # Prepend newest, dedup keeping first occurrence, cap to most-recent N.
-    updated = [f"{item['artist']} — {item['title']}" for item in items] + recent_recs
-    seen: set[str] = set()
-    merged: list[str] = []
-    for entry in updated:
-        if entry in seen:
-            continue
-        seen.add(entry)
-        merged.append(entry)
-    profile.recent_recs = json.dumps(merged[:RECENT_RECS_MAX])
+    await memory.save_assistant_message(
+        session_id,
+        summary_text,
+        [_candidate_to_recommendation(c, reasons.get(c.id, _DEFAULT_REASON)) for c in selected],
+    )
     await db.commit()
 
     return {
         "items": items,
-        "summary": summary or _DEFAULT_SUMMARY,
+        "summary": summary_text,
         "source_counts": source_counts,
+        "verification_counts": verification_counts,
     }
 
 
@@ -135,10 +215,10 @@ async def _generate_queries(
     message: str | None,
     profile_text: str,
     taste_features: dict,
-    recent_recs: list[str],
+    recent_labels: list[str],
 ) -> list[str]:
     """LLM-driven artist query generation. Raises QueryGenerationError on failure."""
-    messages = build_query_prompt(message, profile_text, taste_features, recent_recs)
+    messages = build_query_prompt(message, profile_text, taste_features, recent_labels)
     # Two transport paths against the same LLM: structured JSON mode first,
     # then plain text + manual JSON extraction. Both failing means the
     # provider is unreachable or broken.
@@ -184,42 +264,19 @@ def _parse_taste_features(raw: str | None) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _parse_recent_recs(raw: str | None) -> list[str]:
-    if not raw:
-        return []
-    try:
-        parsed = json.loads(raw)
-    except (ValueError, TypeError):
-        return []
-    if not isinstance(parsed, list):
-        return []
-    return [entry for entry in parsed if isinstance(entry, str)]
-
-
-def _filter_already_recommended(
+def _filter_blocked(
     candidates: list[CandidateTrack],
-    recent_recs: list[str],
+    blocklist: set[tuple[str, str]],
 ) -> tuple[list[CandidateTrack], int]:
-    """Drop candidates whose Artist - Title already appears in recent_recs.
+    """Drop candidates whose canonical key is on the memory blocklist.
     Returns (filtered_candidates, dropped_count)."""
-    if not candidates or not recent_recs:
+    if not blocklist:
         return candidates, 0
 
-    def _norm(s: str) -> str:
-        s = s.lower().strip()
-        s = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in s)
-        return " ".join(s.split())
-
-    seen = {_norm(entry) for entry in recent_recs}
     kept: list[CandidateTrack] = []
     dropped = 0
     for cand in candidates:
-        artist = (cand.artist or "").strip()
-        title = (cand.title or "").strip()
-        if not artist or not title:
-            kept.append(cand)
-            continue
-        if _norm(f"{artist} — {title}") in seen:
+        if track_key(cand.artist, cand.title) in blocklist:
             dropped += 1
             continue
         kept.append(cand)
@@ -249,15 +306,30 @@ _PROVIDER_SEARCHERS = {
 async def _fan_out_searches(
     queries: list[str],
 ) -> tuple[list[CandidateTrack], dict[str, int]]:
-    enabled = _enabled_providers()
+    enabled = _provider_order()
     if not enabled:
         raise RuntimeError("No catalog providers enabled (CATALOG_PROVIDERS is empty)")
-    searchers = [_PROVIDER_SEARCHERS[name] for name in _PROVIDER_SEARCHERS if name in enabled]
+    searchers = [_PROVIDER_SEARCHERS[name] for name in enabled]
 
-    async def _one_query(query: str) -> list[list[CandidateTrack]]:
-        return await asyncio.gather(
-            *[fn(query, _PER_PROVIDER_LIMIT) for fn in searchers]
+    async def _one_query(
+        query: str,
+    ) -> list[list[CandidateTrack]]:
+        provider_results = await asyncio.gather(
+            *[fn(query, _PER_PROVIDER_LIMIT) for fn in searchers],
+            return_exceptions=True,
         )
+        healthy_results: list[list[CandidateTrack]] = []
+        for provider_name, tracks in zip(enabled, provider_results):
+            if isinstance(tracks, Exception):
+                logger.warning(
+                    "legacy catalog provider %s failed for %r: %s",
+                    provider_name,
+                    query,
+                    tracks,
+                )
+                continue
+            healthy_results.append(tracks)
+        return healthy_results
 
     per_query = await asyncio.gather(*[_one_query(q) for q in queries])
 
@@ -443,4 +515,21 @@ def _candidate_to_item(cand: CandidateTrack, reason: str) -> dict:
         "country": cand.country,
         "bpm": cand.bpm,
         "reason": reason,
+    }
+
+
+def _candidate_to_recommendation(cand: CandidateTrack, reason: str) -> dict:
+    """Shape MemoryService.save_assistant_message persists as a Recommendation row."""
+    return {
+        "source": cand.source,
+        "source_id": cand.source_id,
+        "title": cand.title,
+        "artist": cand.artist,
+        "album": cand.album,
+        "cover_url": cand.cover_url,
+        "preview_url": cand.preview_url,
+        # external_url is NOT NULL on the row; catalog searches may omit it.
+        "external_url": cand.external_url or "",
+        "explanation": reason,
+        "genres": cand.genres,
     }

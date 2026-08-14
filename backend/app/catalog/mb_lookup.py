@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from typing import Any
 
 import asyncpg
@@ -55,9 +56,14 @@ def _split_artists(artist: str) -> list[str]:
 
 logger = logging.getLogger(__name__)
 
+# A pool-init failure only disables MB for this long: the backend is routinely
+# started before the MB docker stack finishes booting and must recover on its own.
+_POOL_INIT_RETRY_COOLDOWN_S = 60.0
+
 _pool: asyncpg.Pool | None = None
 _pool_lock: asyncio.Lock | None = None
-_disabled = False
+_disabled = False  # config-level opt-out, permanent
+_init_failed_at: float | None = None
 
 
 def _get_pool_lock() -> asyncio.Lock:
@@ -130,7 +136,7 @@ LIMIT 1
 
 
 async def _get_pool() -> asyncpg.Pool | None:
-    global _pool, _disabled
+    global _pool, _disabled, _init_failed_at
     if _disabled:
         return None
     if _pool is not None:
@@ -144,6 +150,11 @@ async def _get_pool() -> asyncpg.Pool | None:
         if not settings.MUSICBRAINZ_ENABLED:
             _disabled = True
             return None
+        if _init_failed_at is not None:
+            elapsed = time.monotonic() - _init_failed_at
+            if elapsed < _POOL_INIT_RETRY_COOLDOWN_S:
+                return None
+            logger.info("MusicBrainz pool init retry after %.0fs cooldown", elapsed)
         try:
             _pool = await asyncpg.create_pool(
                 dsn=settings.MUSICBRAINZ_DB_URL,
@@ -152,21 +163,35 @@ async def _get_pool() -> asyncpg.Pool | None:
                 command_timeout=settings.MUSICBRAINZ_QUERY_TIMEOUT,
                 server_settings={"application_name": settings.MUSICBRAINZ_USER_AGENT},
             )
+            _init_failed_at = None
             return _pool
         except Exception as exc:
-            logger.warning("MusicBrainz pool init failed, disabling MB lookup: %s", exc)
-            _disabled = True
+            _init_failed_at = time.monotonic()
+            logger.warning(
+                "MusicBrainz pool init failed, disabling MB lookup for %ds: %s",
+                int(_POOL_INIT_RETRY_COOLDOWN_S), exc,
+            )
             return None
 
 
-async def _try(pool: asyncpg.Pool, query: str, p1: str, p2: str) -> asyncpg.Record | None:
+async def _try(pool: asyncpg.Pool, query: str, *params: Any) -> asyncpg.Record | None:
     """Run a single parameterised query; swallows errors so the caller can continue."""
     try:
         async with pool.acquire() as conn:
-            return await conn.fetchrow(query, p1, p2)
+            return await conn.fetchrow(query, *params)
     except Exception as exc:
         logger.warning("MB query failed: %s", exc)
         return None
+
+
+async def _try_all(pool: asyncpg.Pool, query: str, *params: Any) -> list[asyncpg.Record]:
+    """Multi-row variant of `_try`."""
+    try:
+        async with pool.acquire() as conn:
+            return await conn.fetch(query, *params)
+    except Exception as exc:
+        logger.debug("MB query failed: %s", exc)
+        return []
 
 
 def _row_to_dict(row: asyncpg.Record) -> dict[str, Any]:
@@ -222,3 +247,266 @@ async def lookup_track(title: str, artist: str) -> dict[str, Any] | None:
             return result
     print(f"[mb-lookup] miss: {label_artist} — {label_title}", flush=True)
     return None
+
+
+# Artist-level primitives for the constraint builder (spec §5.1/§5.2/§6.2).
+# Same canonical-row rule as `_LOOKUP_QUERY`: the most annotated row wins, id
+# breaks ties, so repeated lookups of an ambiguous name stay stable.
+#
+# Genres have two independent sources and both are needed: the curated
+# `l_*_genre` relationships, plus folksonomy tags whose name exists in
+# `musicbrainz.genre` (the split `_LOOKUP_QUERY` uses). Neither subsumes the
+# other — an entity can carry a curated genre with no matching tag row.
+
+
+def _merge_unique(*groups: list[str] | None) -> list[str]:
+    """Concatenate name lists, first occurrence wins, case-insensitive dedup."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        for name in group or []:
+            key = name.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(name)
+    return out
+
+
+# Aliases participate in the match so "Beatles" resolves to "The Beatles".
+_ARTIST_QUERY = """
+WITH candidates AS (
+    SELECT artist_id, mbid, name, comment
+    FROM app_search.artist_norm
+    WHERE normalized_loose = $1
+    UNION
+    SELECT an.artist_id, an.mbid, an.name, an.comment
+    FROM app_search.artist_alias_norm aa
+    JOIN app_search.artist_norm an ON an.artist_id = aa.artist_id
+    WHERE aa.normalized_loose = $1
+)
+SELECT
+    c.artist_id,
+    c.mbid::text AS mbid,
+    c.name,
+    c.comment,
+    ac.country_iso AS country_code,
+    (SELECT array_agg(DISTINCT cg.name)
+     FROM musicbrainz.l_artist_genre lag
+     JOIN musicbrainz.genre cg ON cg.id = lag.entity1
+     WHERE lag.entity0 = c.artist_id) AS curated_genres,
+    array_agg(DISTINCT t.name) FILTER (WHERE g.name IS NOT NULL) AS tag_genres,
+    array_agg(DISTINCT t.name) FILTER (WHERE t.name IS NOT NULL AND g.name IS NULL) AS tags
+FROM candidates c
+LEFT JOIN musicbrainz.artist_tag at ON at.artist = c.artist_id AND at.count > 0
+LEFT JOIN musicbrainz.tag t ON t.id = at.tag
+LEFT JOIN musicbrainz.genre g ON g.name = t.name
+LEFT JOIN app_search.artist_country ac ON ac.artist_id = c.artist_id
+GROUP BY c.artist_id, c.mbid, c.name, c.comment, ac.country_iso
+ORDER BY
+    cardinality(curated_genres) DESC NULLS LAST,
+    count(DISTINCT t.name) DESC NULLS LAST,
+    c.artist_id
+LIMIT 1
+"""
+
+
+async def resolve_artist(name: str) -> dict[str, Any] | None:
+    """Canonicalize an artist name against MB.
+
+    Returns {artist_id, mbid, name, genres, tags, country_code, comment} or None
+    when unmatched / MB unavailable. `country_code` is ISO 3166-1 alpha-2 or None.
+    """
+    if not name:
+        return None
+    pool = await _get_pool()
+    if pool is None:
+        return None
+    loose = normalize_loose(name)
+    if not loose:
+        return None
+    row = await _try(pool, _ARTIST_QUERY, loose)
+    if row is None:
+        logger.debug("MB artist unresolved: %s", name)
+        return None
+    return {
+        "artist_id": int(row["artist_id"]),
+        "mbid": row["mbid"],
+        "name": row["name"],
+        "genres": _merge_unique(row["curated_genres"], row["tag_genres"]),
+        "tags": list(row["tags"] or []),
+        "country_code": row["country_code"],
+        "comment": row["comment"],
+    }
+
+
+# How many of the seed's tags define its style profile. Beyond ~8 the tail is
+# noise ("seen live", label names) and dilutes the overlap count.
+_SEED_TAG_LIMIT = 8
+
+_TAG_NEIGHBORS_QUERY = """
+WITH seed_tags AS (
+    SELECT at.tag
+    FROM musicbrainz.artist_tag at
+    WHERE at.artist = $1 AND at.count > 0
+    ORDER BY at.count DESC
+    LIMIT $4
+)
+SELECT
+    a.name,
+    a.id AS artist_id,
+    count(DISTINCT at2.tag) AS overlap
+FROM musicbrainz.artist_tag at2
+JOIN musicbrainz.artist a ON a.id = at2.artist
+WHERE at2.tag IN (SELECT tag FROM seed_tags)
+  AND at2.artist <> $1
+  AND at2.count > 0
+GROUP BY a.id, a.name
+HAVING count(DISTINCT at2.tag) >= $2
+ORDER BY overlap DESC, sum(at2.count) DESC, a.id
+LIMIT $3
+"""
+
+
+async def artist_tag_neighbors(
+    artist_id: int,
+    min_shared: int = 2,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """Artists sharing at least `min_shared` of the seed's top tags.
+
+    Pure stylistic similarity from the MB folksonomy — no co-listening signal.
+    Returns [{name, artist_id, overlap}], empty when MB is unavailable.
+    """
+    pool = await _get_pool()
+    if pool is None:
+        return []
+    rows = await _try_all(
+        pool, _TAG_NEIGHBORS_QUERY, artist_id, min_shared, limit, _SEED_TAG_LIMIT
+    )
+    return [
+        {"name": r["name"], "artist_id": int(r["artist_id"]), "overlap": int(r["overlap"])}
+        for r in rows
+    ]
+
+
+# l_artist_artist only holds artist-artist links, so every row already qualifies
+# (member of band, collaboration, sibling, ...) — no link_type filter needed.
+_RELATIONSHIPS_QUERY = """
+SELECT a.name, min(a.id) AS artist_id
+FROM musicbrainz.l_artist_artist laa
+JOIN musicbrainz.artist a
+     ON a.id = CASE WHEN laa.entity0 = $1 THEN laa.entity1 ELSE laa.entity0 END
+WHERE laa.entity0 = $1 OR laa.entity1 = $1
+GROUP BY a.name
+ORDER BY min(a.id)
+LIMIT $2
+"""
+
+
+async def artist_relationships(artist_id: int, limit: int = 10) -> list[str]:
+    """Names of artists directly related to `artist_id` in MB. Empty when unavailable."""
+    pool = await _get_pool()
+    if pool is None:
+        return []
+    rows = await _try_all(pool, _RELATIONSHIPS_QUERY, artist_id, limit)
+    return [r["name"] for r in rows]
+
+
+_ARTIST_RECORDINGS_QUERY = """
+SELECT
+    rn.recording_id,
+    rn.mbid::text AS mbid,
+    rn.name AS title,
+    an.name AS artist_name
+FROM app_search.recording_norm rn
+JOIN app_search.artist_norm an ON an.artist_id = rn.artist_id
+WHERE rn.artist_id = $1
+ORDER BY rn.recording_id ASC
+"""
+
+
+async def list_artist_recordings(artist_id: int) -> list[dict]:
+    """List canonical recordings for an artist in stable recording id order."""
+    pool = await _get_pool()
+    if pool is None:
+        return []
+    rows = await _try_all(pool, _ARTIST_RECORDINGS_QUERY, artist_id)
+    return [
+        {
+            "recording_id": int(row["recording_id"]),
+            "mbid": row["mbid"],
+            "title": row["title"],
+            "artist_name": row["artist_name"],
+        }
+        for row in rows
+    ]
+
+
+# Artist is optional (title-only seeds); when given it matches the credited
+# artist name or any of its aliases, same pattern as `_LOOKUP_QUERY`.
+# Tags stay recording-bound here — artist tags would blur the song's own style.
+_RECORDING_QUERY = """
+SELECT
+    rn.recording_id,
+    rn.mbid::text AS mbid,
+    rn.name AS title,
+    an.name AS artist_name,
+    rn.artist_id,
+    (SELECT array_agg(DISTINCT cg.name)
+     FROM musicbrainz.l_genre_recording lgr
+     JOIN musicbrainz.genre cg ON cg.id = lgr.entity0
+     WHERE lgr.entity1 = rn.recording_id) AS curated_genres,
+    array_agg(DISTINCT t.name) FILTER (WHERE g.name IS NOT NULL) AS tag_genres,
+    array_agg(DISTINCT t.name) FILTER (WHERE t.name IS NOT NULL AND g.name IS NULL) AS tags
+FROM app_search.recording_norm rn
+JOIN app_search.artist_norm an ON an.artist_id = rn.artist_id
+LEFT JOIN musicbrainz.recording_tag rt ON rt.recording = rn.recording_id AND rt.count > 0
+LEFT JOIN musicbrainz.tag t ON t.id = rt.tag
+LEFT JOIN musicbrainz.genre g ON g.name = t.name
+WHERE rn.normalized_loose = $1
+  AND (
+    $2::text IS NULL
+    OR an.normalized_loose = $2
+    OR EXISTS (
+        SELECT 1 FROM app_search.artist_alias_norm aa
+        WHERE aa.artist_id = rn.artist_id
+          AND aa.normalized_loose = $2
+    )
+  )
+GROUP BY rn.recording_id, rn.mbid, rn.name, an.name, rn.artist_id
+ORDER BY
+    cardinality(curated_genres) DESC NULLS LAST,
+    count(DISTINCT t.name) DESC NULLS LAST,
+    rn.recording_id
+LIMIT 1
+"""
+
+
+async def resolve_recording(title: str, artist: str | None = None) -> dict[str, Any] | None:
+    """Canonicalize a song seed against MB.
+
+    Returns {recording_id, mbid, title, artist_name, artist_id, genres, tags} or
+    None when unmatched / MB unavailable.
+    """
+    if not title:
+        return None
+    pool = await _get_pool()
+    if pool is None:
+        return None
+    title_loose = normalize_loose(_clean_title(title))
+    if not title_loose:
+        return None
+    artist_loose = normalize_loose(_primary_artist(artist)) if artist else None
+    row = await _try(pool, _RECORDING_QUERY, title_loose, artist_loose or None)
+    if row is None:
+        logger.debug("MB recording unresolved: %s — %s", artist or "?", title)
+        return None
+    return {
+        "recording_id": int(row["recording_id"]),
+        "mbid": row["mbid"],
+        "title": row["title"],
+        "artist_name": row["artist_name"],
+        "artist_id": int(row["artist_id"]),
+        "genres": _merge_unique(row["curated_genres"], row["tag_genres"]),
+        "tags": list(row["tags"] or []),
+    }
