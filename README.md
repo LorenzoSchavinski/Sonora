@@ -5,10 +5,13 @@ Sistema de recomendação musical conversacional. O usuário descreve seu gosto 
 ## Como funciona
 
 1. **Geração de perfil** — a partir de uma descrição textual ou de uma playlist importada, um modelo de linguagem interpreta o gosto musical do usuário e produz um perfil estruturado (gêneros, características, assinatura de gosto).
-2. **Busca em catálogo** — faixas candidatas são buscadas em múltiplos provedores (Deezer, iTunes, YouTube Music, Spotify).
-3. **Enriquecimento de metadados** — cada candidata é enriquecida com gêneros, tags, data de lançamento e outros metadados vindos de MusicBrainz (fonte primária, banco Postgres auto-hospedado), com Last.fm e Discogs como fallback.
-4. **Ranqueamento** — as faixas enriquecidas são ranqueadas contra o perfil de gosto do usuário.
-5. **Resposta** — o resultado final é apresentado ao usuário via chat.
+2. **Planejamento de intenção** — cada mensagem do chat passa por um planejador (LLM) que extrai a ação e as flags de intenção (artista/gênero/país desejado, exclusões, novidade, etc.).
+3. **Proposta e verificação** — um segundo LLM propõe faixas com base na intenção e no perfil; cada proposta é verificada deterministicamente contra os catálogos reais (nada não-verificado chega ao usuário).
+4. **Enriquecimento de metadados** — cada candidata verificada é enriquecida com gêneros, tags, data de lançamento e outros metadados vindos de MusicBrainz (fonte primária, banco Postgres auto-hospedado), com Last.fm, Deezer e Discogs como fontes complementares.
+5. **Filtros e ranqueamento** — filtros determinísticos (artista/gênero/país excluído, já visto) e um ranqueador sensível à intenção selecionam e ordenam as faixas.
+6. **Resposta** — um terceiro LLM escreve a resposta final com justificativas por faixa, validada deterministicamente antes de chegar ao usuário via chat.
+
+Mensagens sem texto (recomendação simples "baseada no perfil") usam um caminho legado mais simples (geração de query → busca → ranqueamento por perfil), mantido em paralelo ao fluxo acima.
 
 Construído com FastAPI, SQLAlchemy (async) e SQLite/Postgres.
 
@@ -22,7 +25,12 @@ Construído com FastAPI, SQLAlchemy (async) e SQLite/Postgres.
 
 Copie `.env.example` para `.env` e preencha as variáveis relevantes:
 
-**LLM (pelo menos um provedor é obrigatório)**
+**LLM — fluxo principal (obrigatório para qualquer mensagem com texto)**
+- `GROQ_API_KEY` — planejador de intenção (`llama-3.3-70b-versatile`)
+- `GOOGLE_AI_STUDIO_API_KEY` — geração de perfil, proposta e resposta final (`gemini-flash-latest`); tier gratuito é 5 RPM / 20 RPD
+- `GET /health` mostra o provedor/modelo resolvido por papel — útil para confirmar as chaves antes de testar
+
+**LLM — fluxo legado (recomendação sem mensagem de texto; pelo menos um provedor abaixo)**
 - `SAMBANOVA_API_KEY_1` / `_2` / `_3` — chain de fallback, `_3` tem prioridade mais alta
 - `SAMBANOVA_MODEL`, `SAMBANOVA_PROFILE_MODEL`, `SAMBANOVA_REASONING_EFFORT`
 - `NVIDIA_API_KEY`, `NVIDIA_MODEL`
@@ -75,7 +83,7 @@ As tabelas do banco são criadas automaticamente no startup.
 backend/app/
 ├── api/            # rotas FastAPI (perfil, recomendações)
 ├── catalog/         # provedores de busca e enriquecimento (MusicBrainz, Last.fm, Discogs, Deezer/iTunes/YouTube/Spotify)
-├── llm/             # provedores de LLM (SambaNova, NVIDIA, HuggingFace) e prompts
+├── llm/             # provedores de LLM (Groq, Gemini — fluxo principal; SambaNova/NVIDIA/HuggingFace — fluxo legado) e prompts
 ├── models/           # modelos SQLAlchemy
 ├── services/         # geração de perfil, ranqueamento, deduplicação, importação de playlist
 ├── templates/        # páginas HTML servidas diretamente pelo FastAPI
