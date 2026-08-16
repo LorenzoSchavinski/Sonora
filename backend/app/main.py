@@ -14,26 +14,38 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.profile import get_session_id, router as profile_router
 from app.api.recommendations import router as recommendations_router
+from app.catalog import mb_lookup
 from app.config import get_settings
 from app.database import create_tables, get_db
+from app.logging_config import configure_logging
 from app.services import profile_service
 
 
 def _credentials_check() -> None:
     s = get_settings()
-    statuses: list[tuple[str, bool]] = [
+    # Required: at least one legacy LLM provider key, plus both v2 role
+    # providers (groq for planner, google-ai-studio/gemini for
+    # proposer/profile/responder per app/llm/roles.py's default assignment).
+    required: list[tuple[str, bool]] = [
         ("sambanova-1", bool(s.SAMBANOVA_API_KEY_1)),
         ("sambanova-2", bool(s.SAMBANOVA_API_KEY_2)),
         ("sambanova-3", bool(s.SAMBANOVA_API_KEY_3)),
         ("huggingface", bool(s.HUGGINGFACE_API_KEY)),
         ("nvidia", bool(s.NVIDIA_API_KEY)),
+        ("groq", bool(s.GROQ_API_KEY)),
+        ("google-ai-studio", bool(s.GOOGLE_AI_STUDIO_API_KEY)),
+    ]
+    # Optional: gap-fill enrichers, informational only, never blocking.
+    optional: list[tuple[str, bool]] = [
         ("discogs", bool(s.DISCOGS_TOKEN)),
         ("lastfm", bool(s.LASTFM_API_KEY)),
         ("spotify", bool(s.SPOTIFY_CLIENT_ID and s.SPOTIFY_CLIENT_SECRET)),
     ]
     lines = ["[startup] credentials check:"]
-    for name, ok in statuses:
+    for name, ok in required:
         lines.append(f"  {name}: {'ok' if ok else 'missing'}")
+    for name, ok in optional:
+        lines.append(f"  {name} (optional): {'ok' if ok else 'missing'}")
     print("\n".join(lines), flush=True)
     if not (s.SAMBANOVA_API_KEY_1 or s.SAMBANOVA_API_KEY_2 or s.SAMBANOVA_API_KEY_3
             or s.HUGGINGFACE_API_KEY or s.NVIDIA_API_KEY):
@@ -42,6 +54,38 @@ def _credentials_check() -> None:
             "recommendation endpoint will fail",
             flush=True,
         )
+    if not s.GROQ_API_KEY:
+        print(
+            "[startup] WARNING: GROQ_API_KEY missing — v2 planner role has no "
+            "provider, the v2 recommendation path will fail",
+            flush=True,
+        )
+    if not s.GOOGLE_AI_STUDIO_API_KEY:
+        print(
+            "[startup] WARNING: GOOGLE_AI_STUDIO_API_KEY missing — v2 proposer/"
+            "profile/responder roles have no provider, the v2 recommendation "
+            "path will fail",
+            flush=True,
+        )
+    _print_role_assignment()
+
+
+def _print_role_assignment() -> None:
+    """Resolved role→provider→model for the v2 pipeline (llm/roles.py /
+    config.py are the source of truth), so a glance at startup output
+    confirms which providers/models the v2 path will actually call.
+    No keys/secrets in this output."""
+    s = get_settings()
+    assignment = {
+        "planner": (s.PLANNER_PROVIDER, s.PLANNER_MODEL),
+        "proposer": (s.PROPOSER_PROVIDER, s.PROPOSER_MODEL),
+        "profile": (s.PROFILE_PROVIDER, s.PROFILE_MODEL),
+        "responder": (s.RESPONDER_PROVIDER, s.RESPONDER_MODEL),
+    }
+    lines = ["[startup] v2 role assignment:"]
+    for role, (provider, model) in assignment.items():
+        lines.append(f"  {role}: {provider}/{model}")
+    print("\n".join(lines), flush=True)
 
 
 def _autostart_musicbrainz() -> None:
@@ -84,6 +128,7 @@ def _autostart_musicbrainz() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    configure_logging()
     _credentials_check()
     _autostart_musicbrainz()
     await create_tables()
@@ -137,3 +182,17 @@ async def generate_page():
 @app.get("/profile")
 async def profile_page():
     return FileResponse(_BASE / "templates" / "profile.html")
+
+
+@app.get("/health")
+async def health():
+    s = get_settings()
+    return {
+        "musicbrainz": mb_lookup.pool_status(),
+        "llm_roles": {
+            "planner": {"provider": s.PLANNER_PROVIDER, "model": s.PLANNER_MODEL},
+            "proposer": {"provider": s.PROPOSER_PROVIDER, "model": s.PROPOSER_MODEL},
+            "profile": {"provider": s.PROFILE_PROVIDER, "model": s.PROFILE_MODEL},
+            "responder": {"provider": s.RESPONDER_PROVIDER, "model": s.RESPONDER_MODEL},
+        },
+    }

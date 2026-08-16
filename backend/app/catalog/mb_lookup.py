@@ -86,53 +86,90 @@ def _get_pool_lock() -> asyncio.Lock:
 # (live takes, comps, regional releases). GROUP BY includes rn.recording_id so
 # each candidate stays its own row, then ORDER BY picks the one with the most
 # distinct genres (then tags, then recording_id) before LIMIT 1.
+#
+# Release year: computed in the outer SELECT, over the already-picked row.
+# Spec §9 pins canonical-row selection to metadata richness and never to the
+# earliest year, so the year must not reach the inner ORDER BY — running it
+# after LIMIT 1 makes that structurally impossible (and costs one lookup
+# instead of one per candidate row). Dates live in release_country plus
+# release_unknown_country; a release missing from both has no known date.
 _LOOKUP_QUERY = """
+WITH picked AS (
+    SELECT
+        rn.recording_id,
+        rn.mbid::text AS mbid,
+        rn.name AS title,
+        an.name AS artist,
+        array_agg(DISTINCT g.name) FILTER (WHERE g.name IS NOT NULL) AS genres,
+        array_agg(DISTINCT t.name) FILTER (
+            WHERE t.name IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM musicbrainz.genre WHERE name = t.name)
+        ) AS tags,
+        ac.country_name AS country,
+        array_agg(DISTINCT ri.instrument_name) FILTER (
+            WHERE ri.instrument_name IS NOT NULL
+        ) AS instruments
+    FROM app_search.recording_norm rn
+    JOIN app_search.artist_norm an ON an.artist_id = rn.artist_id
+    LEFT JOIN (
+        SELECT rt.recording AS recording_id, NULL::int AS artist_id, rt.tag
+        FROM musicbrainz.recording_tag rt
+        WHERE rt.count > 0
+        UNION ALL
+        SELECT NULL::int AS recording_id, at.artist AS artist_id, at.tag
+        FROM musicbrainz.artist_tag at
+        WHERE at.count > 0
+    ) tag_src
+           ON tag_src.recording_id = rn.recording_id
+           OR tag_src.artist_id = rn.artist_id
+    LEFT JOIN musicbrainz.tag t ON tag_src.tag = t.id
+    LEFT JOIN musicbrainz.genre g ON g.name = t.name
+    LEFT JOIN app_search.artist_country ac ON ac.artist_id = rn.artist_id
+    LEFT JOIN app_search.recording_instruments ri ON ri.recording_id = rn.recording_id
+    WHERE rn.normalized_loose = $1
+      AND (
+        an.normalized_loose = $2
+        OR EXISTS (
+            SELECT 1 FROM app_search.artist_alias_norm aa
+            WHERE aa.artist_id = rn.artist_id
+              AND aa.normalized_loose = $2
+        )
+      )
+    GROUP BY rn.recording_id, rn.mbid, rn.name, an.name, ac.country_name
+    ORDER BY
+        count(DISTINCT g.name) DESC NULLS LAST,
+        count(DISTINCT t.name) DESC NULLS LAST,
+        rn.recording_id
+    LIMIT 1
+)
 SELECT
-    rn.mbid::text AS mbid,
-    rn.name AS title,
-    an.name AS artist,
-    array_agg(DISTINCT g.name) FILTER (WHERE g.name IS NOT NULL) AS genres,
-    array_agg(DISTINCT t.name) FILTER (
-        WHERE t.name IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM musicbrainz.genre WHERE name = t.name)
-    ) AS tags,
-    ac.country_name AS country,
-    array_agg(DISTINCT ri.instrument_name) FILTER (
-        WHERE ri.instrument_name IS NOT NULL
-    ) AS instruments
-FROM app_search.recording_norm rn
-JOIN app_search.artist_norm an ON an.artist_id = rn.artist_id
-LEFT JOIN (
-    SELECT rt.recording AS recording_id, NULL::int AS artist_id, rt.tag
-    FROM musicbrainz.recording_tag rt
-    WHERE rt.count > 0
-    UNION ALL
-    SELECT NULL::int AS recording_id, at.artist AS artist_id, at.tag
-    FROM musicbrainz.artist_tag at
-    WHERE at.count > 0
-) tag_src
-       ON tag_src.recording_id = rn.recording_id
-       OR tag_src.artist_id = rn.artist_id
-LEFT JOIN musicbrainz.tag t ON tag_src.tag = t.id
-LEFT JOIN musicbrainz.genre g ON g.name = t.name
-LEFT JOIN app_search.artist_country ac ON ac.artist_id = rn.artist_id
-LEFT JOIN app_search.recording_instruments ri ON ri.recording_id = rn.recording_id
-WHERE rn.normalized_loose = $1
-  AND (
-    an.normalized_loose = $2
-    OR EXISTS (
-        SELECT 1 FROM app_search.artist_alias_norm aa
-        WHERE aa.artist_id = rn.artist_id
-          AND aa.normalized_loose = $2
-    )
-  )
-GROUP BY rn.recording_id, rn.mbid, rn.name, an.name, ac.country_name
-ORDER BY
-    count(DISTINCT g.name) DESC NULLS LAST,
-    count(DISTINCT t.name) DESC NULLS LAST,
-    rn.recording_id
-LIMIT 1
+    picked.*,
+    (
+        SELECT min(rel.date_year)
+        FROM musicbrainz.track tr
+        JOIN musicbrainz.medium med ON med.id = tr.medium
+        JOIN (
+            SELECT release, date_year FROM musicbrainz.release_country
+            UNION ALL
+            SELECT release, date_year FROM musicbrainz.release_unknown_country
+        ) rel ON rel.release = med.release
+        WHERE tr.recording = picked.recording_id
+          AND rel.date_year IS NOT NULL
+    ) AS release_year
+FROM picked
 """
+
+
+def pool_status() -> dict[str, Any]:
+    """Snapshot of the module-level pool state for /health — read-only, does
+    not itself trigger a connection attempt."""
+    if _disabled:
+        return {"status": "disabled"}
+    if _pool is not None:
+        return {"status": "up", "size": _pool.get_size()}
+    if _init_failed_at is not None:
+        return {"status": "init_failed"}
+    return {"status": "not_started"}
 
 
 async def _get_pool() -> asyncpg.Pool | None:
@@ -203,14 +240,16 @@ def _row_to_dict(row: asyncpg.Record) -> dict[str, Any]:
         "tags": list(row["tags"] or []),
         "country": row["country"],
         "instruments": list(row["instruments"] or []),
+        "release_year": row["release_year"],
     }
 
 
 async def lookup_track(title: str, artist: str) -> dict[str, Any] | None:
     """Lookup (title, artist) in MB via loose-normalized exact match.
 
-    Returns {title, artist, mbid, genres, tags, country, instruments} or None.
-    Lists may be empty; country may be None.
+    Returns {title, artist, mbid, genres, tags, country, instruments,
+    release_year} or None. Lists may be empty; country (a NAME, not a code)
+    and release_year may be None.
     """
     label_artist = artist or "?"
     label_title = title or "?"
@@ -273,6 +312,15 @@ def _merge_unique(*groups: list[str] | None) -> list[str]:
 
 
 # Aliases participate in the match so "Beatles" resolves to "The Beatles".
+#
+# The ranking columns are computed in the `scored` CTE and ordered in the
+# outer SELECT, not inline: Postgres only resolves a bare SELECT-list alias
+# in ORDER BY (the "output column name" rule); the moment it's wrapped in a
+# function call — `cardinality(curated_genres)` — Postgres stops treating it
+# as the alias and looks for a real input column instead, raising "column
+# curated_genres does not exist". Wrapping the scoring in a CTE makes
+# `curated_genres` a genuine output column of `scored`, hence a real input
+# column to the outer query, which resolves correctly.
 _ARTIST_QUERY = """
 WITH candidates AS (
     SELECT artist_id, mbid, name, comment
@@ -283,29 +331,34 @@ WITH candidates AS (
     FROM app_search.artist_alias_norm aa
     JOIN app_search.artist_norm an ON an.artist_id = aa.artist_id
     WHERE aa.normalized_loose = $1
+),
+scored AS (
+    SELECT
+        c.artist_id,
+        c.mbid::text AS mbid,
+        c.name,
+        c.comment,
+        ac.country_iso AS country_code,
+        (SELECT array_agg(DISTINCT cg.name)
+         FROM musicbrainz.l_artist_genre lag
+         JOIN musicbrainz.genre cg ON cg.id = lag.entity1
+         WHERE lag.entity0 = c.artist_id) AS curated_genres,
+        array_agg(DISTINCT t.name) FILTER (WHERE g.name IS NOT NULL) AS tag_genres,
+        array_agg(DISTINCT t.name) FILTER (WHERE t.name IS NOT NULL AND g.name IS NULL) AS tags,
+        count(DISTINCT t.name) AS tag_count
+    FROM candidates c
+    LEFT JOIN musicbrainz.artist_tag at ON at.artist = c.artist_id AND at.count > 0
+    LEFT JOIN musicbrainz.tag t ON t.id = at.tag
+    LEFT JOIN musicbrainz.genre g ON g.name = t.name
+    LEFT JOIN app_search.artist_country ac ON ac.artist_id = c.artist_id
+    GROUP BY c.artist_id, c.mbid, c.name, c.comment, ac.country_iso
 )
-SELECT
-    c.artist_id,
-    c.mbid::text AS mbid,
-    c.name,
-    c.comment,
-    ac.country_iso AS country_code,
-    (SELECT array_agg(DISTINCT cg.name)
-     FROM musicbrainz.l_artist_genre lag
-     JOIN musicbrainz.genre cg ON cg.id = lag.entity1
-     WHERE lag.entity0 = c.artist_id) AS curated_genres,
-    array_agg(DISTINCT t.name) FILTER (WHERE g.name IS NOT NULL) AS tag_genres,
-    array_agg(DISTINCT t.name) FILTER (WHERE t.name IS NOT NULL AND g.name IS NULL) AS tags
-FROM candidates c
-LEFT JOIN musicbrainz.artist_tag at ON at.artist = c.artist_id AND at.count > 0
-LEFT JOIN musicbrainz.tag t ON t.id = at.tag
-LEFT JOIN musicbrainz.genre g ON g.name = t.name
-LEFT JOIN app_search.artist_country ac ON ac.artist_id = c.artist_id
-GROUP BY c.artist_id, c.mbid, c.name, c.comment, ac.country_iso
+SELECT artist_id, mbid, name, comment, country_code, curated_genres, tag_genres, tags
+FROM scored
 ORDER BY
     cardinality(curated_genres) DESC NULLS LAST,
-    count(DISTINCT t.name) DESC NULLS LAST,
-    c.artist_id
+    tag_count DESC NULLS LAST,
+    artist_id
 LIMIT 1
 """
 
@@ -445,39 +498,46 @@ async def list_artist_recordings(artist_id: int) -> list[dict]:
 # Artist is optional (title-only seeds); when given it matches the credited
 # artist name or any of its aliases, same pattern as `_LOOKUP_QUERY`.
 # Tags stay recording-bound here — artist tags would blur the song's own style.
+# Same CTE-wrapped ranking as `_ARTIST_QUERY`, same reason: a function-wrapped
+# alias in ORDER BY does not resolve against the SELECT list in Postgres.
 _RECORDING_QUERY = """
-SELECT
-    rn.recording_id,
-    rn.mbid::text AS mbid,
-    rn.name AS title,
-    an.name AS artist_name,
-    rn.artist_id,
-    (SELECT array_agg(DISTINCT cg.name)
-     FROM musicbrainz.l_genre_recording lgr
-     JOIN musicbrainz.genre cg ON cg.id = lgr.entity0
-     WHERE lgr.entity1 = rn.recording_id) AS curated_genres,
-    array_agg(DISTINCT t.name) FILTER (WHERE g.name IS NOT NULL) AS tag_genres,
-    array_agg(DISTINCT t.name) FILTER (WHERE t.name IS NOT NULL AND g.name IS NULL) AS tags
-FROM app_search.recording_norm rn
-JOIN app_search.artist_norm an ON an.artist_id = rn.artist_id
-LEFT JOIN musicbrainz.recording_tag rt ON rt.recording = rn.recording_id AND rt.count > 0
-LEFT JOIN musicbrainz.tag t ON t.id = rt.tag
-LEFT JOIN musicbrainz.genre g ON g.name = t.name
-WHERE rn.normalized_loose = $1
-  AND (
-    $2::text IS NULL
-    OR an.normalized_loose = $2
-    OR EXISTS (
-        SELECT 1 FROM app_search.artist_alias_norm aa
-        WHERE aa.artist_id = rn.artist_id
-          AND aa.normalized_loose = $2
-    )
-  )
-GROUP BY rn.recording_id, rn.mbid, rn.name, an.name, rn.artist_id
+WITH scored AS (
+    SELECT
+        rn.recording_id,
+        rn.mbid::text AS mbid,
+        rn.name AS title,
+        an.name AS artist_name,
+        rn.artist_id,
+        (SELECT array_agg(DISTINCT cg.name)
+         FROM musicbrainz.l_genre_recording lgr
+         JOIN musicbrainz.genre cg ON cg.id = lgr.entity0
+         WHERE lgr.entity1 = rn.recording_id) AS curated_genres,
+        array_agg(DISTINCT t.name) FILTER (WHERE g.name IS NOT NULL) AS tag_genres,
+        array_agg(DISTINCT t.name) FILTER (WHERE t.name IS NOT NULL AND g.name IS NULL) AS tags,
+        count(DISTINCT t.name) AS tag_count
+    FROM app_search.recording_norm rn
+    JOIN app_search.artist_norm an ON an.artist_id = rn.artist_id
+    LEFT JOIN musicbrainz.recording_tag rt ON rt.recording = rn.recording_id AND rt.count > 0
+    LEFT JOIN musicbrainz.tag t ON t.id = rt.tag
+    LEFT JOIN musicbrainz.genre g ON g.name = t.name
+    WHERE rn.normalized_loose = $1
+      AND (
+        $2::text IS NULL
+        OR an.normalized_loose = $2
+        OR EXISTS (
+            SELECT 1 FROM app_search.artist_alias_norm aa
+            WHERE aa.artist_id = rn.artist_id
+              AND aa.normalized_loose = $2
+        )
+      )
+    GROUP BY rn.recording_id, rn.mbid, rn.name, an.name, rn.artist_id
+)
+SELECT recording_id, mbid, title, artist_name, artist_id, curated_genres, tag_genres, tags
+FROM scored
 ORDER BY
     cardinality(curated_genres) DESC NULLS LAST,
-    count(DISTINCT t.name) DESC NULLS LAST,
-    rn.recording_id
+    tag_count DESC NULLS LAST,
+    recording_id
 LIMIT 1
 """
 

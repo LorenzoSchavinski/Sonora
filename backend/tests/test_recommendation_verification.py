@@ -6,6 +6,7 @@ from app.services.constraints.model import (
     Gates,
     GroundingContext,
     ProposerDirectives,
+    RankerContext,
     RankerDirectives,
 )
 from app.services.planner import PlanDecision
@@ -17,6 +18,7 @@ def _constraints() -> ConstraintSet:
         grounding=GroundingContext(seed_artists=[], seed_songs=[], hints=[]),
         gates=Gates(
             artist_blocks=set(),
+            track_blocks=set(),
             focus_artist=None,
             exclude_genres=[],
             genre_gate=None,
@@ -32,6 +34,7 @@ def _constraints() -> ConstraintSet:
             exclude_genres_active=False,
             profile_neutral=True,
         ),
+        ranker_context=RankerContext(),
         proposer=ProposerDirectives(
             active_blocklist=set(),
             profile_grounded_only=False,
@@ -56,8 +59,17 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
             candidates=[], counts=VerificationCounts(search_error=1)
         )
 
+    pools_seen: list[list] = []
+
+    async def fake_respond_v2(_message, _plan, _constraints, pool, _funnel, _limit):
+        pools_seen.append(list(pool))
+        return recommendation_service._V2Response(
+            picks=[], summary="nothing found", counts={"delivered": 0}
+        )
+
     monkeypatch.setattr(recommendation_service, "propose_tracks", fake_propose)
     monkeypatch.setattr(recommendation_service, "verify_proposals", fake_verify)
+    monkeypatch.setattr(recommendation_service, "_respond_v2", fake_respond_v2)
 
     result = await recommendation_service.generate_recommendations(
         profile,
@@ -69,8 +81,12 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
         constraints=_constraints(),
     )
 
+    # §12 zero-verified path: the reply comes from the responder seam with an
+    # empty pool, and the funnel reports every downstream stage as zero.
     assert result["items"] == []
+    assert result["summary"] == "nothing found"
     assert result["source_counts"] == {}
+    assert pools_seen == [[]]
     assert result["verification_counts"] == {
         "proposed": 1,
         "strict_resolved": 0,
@@ -79,4 +95,8 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
         "dropped_no_preview": 0,
         "dropped_invalid_source_id": 0,
         "search_error": 1,
+        "post_seen_filter": 0,
+        "post_gates": 0,
+        "ranked": 0,
+        "delivered": 0,
     }

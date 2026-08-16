@@ -32,6 +32,9 @@ class OpenAICompatibleProvider(LLMProvider):
         response_format: dict | None = None,
     ) -> LLMResponse:
         logger.info("llm_call provider=%s model=%s", self.__class__.__name__, self._model_name)
+        if logger.isEnabledFor(logging.DEBUG):
+            prompt_text = "\n".join(f"--- {m.role} ---\n{m.content}" for m in messages)
+            logger.debug("llm_prompt provider=%s model=%s\n%s", self.__class__.__name__, self._model_name, prompt_text)
         request = {
             "model": self._model_name,
             "messages": self._build_messages(messages),
@@ -43,6 +46,7 @@ class OpenAICompatibleProvider(LLMProvider):
         response = await self._client.chat.completions.create(**request)
 
         content = response.choices[0].message.content or ""
+        logger.debug("llm_response provider=%s model=%s\n%s", self.__class__.__name__, self._model_name, content)
         usage = None
         if response.usage:
             usage = {

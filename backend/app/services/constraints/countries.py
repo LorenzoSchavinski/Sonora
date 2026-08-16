@@ -1,8 +1,11 @@
-"""Planner country strings → ISO-3166 alpha-2 (spec §5.7).
+"""Country strings → ISO-3166 alpha-2 (spec §5.7).
 
 Static table over the PT/EN planner vocabulary for common markets; valid
 alpha-2 codes pass through. Unmappable values are dropped by the builder,
 logged, never guessed.
+
+Also the enrichment boundary's name→code map (spec §9): MusicBrainz reports an
+artist country as an English NAME, and downstream compares codes only.
 """
 from app.catalog.text_normalize import normalize_dedup_key
 
@@ -47,6 +50,39 @@ _COUNTRY_TABLE = {
     "australia": "AU",
     "nigeria": "NG",
     "africa do sul": "ZA", "south africa": "ZA",
+    "peru": "PE",
+    "venezuela": "VE",
+    "uruguai": "UY", "uruguay": "UY",
+    "equador": "EC", "ecuador": "EC",
+    "bolivia": "BO",
+    "paraguai": "PY", "paraguay": "PY",
+    "republica dominicana": "DO", "dominican republic": "DO",
+    "porto rico": "PR", "puerto rico": "PR",
+    "nova zelandia": "NZ", "new zealand": "NZ",
+    "republica tcheca": "CZ", "tchequia": "CZ",
+    "czechia": "CZ", "czech republic": "CZ",
+    "hungria": "HU", "hungary": "HU",
+    "romenia": "RO", "romania": "RO",
+    "ucrania": "UA", "ukraine": "UA",
+    "croacia": "HR", "croatia": "HR",
+    "servia": "RS", "serbia": "RS",
+    "israel": "IL",
+    "filipinas": "PH", "philippines": "PH",
+    "indonesia": "ID",
+    "malasia": "MY", "malaysia": "MY",
+    "singapura": "SG", "singapore": "SG",
+    "tailandia": "TH", "thailand": "TH",
+    "vietna": "VN", "vietnam": "VN",
+    "taiwan": "TW",
+    "hong kong": "HK",
+    "egito": "EG", "egypt": "EG",
+    "marrocos": "MA", "morocco": "MA",
+    "gana": "GH", "ghana": "GH",
+    "quenia": "KE", "kenya": "KE",
+    "senegal": "SN",
+    "angola": "AO",
+    "mocambique": "MZ", "mozambique": "MZ",
+    "cabo verde": "CV", "cape verde": "CV",
 }
 
 

@@ -10,7 +10,7 @@ from app.api import recommendations
 from app.models.profile import UserProfile
 from app.services.constraints import ConflictOverride, ConstraintSet, build_constraints
 from app.services.constraints import builder, hints, seed_resolution
-from app.services.constraints.model import ResolvedArtist
+from app.services.constraints.model import RankerContext, ResolvedArtist
 from app.services.memory_service import MemoryService
 from app.services.planner import PlanDecision, PlanFlags, ScopedValues
 
@@ -117,7 +117,7 @@ async def test_canonical_artist_conflict_overrides(catalog, memory):
     )
     assert isinstance(out, ConflictOverride)
     assert out.reason == "artist_conflict"
-    assert out.followup_question == builder.CONFLICT_ARTIST_PT.format(artist="Beatles")
+    assert out.followup_question == builder.CONFLICT_ARTIST_EN.format(artist="Beatles")
 
 
 async def test_normalized_equality_conflict_without_mb(catalog, memory):
@@ -141,7 +141,7 @@ async def test_fuzzy_genre_conflict_overrides(catalog, memory):
     )
     assert isinstance(out, ConflictOverride)
     assert out.reason == "genre_conflict"
-    assert out.followup_question == builder.CONFLICT_GENRE_PT.format(genre="metalcore")
+    assert out.followup_question == builder.CONFLICT_GENRE_EN.format(genre="metalcore")
 
 
 async def test_below_threshold_genres_do_not_conflict(catalog, memory):
@@ -154,6 +154,17 @@ async def test_below_threshold_genres_do_not_conflict(catalog, memory):
     assert out.gates.exclude_genres == ["rock"]
     assert out.ranker.exclude_genres_active is True
     assert out.gates.genre_gate is None  # non-exclusive → no gate
+
+
+async def test_empty_exclusive_genres_yield_no_gate(catalog, memory):
+    """§3.1: exclusive with empty values is invalid — the planner drops it at
+    parse time; the builder mirrors the country_gate guard as defense in
+    depth, since an empty exclusive gate would block everything."""
+    out = await build_constraints(
+        _decision(genres_wanted=ScopedValues(values=[], exclusive=True)),
+        SESSION, memory,
+    )
+    assert out.gates.genre_gate is None
 
 
 async def test_no_conflict_composes_a_constraint_set(catalog, memory):
@@ -287,6 +298,71 @@ async def test_seed_song_artist_is_not_blocked(catalog, memory):
         SESSION, memory,
     )
     assert "queen" not in out.gates.artist_blocks
+
+
+# -- §5.2 seed-song track blocks -------------------------------------------
+
+async def test_resolved_seed_song_blocks_its_canonical_key(catalog, memory):
+    catalog.recordings["bohemian rhapsody"] = _recording_row(
+        "Bohemian Rhapsody", "Queen", 7, genres=["rock"]
+    )
+    out = await build_constraints(
+        _decision(similar_to_songs=[{"artist": "", "title": "bohemian rhapsody"}]),
+        SESSION, memory,
+    )
+    assert out.gates.track_blocks == {("queen", "bohemian rhapsody")}
+
+
+async def test_unresolved_seed_song_blocks_the_raw_pair(catalog, memory):
+    """No MB hit, but the planner gave an artist — the key is still formable,
+    qualifier-stripped like every other dedup key (§0)."""
+    out = await build_constraints(
+        _decision(similar_to_songs=[{"artist": "Duster", "title": "Sub Rosa (Live)"}]),
+        SESSION, memory,
+    )
+    assert out.gates.track_blocks == {("duster", "sub rosa")}
+
+
+async def test_title_only_unresolved_seed_song_cannot_be_blocked(catalog, memory):
+    out = await build_constraints(
+        _decision(similar_to_songs=[{"artist": "", "title": "Unknown Song"}]),
+        SESSION, memory,
+    )
+    assert out.gates.track_blocks == set()
+    assert "seed_song_unblockable:Unknown Song" in out.degraded
+
+
+# -- §11 ranker context ----------------------------------------------------
+
+async def test_ranker_context_carries_profile_and_exposure(db, catalog, memory):
+    db.add(
+        UserProfile(
+            session_id=SESSION,
+            taste_features='{"genres": ["Shoegaze"], "artists_core": ["Slowdive"]}',
+        )
+    )
+    await db.flush()
+    await memory.save_assistant_message(
+        SESSION,
+        "reply",
+        [{"title": "Alison", "artist": "Slowdive", "source": "deezer",
+          "genres": ["Shoegaze"]}],
+    )
+    out = await build_constraints(
+        _decision(genres_wanted=ScopedValues(values=["jazz"])), SESSION, memory
+    )
+    assert out.ranker_context == RankerContext(
+        profile_genres=["shoegaze"],
+        core_artist_keys={"slowdive"},
+        artist_exposure={"slowdive": 1},
+        genre_exposure={"shoegaze": 1},
+        genres_wanted_active=True,
+    )
+
+
+async def test_empty_profile_yields_the_neutral_ranker_context(catalog, memory):
+    out = await build_constraints(_decision(), SESSION, memory)
+    assert out.ranker_context == RankerContext()
 
 
 # -- phase-2 Last.fm gap-fill (§5.1, §5.2) ---------------------------------
@@ -459,6 +535,22 @@ async def test_proposer_directives_restate_exclusions_and_blocklist(catalog, mem
     assert "coldplay" in out.gates.artist_blocks
 
 
+async def test_novelty_avoid_core_artists_carry_display_names(db, catalog, memory):
+    """The proposer prompt renders avoid_core_artists verbatim for the LLM, so
+    they carry the profile's display names; hard enforcement stays with the
+    normalized RankerContext.core_artist_keys."""
+    db.add(
+        UserProfile(
+            session_id=SESSION,
+            taste_features='{"genres": ["rock"], "artists_core": ["The Beatles"]}',
+        )
+    )
+    await db.flush()
+    out = await build_constraints(_decision(wants_novelty=True), SESSION, memory)
+    assert out.proposer.avoid_core_artists == ["The Beatles"]
+    assert out.ranker_context.core_artist_keys == {"the beatles"}
+
+
 # -- §5.9 fresh guard ------------------------------------------------------
 
 async def test_fresh_without_exposure_is_instruction_only(catalog, memory):
@@ -471,6 +563,20 @@ async def test_fresh_with_exposure_enables_both(catalog, memory):
     await memory.save_assistant_message(
         SESSION, "reply", [{"title": "T", "artist": "A", "source": "deezer"}]
     )
+    out = await build_constraints(_decision(wants_fresh=True), SESSION, memory)
+    assert out.ranker.fresh is True
+    assert out.proposer.fresh_instruction is True
+
+
+async def test_fresh_with_genre_only_exposure_enables_both(catalog, memory):
+    """§5.9: "ANY exposure records" — a genre-only hit (no artist) must also
+    let fresh through, not just artist_exposure."""
+    await memory.save_assistant_message(
+        SESSION, "reply",
+        [{"title": "T", "artist": "", "source": "deezer", "genres": ["shoegaze"]}],
+    )
+    assert await memory.artist_exposure(SESSION) == {}
+    assert await memory.genre_exposure(SESSION) == {"shoegaze": 1}
     out = await build_constraints(_decision(wants_fresh=True), SESSION, memory)
     assert out.ranker.fresh is True
     assert out.proposer.fresh_instruction is True
@@ -493,7 +599,7 @@ async def test_conflicting_plan_returns_ask_followup_envelope(db, catalog, monke
 
     result = await recommendations.recommend(payload, session_id=SESSION, db=db)
 
-    question = builder.CONFLICT_ARTIST_PT.format(artist="Beatles")
+    question = builder.CONFLICT_ARTIST_EN.format(artist="Beatles")
     assert result == {"items": [], "summary": question, "source_counts": {}}
     recent = await MemoryService(db).get_recent_messages(SESSION)
     assert [(m.role, m.content) for m in recent] == [("assistant", question)]

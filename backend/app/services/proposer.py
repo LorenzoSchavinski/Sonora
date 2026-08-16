@@ -21,16 +21,25 @@ _PROPOSAL_RESPONSE_FORMAT = {
         "name": "proposed_tracks",
         "strict": True,
         "schema": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "artist": {"type": "string"},
-                    "title": {"type": "string"},
+            # Top-level object, not array: some OpenAI-compatible providers
+            # (Groq) reject a top-level array under strict json_schema mode.
+            "type": "object",
+            "properties": {
+                "tracks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "artist": {"type": "string"},
+                            "title": {"type": "string"},
+                        },
+                        "required": ["artist", "title"],
+                        "additionalProperties": False,
+                    },
                 },
-                "required": ["artist", "title"],
-                "additionalProperties": False,
             },
+            "required": ["tracks"],
+            "additionalProperties": False,
         },
     },
 }
@@ -54,6 +63,8 @@ def _parse_tracks(content: object) -> list[object] | None:
     except json.JSONDecodeError:
         return None
 
+    if isinstance(value, dict):
+        value = value.get("tracks")
     if not isinstance(value, list):
         return None
     return value
@@ -126,5 +137,11 @@ async def propose_tracks(
 
         raw_tracks = _parse_tracks(response.content)
         if raw_tracks is None:
+            logger.warning("[proposer] response was not a parseable {\"tracks\": [...]} payload")
             return []
-        return _clean_tracks(raw_tracks, constraints)
+        cleaned = _clean_tracks(raw_tracks, constraints)
+        logger.info(
+            "[proposer] proposed %d track(s) (raw=%d, blocklist=%d)",
+            len(cleaned), len(raw_tracks), len(constraints.proposer.active_blocklist),
+        )
+        return cleaned

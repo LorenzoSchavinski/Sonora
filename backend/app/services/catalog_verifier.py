@@ -246,7 +246,9 @@ async def verify_proposals(
         else:
             counts.ambiguous += 1
 
-    return VerificationBatch(
+    batch = VerificationBatch(
         candidates=[accepted[key].candidate for key in accepted_order],
         counts=counts,
     )
+    logger.info("[catalog-verifier] counts=%s", vars(batch.counts))
+    return batch

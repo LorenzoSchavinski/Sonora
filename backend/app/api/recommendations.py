@@ -16,12 +16,13 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/recommendations", tags=["recommendations"])
 
-# Fixed reply templates for non-recommend actions (spec §3.2). User-facing PT.
-PROFILE_CONFIRMATION_PT = "Anotado! Atualizei seu perfil: {summary}."
-PROFILE_APOLOGY_PT = (
-    "Não consegui atualizar seu perfil agora. Pode tentar de novo em instantes?"
+# Fixed reply templates for non-recommend actions (spec §3.2). English per
+# OWNER-7: deterministic fallbacks are English; LLM output mirrors the user.
+PROFILE_CONFIRMATION_EN = "Noted! I've updated your profile: {summary}."
+PROFILE_APOLOGY_EN = (
+    "I couldn't update your profile right now. Could you try again in a moment?"
 )
-CHITCHAT_FALLBACK_PT = "Oi! Me diga o que você quer ouvir e eu recomendo algo."
+CHITCHAT_FALLBACK_EN = "Hi! Tell me what you'd like to listen to and I'll recommend something."
 
 
 def get_session_id(request: Request) -> str:
@@ -58,10 +59,10 @@ async def _chitchat_text(message: str, memory: MemoryService, session_id: str) -
         response = await get_llm_for_role("responder").generate(
             messages, temperature=0.7, max_tokens=256
         )
-        return response.content.strip() or CHITCHAT_FALLBACK_PT
+        return response.content.strip() or CHITCHAT_FALLBACK_EN
     except Exception as exc:
         logger.warning("chitchat responder failed: %s", exc)
-        return CHITCHAT_FALLBACK_PT
+        return CHITCHAT_FALLBACK_EN
 
 
 @router.post("")
@@ -101,7 +102,7 @@ async def recommend(
             )
 
         if decision.action == "ask_followup":
-            question = decision.followup_question or planner.FALLBACK_FOLLOWUP_PT
+            question = decision.followup_question or planner.FALLBACK_FOLLOWUP_EN
             return await _reply(memory, db, session_id, question)
 
         if decision.action == "update_profile":
@@ -110,16 +111,16 @@ async def recommend(
                 db, session_id, summary, message
             )
             text = (
-                PROFILE_CONFIRMATION_PT.format(summary=summary)
+                PROFILE_CONFIRMATION_EN.format(summary=summary)
                 if updated
-                else PROFILE_APOLOGY_PT
+                else PROFILE_APOLOGY_EN
             )
             return await _reply(memory, db, session_id, text)
 
         # chitchat — a planner outage arrives as this action with a marker;
         # answer with the honest apology, never a generated reply (spec §3.1).
         if decision.fallback_reason == "provider_error":
-            return await _reply(memory, db, session_id, planner.OUTAGE_APOLOGY_PT)
+            return await _reply(memory, db, session_id, planner.OUTAGE_APOLOGY_EN)
         text = await _chitchat_text(message, memory, session_id)
         return await _reply(memory, db, session_id, text)
     except QueryGenerationError as e:

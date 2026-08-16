@@ -31,13 +31,16 @@ _LIMITS = {
     "countries.values": 3,
 }
 
-# Fixed user-facing templates (spec §3.1 failure policy).
-# PT because users write PT; prompts stay English (doctrine rule 4).
-FALLBACK_FOLLOWUP_PT = (
-    "Não consegui entender bem o seu pedido. Pode reformular, "
-    "dizendo o que você quer ouvir?"
+# Fixed user-facing templates (spec §3.1 failure policy). English per OWNER-7:
+# deterministic fallbacks are English and parameterized; only LLM output
+# mirrors the user's language. Prompts stay English (doctrine rule 4).
+FALLBACK_FOLLOWUP_EN = (
+    "I couldn't quite understand your request. Could you rephrase it, "
+    "saying what you'd like to listen to?"
 )
-OUTAGE_APOLOGY_PT = "Estou com problemas técnicos no momento. Tente de novo em instantes."
+OUTAGE_APOLOGY_EN = (
+    "We're having technical trouble right now. Please try again in a moment."
+)
 
 
 @dataclass
@@ -194,6 +197,31 @@ def _profile_summary(profile) -> str:
     return (profile.profile_text or "").strip()
 
 
+def _active_flag_names(flags: PlanFlags) -> list[str]:
+    """Names of the non-empty flags (spec §3.1), for a terse skim log —
+    never the flag values themselves."""
+    names = []
+    if flags.similar_to_artists:
+        names.append("similar_to_artists")
+    if flags.similar_to_songs:
+        names.append("similar_to_songs")
+    if flags.more_by_artist:
+        names.append("more_by_artist")
+    if flags.exclude_artists:
+        names.append("exclude_artists")
+    if flags.exclude_genres:
+        names.append("exclude_genres")
+    if flags.genres_wanted.values:
+        names.append("genres_wanted")
+    if flags.countries.values:
+        names.append("countries")
+    if flags.wants_novelty:
+        names.append("wants_novelty")
+    if flags.wants_fresh:
+        names.append("wants_fresh")
+    return names
+
+
 async def plan(session_id: str, user_message: str, db: AsyncSession) -> PlanDecision:
     """Read context, persist the user message, extract intent. Never raises
     for LLM/provider/parse failures — those degrade to the §3.1 deterministic
@@ -232,16 +260,21 @@ async def plan(session_id: str, user_message: str, db: AsyncSession) -> PlanDeci
             logger.warning("planner attempt %d provider failure: %s", attempt, exc)
             continue
         try:
-            return parse_plan(response.content)
+            decision = parse_plan(response.content)
         except ValueError as exc:
             last_failure = "parse"
             logger.warning("planner attempt %d invalid output: %s", attempt, exc)
+            continue
+        logger.info(
+            "[planner] action=%s flags=%s", decision.action, _active_flag_names(decision.flags)
+        )
+        return decision
 
     if last_failure == "provider":
         # Outage: honest apology, never a fake clarification question (spec §3.1).
         return PlanDecision(action="chitchat", fallback_reason="provider_error")
     return PlanDecision(
         action="ask_followup",
-        followup_question=FALLBACK_FOLLOWUP_PT,
+        followup_question=FALLBACK_FOLLOWUP_EN,
         fallback_reason="invalid_output",
     )
