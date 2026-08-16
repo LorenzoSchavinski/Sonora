@@ -70,11 +70,11 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
         "Name tracks for deterministic catalog verification using the request intent and the grounding below.",
         "",
         "OUTPUT CONTRACT",
-        "Your entire response must be exactly one top-level JSON array.",
-        "Do not emit any text, wrapper, or other JSON value before or after the array.",
-        f"Return up to {desired_count} objects.",
+        'Your entire response must be exactly one JSON object with a single key "tracks" holding an array.',
+        "Do not emit any text before or after that JSON object.",
+        f"Return up to {desired_count} objects in the array.",
         'Each array object must have exactly these two keys: "artist" and "title".',
-        'Both values must be non empty strings. Never add any other key, wrapper object, explanation, or markdown.',
+        'Both values must be non empty strings. Never add any other key inside an array object, explanation, or markdown.',
         "Every item must be released, canonical, catalog-findable.",
         "Fewer items are allowed when fewer tracks satisfy all rules. Never pad the array.",
         "",
@@ -235,8 +235,8 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
     lines.extend(
         [
             "",
-            "Use the explicit intent, resolved grounding, and hard restrictions above. Return the JSON array now.",
-            '[{"artist":"Artist Name","title":"Track Title"}]',
+            "Use the explicit intent, resolved grounding, and hard restrictions above. Return the JSON object now.",
+            '{"tracks":[{"artist":"Artist Name","title":"Track Title"}]}',
         ]
     )
     return "\n".join(lines)

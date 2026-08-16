@@ -5,6 +5,7 @@ from app.database import Base
 
 # Import models so they register on Base.metadata before create_all.
 from app.models.conversation import Conversation, Message  # noqa: F401
+from app.models.enrichment_cache import EnrichmentCache  # noqa: F401
 from app.models.feedback import Feedback  # noqa: F401
 from app.models.profile import UserProfile  # noqa: F401
 from app.models.recommendation import Recommendation  # noqa: F401

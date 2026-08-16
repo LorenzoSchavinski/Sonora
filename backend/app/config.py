@@ -67,6 +67,22 @@ class Settings(BaseSettings):
     # docker-compose.yml + compose/publishing-db-port.yml).
     MUSICBRAINZ_DOCKER_REPO: str = ""
 
+    # §12 top-up lane (OWNER-5: behind a config flag, default OFF; a quality
+    # pilot gates enablement. OWNER-6: the lane itself is deferred to its own
+    # block — enabling this before it exists logs a warning and proceeds
+    # normally).
+    TOPUP_LANE_ENABLED: bool = False
+
+    # Enrichment cascade (spec §9). Per-provider budgets default to each
+    # client's own transport timeout; a breach skips that source, never the
+    # candidate. TTL: older cached records are still served, then refreshed
+    # off the hot path. [TUNE]
+    ENRICH_TIMEOUT_MB: float = 10.0
+    ENRICH_TIMEOUT_LASTFM: float = 3.0
+    ENRICH_TIMEOUT_DEEZER: float = 8.0
+    ENRICH_TIMEOUT_DISCOGS: float = 10.0
+    ENRICH_CACHE_TTL_DAYS: int = 30
+
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",

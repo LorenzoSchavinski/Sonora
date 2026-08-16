@@ -50,9 +50,13 @@ Copie `.env.example` para `.env` e preencha as variáveis relevantes:
 
 ```bash
 uv sync
-cd backend
-uv run uvicorn app.main:app --reload
+uv run uvicorn app.main:app --reload --app-dir backend
 ```
+
+Rode a partir da raiz do repositório, não de `backend/`: `config.py` resolve
+`env_file=".env"` relativo ao diretório de trabalho, e o `.env` fica na raiz —
+rodar de dentro de `backend/` perde silenciosamente `GROQ_API_KEY` e
+`GOOGLE_AI_STUDIO_API_KEY` (o caminho v2 degrada sem aviso).
 
 A aplicação sobe em `http://localhost:8000`. Rotas principais:
 

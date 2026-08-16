@@ -6,6 +6,7 @@ computed with track_key at write time and compared as-is at read time
 (spec §0 "normalized comparison", §10 dedup).
 """
 import json
+import logging
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
@@ -17,6 +18,8 @@ from app.models.conversation import Conversation, Message
 from app.models.feedback import Feedback
 from app.models.recommendation import Recommendation
 from app.models.seen_track import SeenTrack
+
+logger = logging.getLogger(__name__)
 
 # Seen/recommended entries older than this leave the active blocklist.
 # Negatively-rated tracks never decay. [TUNE per spec §10]
@@ -135,6 +138,7 @@ class MemoryService:
             recs.append(rec)
         if recs:
             await self.db.flush()
+        logger.info("[memory] persisted %d recommendation(s)", len(recs))
         return message, recs
 
     async def recent_recommendation_labels(self, session_id: str, limit: int = 50) -> list[str]:
@@ -186,7 +190,9 @@ class MemoryService:
 
         # Empty-key guard: a missing artist or title makes the pair match every
         # other track with the same gap, so it would block unrelated results.
-        return {key for key in keys if key[0] and key[1]}
+        blocklist = {key for key in keys if key[0] and key[1]}
+        logger.info("[memory] active_blocklist size=%d", len(blocklist))
+        return blocklist
 
     async def add_seen_tracks(
         self, session_id: str, tracks: list[dict], source: str = "playlist_import"

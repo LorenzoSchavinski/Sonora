@@ -58,6 +58,7 @@ class GroundingContext:
 @dataclass
 class Gates:
     artist_blocks: set[str]        # normalize_dedup_key'd: exclude_artists ∪ seed artists (§5.1)
+    track_blocks: set[tuple[str, str]]  # track_key'd seed songs (§5.2)
     focus_artist: ResolvedArtist | None  # more_by_artist branch (§5.3)
     exclude_genres: list[str]      # raw names; matching via stem_jaccard downstream
     genre_gate: list[str] | None   # genres_wanted.values iff exclusive, else None
@@ -66,7 +67,7 @@ class Gates:
 
 @dataclass
 class RankerDirectives:
-    """§11 consumer; the ranker rewrite is a later block."""
+    """What the request asks the §11 ranker for."""
     target_genres: list[str]       # §5.10 precedence already applied
     target_countries: list[str]    # ISO codes
     novelty: bool                  # already forced False on more_by_artist (§5.10)
@@ -75,6 +76,23 @@ class RankerDirectives:
     exclusive_countries: bool
     exclude_genres_active: bool    # drives the −0.05 unknown-genre term
     profile_neutral: bool          # empty profile → profile-dependent terms 0 (§5.10)
+
+
+@dataclass
+class RankerContext:
+    """The profile and exposure snapshot §11 scores against, read once per turn.
+
+    Kept apart from RankerDirectives: those are the request, this is the user's
+    history. All-empty is the §5.10 profile-neutral state, which is why the
+    defaults are the neutral context and not a placeholder.
+    """
+    profile_genres: list[str] = field(default_factory=list)     # lowercased
+    core_artist_keys: set[str] = field(default_factory=set)     # normalize_dedup_key'd
+    artist_exposure: dict[str, int] = field(default_factory=dict)  # artist_key → count
+    genre_exposure: dict[str, int] = field(default_factory=dict)   # lowercased genre → count
+    # Mirrors genres_wanted.values being non-empty: drives §11's empty-vector
+    # rule (0.5 neutral without genre intent, 0.0 + unverified_genre with it).
+    genres_wanted_active: bool = False
 
 
 @dataclass
@@ -94,6 +112,7 @@ class ConstraintSet:
     grounding: GroundingContext
     gates: Gates
     ranker: RankerDirectives
+    ranker_context: RankerContext
     proposer: ProposerDirectives
     # Lookup-failure log ("mb_unavailable", "seed_unresolved:X",
     # "country_dropped:Y", ...) — degrade is visible, never silent (§6.2).
@@ -103,5 +122,5 @@ class ConstraintSet:
 @dataclass
 class ConflictOverride:
     """§6.1 authoritative override — the route answers with the question."""
-    followup_question: str         # deterministic PT template naming the conflict
+    followup_question: str         # deterministic English template naming the conflict (OWNER-7)
     reason: str                    # "artist_conflict" | "genre_conflict"

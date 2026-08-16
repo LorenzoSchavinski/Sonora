@@ -17,7 +17,9 @@ HARD RULES:
 - Always emit every field. Use the empty value (empty list / null / false) when the cue is absent.
 - Users write in Portuguese or English; PT and EN cues are equivalent. Copy flag values (artist, genre, country names) as the user wrote them.
 - A music request is ALWAYS action="recommend", even a vague one ("toca algo aí") — the user's profile fills the gaps. Never use ask_followup because a recommendation request is unspecific.
-- Never invent a flag that has no cue in the message or the recent conversation.
+- Never invent a flag that has no cue in <user_message> itself, UNLESS <user_message> is a short backward reference ("more like that" / "mais desses" / "the same but X") — only then does <recent_conversation> supply the flags, per CONTEXT below.
+- <profile_summary> is background only, never a flag source. A word appearing there (a genre, an artist, a language, a country) does NOT justify a flag by itself — only an explicit cue in <user_message>, or a resolved backward reference, does. "Recommend me something based on my profile" carries no country/genre/artist cue on its own.
+- <recent_conversation> is NOT a general pool of extractable flags. A self-contained, explicit <user_message> is read on its own — a genre/artist/country mentioned only in an EARLIER turn (yours or the user's) does not carry forward into a later message that does not reference it. Example: turn 1 discussed Japanese rock; turn 2 is "only j-rock, nothing else" — extract genres_wanted={"values":["j-rock"],"exclusive":true} and leave countries EMPTY, because turn 2 names no country and is not a backward reference.
 
 ACTIONS:
 - "recommend": the user wants music. Fill flags from the rules below.

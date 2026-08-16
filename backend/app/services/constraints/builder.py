@@ -8,7 +8,7 @@ import asyncio
 import json
 import logging
 
-from app.catalog.text_normalize import normalize_dedup_key
+from app.catalog.text_normalize import normalize_dedup_key, track_key
 
 from app.services import profile_service
 from app.services.constraints.countries import to_alpha2
@@ -19,6 +19,7 @@ from app.services.constraints.model import (
     Gates,
     GroundingContext,
     ProposerDirectives,
+    RankerContext,
     RankerDirectives,
     ResolvedArtist,
     ResolvedSong,
@@ -38,15 +39,16 @@ logger = logging.getLogger(__name__)
 # Lookups that miss it degrade to bare unresolved names, never raise.
 BUILDER_BUDGET_S = 1.5
 
-# Conflict question templates (spec §6.1) — moved verbatim from the planner,
-# which no longer validates: canonical-aware validation lives here only.
-CONFLICT_ARTIST_PT = (
-    "Você pediu mais músicas de {artist}, mas também pediu para excluir "
-    "esse artista. Pode esclarecer o que prefere?"
+# Conflict question templates (spec §6.1) — moved from the planner, which no
+# longer validates: canonical-aware validation lives here only. English and
+# parameterized per OWNER-7; LLM output is what mirrors the user's language.
+CONFLICT_ARTIST_EN = (
+    "You asked for more music by {artist}, but also asked to exclude that "
+    "artist. Could you clarify which you prefer?"
 )
-CONFLICT_GENRE_PT = (
-    "Você pediu o gênero {genre}, mas também pediu para excluí-lo. "
-    "Pode esclarecer o que prefere?"
+CONFLICT_GENRE_EN = (
+    "You asked for the genre {genre}, but also asked to exclude it. "
+    "Could you clarify which you prefer?"
 )
 
 
@@ -161,7 +163,7 @@ async def build_constraints(
             degraded.append(f"seed_unresolved:{focus.query}")
         if any(_same_artist(focus, ex) for ex in excludes):
             return ConflictOverride(
-                followup_question=CONFLICT_ARTIST_PT.format(artist=flags.more_by_artist),
+                followup_question=CONFLICT_ARTIST_EN.format(artist=flags.more_by_artist),
                 reason="artist_conflict",
             )
     else:
@@ -184,7 +186,7 @@ async def build_constraints(
         for excluded in flags.exclude_genres:
             if genres_overlap(genre, excluded):
                 return ConflictOverride(
-                    followup_question=CONFLICT_GENRE_PT.format(genre=genre),
+                    followup_question=CONFLICT_GENRE_EN.format(genre=genre),
                     reason="genre_conflict",
                 )
 
@@ -211,11 +213,30 @@ async def build_constraints(
     if focus is None:
         artist_blocks.update(_key(seed) for seed in kept_seeds)
 
+    # §5.2: the seed song itself is hard-excluded. An unresolved title-only
+    # seed has no artist to key on, so it simply cannot be blocked — visible
+    # in `degraded` rather than silently unenforced.
+    track_blocks: set[tuple[str, str]] = set()
+    for song in seed_songs:
+        artist = song.artist_name or song.query_artist
+        if artist:
+            track_blocks.add(track_key(artist, song.canonical_title or song.query_title))
+        else:
+            degraded.append(f"seed_song_unblockable:{song.query_title}")
+
     gates = Gates(
         artist_blocks=artist_blocks,
+        track_blocks=track_blocks,
         focus_artist=focus,
         exclude_genres=list(flags.exclude_genres),
-        genre_gate=list(flags.genres_wanted.values) if flags.genres_wanted.exclusive else None,
+        # Exclusive-with-empty-values is invalid at parse time (§3.1); mirror
+        # the country_gate guard here as defense in depth — an empty exclusive
+        # gate would block everything.
+        genre_gate=(
+            list(flags.genres_wanted.values)
+            if (flags.genres_wanted.exclusive and flags.genres_wanted.values)
+            else None
+        ),
         # All country values unmappable → the flag degrades to inactive, same
         # as §3.1's exclusive-with-empty-values rule; an empty exclusive gate
         # would block everything.
@@ -280,8 +301,18 @@ async def build_constraints(
         if isinstance(raw_profile_core_artists, list)
         else []
     )
+    core_keys = _uniq(
+        key
+        for artist in profile_core_artists
+        for key in [normalize_dedup_key(artist)]
+        if key
+    )
     profile_neutral = not profile_genres and not profile_core_artists
-    exposure = await memory.artist_exposure(session_id)
+    # Both exposure maps are read once per turn here and travel in
+    # RankerContext; the §5.9 fresh guard reuses the artist map. Sequential,
+    # not gathered: one AsyncSession cannot serve concurrent queries.
+    artist_exposure = await memory.artist_exposure(session_id)
+    genre_exposure = await memory.genre_exposure(session_id)
 
     novelty = (
         flags.wants_novelty and focus is None and not profile_neutral
@@ -291,11 +322,19 @@ async def build_constraints(
         target_countries=codes,
         novelty=novelty,
         # §5.9 guard: without exposure records fresh is proposer-instruction-only.
-        fresh=flags.wants_fresh and bool(exposure),
+        # "Records" means ANY exposure map, not just artist.
+        fresh=flags.wants_fresh and bool(artist_exposure or genre_exposure),
         exclusive_genres=flags.genres_wanted.exclusive,
         exclusive_countries=flags.countries.exclusive and bool(codes),
         exclude_genres_active=bool(flags.exclude_genres),
         profile_neutral=profile_neutral,
+    )
+    ranker_context = RankerContext(
+        profile_genres=profile_genres,
+        core_artist_keys=set(core_keys),
+        artist_exposure=artist_exposure,
+        genre_exposure=genre_exposure,
+        genres_wanted_active=bool(flags.genres_wanted.values),
     )
 
     # §5.1: profile-grounded only when every seed is unresolved AND nothing
@@ -317,22 +356,16 @@ async def build_constraints(
             if novelty
             else []
         ),
-        avoid_core_artists=(
-            _uniq(
-                key
-                for artist in profile_core_artists
-                for key in [normalize_dedup_key(artist)]
-                if key
-            )
-            if novelty
-            else []
-        ),
+        # Display names: the proposer prompt renders these verbatim for the
+        # LLM. Hard enforcement stays with the normalized core_artist_keys.
+        avoid_core_artists=_uniq(profile_core_artists) if novelty else [],
     )
 
     return ConstraintSet(
         grounding=grounding,
         gates=gates,
         ranker=ranker,
+        ranker_context=ranker_context,
         proposer=proposer,
         degraded=degraded,
     )
