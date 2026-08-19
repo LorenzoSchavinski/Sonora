@@ -2,12 +2,18 @@
 wiring. Catalog and Last.fm/Deezer contracts are faked at the constraints
 modules' import sites — no live lookups. Conflict-validator coverage migrated
 from test_planner.py, adapted to the canonical-aware builder."""
+import asyncio
+import logging
 from collections import Counter
 
 import pytest
 
 from app.api import recommendations
+from app.catalog.search.candidate import CandidateTrack
+from app.catalog.text_normalize import normalize_dedup_key, track_key
+from app.llm.prompts import responder_prompt
 from app.models.profile import UserProfile
+from app.services import recommendation_service
 from app.services.constraints import ConflictOverride, ConstraintSet, build_constraints
 from app.services.constraints import builder, hints, seed_resolution
 from app.services.constraints.model import RankerContext, ResolvedArtist
@@ -27,6 +33,14 @@ def _artist_row(name, artist_id=1, genres=(), tags=(), country=None) -> dict:
         "genres": list(genres), "tags": list(tags),
         "country_code": country, "comment": None,
     }
+
+
+def _candidate(artist: str, title: str) -> CandidateTrack:
+    """The batch a gate test is bound to — the gates judge a population, not a
+    lone credit (see app/catalog/alias_index.py)."""
+    return CandidateTrack(
+        source="deezer", source_id=f"{artist}:{title}", title=title, artist=artist
+    )
 
 
 def _recording_row(title, artist_name, artist_id=1, genres=(), tags=()) -> dict:
@@ -93,6 +107,10 @@ def catalog(monkeypatch) -> FakeCatalog:
     monkeypatch.setattr(seed_resolution, "artist_top_tags", artist_top_tags)
     monkeypatch.setattr(seed_resolution, "track_top_tags", track_top_tags)
     monkeypatch.setattr(seed_resolution, "artist_bio", artist_bio)
+    # Last.fm's presence is read from config now (lastfm_lookup.is_enabled), and
+    # it gates both the §5.2 song rescue and the phase-2 track-tag fill — an
+    # ambient .env must not decide whether the stubs above are consulted.
+    monkeypatch.setattr(seed_resolution, "lastfm_enabled", lambda: True)
     monkeypatch.setattr(hints, "artist_tag_neighbors", artist_tag_neighbors)
     monkeypatch.setattr(hints, "artist_relationships", artist_relationships)
     monkeypatch.setattr(hints, "similar_artists", similar_artists)
@@ -124,6 +142,19 @@ async def test_normalized_equality_conflict_without_mb(catalog, memory):
     """Migrated from test_planner: punctuation variants collide unresolved."""
     out = await build_constraints(
         _decision(more_by_artist="The Beatles", exclude_artists=["the beatles!"]),
+        SESSION, memory,
+    )
+    assert isinstance(out, ConflictOverride)
+    assert out.reason == "artist_conflict"
+
+
+async def test_cross_script_artist_conflict_overrides(catalog, memory):
+    """MB canonicalizes the focus to its native-script name while the exclusion
+    stays the planner's romanized string with no MB row to match it on: the
+    exact key comparison misses the conflict, the alias comparison does not."""
+    catalog.artists["tokyoてふてふ"] = _artist_row("TOKYOてふてふ", 1)
+    out = await build_constraints(
+        _decision(more_by_artist="TOKYOてふてふ", exclude_artists=["Tokyo Tefutefu"]),
         SESSION, memory,
     )
     assert isinstance(out, ConflictOverride)
@@ -252,6 +283,24 @@ async def test_multi_seed_union_grounding_and_blocks(catalog, memory):
     assert {"slowdive", "ride"} <= out.gates.artist_blocks
 
 
+async def test_seed_block_registers_both_spellings(catalog, memory):
+    """§5.1 seed folding blocks the seed under MB's canonical name AND the
+    planner's own string. Registering only the canonical one would leave the
+    romanized credit to the alias path, which declines as soon as a second
+    native spelling contests the romanization — and the seed would come back as
+    its own recommendation."""
+    catalog.artists["yorushika"] = _artist_row("ヨルシカ", 3)
+    out = await build_constraints(
+        _decision(similar_to_artists=["Yorushika"]), SESSION, memory
+    )
+    assert {
+        normalize_dedup_key("Yorushika"), normalize_dedup_key("ヨルシカ")
+    } <= out.gates.artist_blocks
+    # Exact keys, so the block holds whatever else the batch contains.
+    gates = out.gates.for_batch([_candidate("Yorushika", "Say It Ain't So")])
+    assert gates.blocks_artist("Yorushika")
+
+
 async def test_more_by_artist_branch(catalog, memory):
     """Seed resolution skipped entirely; focus set; restriction gates apply;
     novelty fully disabled while wants_fresh survives (§5.3, §5.10)."""
@@ -321,6 +370,39 @@ async def test_unresolved_seed_song_blocks_the_raw_pair(catalog, memory):
         SESSION, memory,
     )
     assert out.gates.track_blocks == {("duster", "sub rosa")}
+
+
+async def test_resolved_seed_song_also_blocks_the_planner_pair(catalog, memory):
+    """Same rule as the artist blocks: MB canonicalized both halves into the
+    native script, so the pair the listener actually named is registered
+    alongside it rather than left to the alias path."""
+    catalog.recordings["hatsukoi"] = _recording_row("初恋", "ヨルシカ", 3)
+    out = await build_constraints(
+        _decision(similar_to_songs=[{"artist": "Yorushika", "title": "Hatsukoi"}]),
+        SESSION, memory,
+    )
+    assert out.gates.track_blocks == {
+        track_key("ヨルシカ", "初恋"), track_key("Yorushika", "Hatsukoi")
+    }
+    gates = out.gates.for_batch([_candidate("Yorushika", "Hatsukoi")])
+    assert gates.blocks_track("Yorushika", "Hatsukoi")
+
+
+async def test_seed_song_block_catches_the_romanized_credit(catalog, memory):
+    """§5.2 the same way §5.4 does: the block key is MB's native-script credit,
+    the catalog will offer the track under the romanized one."""
+    catalog.recordings["misery"] = _recording_row("Misery", "TOKYOてふてふ", 1)
+    out = await build_constraints(
+        _decision(similar_to_songs=[{"artist": "", "title": "Misery"}]),
+        SESSION, memory,
+    )
+    # Cross-script membership is judged against the batch being gated, so the
+    # candidates are declared before they are tested (see constraints/model.py).
+    gates = out.gates.for_batch(
+        [_candidate("Tokyo Tefutefu", "Misery"), _candidate("Yorushika", "Misery")]
+    )
+    assert gates.blocks_track("Tokyo Tefutefu", "Misery")
+    assert not gates.blocks_track("Yorushika", "Misery")
 
 
 async def test_title_only_unresolved_seed_song_cannot_be_blocked(catalog, memory):
@@ -419,6 +501,151 @@ async def test_unresolved_exclude_gets_a_degraded_note(catalog, memory):
         _decision(exclude_artists=["Coldplay"]), SESSION, memory
     )
     assert "exclude_unresolved:Coldplay" in out.degraded
+
+
+async def test_phase1_timeout_logs_warning_and_degrades(catalog, memory, monkeypatch, caplog):
+    async def slow_resolve_artist(name):
+        await asyncio.sleep(0.3)
+        return None
+
+    patched_budget_s = 0.05
+    monkeypatch.setattr(seed_resolution, "resolve_artist", slow_resolve_artist)
+    monkeypatch.setattr(builder, "BUILDER_BUDGET_S", patched_budget_s)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.constraints.builder"):
+        out = await build_constraints(
+            _decision(similar_to_artists=["Obscure Band"]), SESSION, memory
+        )
+    assert "builder_timeout" in out.degraded
+    # The log formats BUILDER_BUDGET_S with %.1f, so the expected string must be
+    # derived from the patched value rather than hardcoded — 0.05 happens to
+    # round to "0.1s", the same digits the unpatched 1.5s default never produces.
+    assert f"{patched_budget_s:.1f}s" in caplog.text
+    assert "1/1" in caplog.text
+
+
+async def test_phase2_keeps_its_floor_when_phase1_burns_the_deadline(
+    catalog, memory, monkeypatch
+):
+    """Phase 2 used to get `deadline - now` outright, so a slow phase-1
+    resolution left it exactly zero — and asyncio.wait(timeout=0) cancels the
+    whole fan-out before a single request can land. The floor keeps the seed
+    that DID resolve grounded."""
+    catalog.artists["radiohead"] = _artist_row("Radiohead", 3, genres=["art rock"])
+
+    async def resolve_artist(name):
+        if name == "Slow Band":
+            await asyncio.sleep(0.3)
+        return catalog.artists.get(name.lower())
+
+    async def similar_artists(artist, limit=10):
+        await asyncio.sleep(0.02)
+        return ["Muse"]
+
+    async def no_discogs(name):
+        return None
+
+    monkeypatch.setattr(seed_resolution, "resolve_artist", resolve_artist)
+    monkeypatch.setattr(seed_resolution, "artist_info", no_discogs)
+    monkeypatch.setattr(hints, "similar_artists", similar_artists)
+    monkeypatch.setattr(builder, "BUILDER_BUDGET_S", 0.05)
+    monkeypatch.setattr(builder, "PHASE2_FLOOR_S", 0.2)
+
+    out = await build_constraints(
+        _decision(similar_to_artists=["Radiohead", "Slow Band"]), SESSION, memory
+    )
+
+    assert "builder_timeout" in out.degraded  # phase 1 really did overrun
+    assert "hints_timeout" not in out.degraded
+    assert "Muse" in [name for hint in out.grounding.hints for name in hint.names]
+
+
+async def test_budget_expired_seed_artist_reads_as_never_looked_up(
+    catalog, memory, monkeypatch
+):
+    """A seed whose MB task the deadline cancelled was never looked up, so it
+    must carry the same `lookup_failed` signal a raising lookup does: downstream
+    renders unresolved-without-the-flag as "could not be found in our data",
+    which would state a search result we never obtained."""
+    async def slow_resolve_artist(name):
+        await asyncio.sleep(0.3)
+        return _artist_row(name)
+
+    monkeypatch.setattr(seed_resolution, "resolve_artist", slow_resolve_artist)
+    monkeypatch.setattr(builder, "BUILDER_BUDGET_S", 0.05)
+
+    out = await build_constraints(
+        _decision(similar_to_artists=["Björk"]), SESSION, memory
+    )
+    seed = out.grounding.seed_artists[0]
+    assert seed.resolved is False
+    assert seed.lookup_failed is True
+    assert "builder_timeout" in out.degraded  # telemetry still tells the two apart
+    assert recommendation_service._failed_lookup_count(out) == 1
+    # Every seed timed out and none resolved → the request was never grounded.
+    assert recommendation_service._resolution_outage(out) is True
+    line = responder_prompt._seed_artist_lines(out.grounding.seed_artists)[0]
+    assert "could not be looked up" in line
+    assert "could not be found" not in line
+
+
+async def test_budget_expired_seed_song_reads_as_never_looked_up(
+    catalog, memory, monkeypatch
+):
+    async def slow_resolve_recording(title, artist=None):
+        await asyncio.sleep(0.3)
+        return _recording_row(title, artist or "Someone")
+
+    monkeypatch.setattr(seed_resolution, "resolve_recording", slow_resolve_recording)
+    monkeypatch.setattr(builder, "BUILDER_BUDGET_S", 0.05)
+
+    out = await build_constraints(
+        _decision(similar_to_songs=[{"artist": "Björk", "title": "Hyperballad"}]),
+        SESSION, memory,
+    )
+    song = out.grounding.seed_songs[0]
+    assert song.resolved is False
+    assert song.lookup_failed is True
+    assert recommendation_service._resolution_outage(out) is True
+    line = responder_prompt._seed_song_lines(out.grounding.seed_songs)[0]
+    assert "could not be looked up" in line
+    assert "could not be found" not in line
+
+
+async def test_budget_expired_focus_artist_reads_as_a_technical_failure(
+    catalog, memory, monkeypatch
+):
+    async def slow_resolve_artist(name):
+        await asyncio.sleep(0.3)
+        return _artist_row(name)
+
+    monkeypatch.setattr(seed_resolution, "resolve_artist", slow_resolve_artist)
+    monkeypatch.setattr(builder, "BUILDER_BUDGET_S", 0.05)
+
+    out = await build_constraints(_decision(more_by_artist="Björk"), SESSION, memory)
+    focus = out.gates.focus_artist
+    assert focus.resolved is False
+    assert focus.lookup_failed is True
+    cause = recommendation_service._focus_cause(focus, {"proposed": 0})
+    assert "never checked" in cause
+    assert "could not be found" not in cause
+
+
+async def test_genuinely_unknown_seed_is_not_flagged_as_a_lookup_failure(
+    catalog, memory
+):
+    """The contrast case: MB answered, it simply has no such artist. That one
+    does earn the not-found wording."""
+    out = await build_constraints(
+        _decision(similar_to_artists=["Obscure Band"]), SESSION, memory
+    )
+    seed = out.grounding.seed_artists[0]
+    assert seed.resolved is False
+    assert seed.lookup_failed is False
+    assert recommendation_service._failed_lookup_count(out) == 0
+    assert recommendation_service._resolution_outage(out) is False
+    line = responder_prompt._seed_artist_lines(out.grounding.seed_artists)[0]
+    assert "could not be found in our data" in line
 
 
 async def test_raising_resolver_degrades_to_unresolved(catalog, memory, monkeypatch):

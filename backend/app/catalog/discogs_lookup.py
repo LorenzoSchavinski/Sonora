@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -13,6 +14,24 @@ logger = logging.getLogger(__name__)
 API_BASE = "https://api.discogs.com"
 _TIMEOUT = 10.0
 _THROTTLE_SECONDS = 1.0
+_PROFILE_MAX_CHARS = 400
+# Discogs profile text carries bbcode-ish markup: entity refs like
+# "[a=Radiohead:123]" (artist), "[l=...]" (label), "[m=...]" (master),
+# "[r=767600]" (release, sometimes with no display name at all — those
+# collapse to nothing rather than leaking a bare id); a no-equals bare-id
+# form like "[a123456]"/"[r767600]"; "[url=...]text[/url]" link wrappers;
+# and plain style tags like "[b]"/"[/b]".
+_MARKUP_URL_RE = re.compile(r"\[url=[^\]]*\](.*?)\[/url\]", re.IGNORECASE | re.DOTALL)
+_MARKUP_REF_RE = re.compile(r"\[[a-z]=([^\]]*)\]", re.IGNORECASE)
+_MARKUP_BARE_ID_RE = re.compile(r"\[[a-z]\d+\]", re.IGNORECASE)
+_MARKUP_TAG_RE = re.compile(r"\[/?[a-z]+\]", re.IGNORECASE)
+
+
+def _clean_ref(match: re.Match[str]) -> str:
+    # "[a=Name:id]" -> "Name"; a bare "[r=767600]" (no colon, just an id,
+    # common for release refs) has nothing worth keeping -> "".
+    name = match.group(1).split(":", 1)[0].strip()
+    return "" if not name or name.isdigit() else name
 
 _client: httpx.AsyncClient | None = None
 
@@ -160,3 +179,92 @@ async def _lookup_track_inner(title: str, artist: str) -> dict[str, Any] | None:
         return None
     release = await _get_json(f"/releases/{release_id}", token)
     return _pick(release) if release else None
+
+
+def _first_artist_id(data: dict[str, Any] | None) -> int | None:
+    results = (data or {}).get("results") or []
+    if not results:
+        return None
+    first = results[0]
+    if not isinstance(first, dict):
+        return None
+    artist_id = first.get("id")
+    return artist_id if isinstance(artist_id, int) else None
+
+
+def _strip_markup(text: str) -> str:
+    """Bbcode-ish cleanup of Discogs `profile` text: url-wrapped links keep
+    their display text, entity refs (artist/label/master/release) keep a
+    display name when present and vanish when they're a bare id (with or
+    without the `=`), and plain style tags (`[b]`, `[/i]`, ...) are dropped."""
+    text = _MARKUP_URL_RE.sub(r"\1", text)
+    text = _MARKUP_REF_RE.sub(_clean_ref, text)
+    text = _MARKUP_BARE_ID_RE.sub("", text)
+    text = _MARKUP_TAG_RE.sub("", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _profile(artist: dict[str, Any]) -> str | None:
+    text = _strip_markup(str(artist.get("profile") or ""))
+    if not text:
+        return None
+    if len(text) <= _PROFILE_MAX_CHARS:
+        return text
+    return text[:_PROFILE_MAX_CHARS].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+
+
+def _member_names(members: Any) -> list[str]:
+    if not isinstance(members, list):
+        return []
+    out: list[str] = []
+    for member in members:
+        name = (member.get("name") or "").strip() if isinstance(member, dict) else ""
+        if name:
+            out.append(name)
+    return out
+
+
+async def artist_info(name: str) -> dict[str, Any] | None:
+    """Artist bio (`profile`) plus group `members`, when Discogs has either.
+
+    Solo artists carry no `members` field; groups without a written profile
+    still return their lineup. None only when Discogs has neither.
+    """
+    label_artist = name or "?"
+    result = await _artist_info_inner(name)
+    if result is None:
+        print(f"[discogs-lookup] artist miss: {label_artist}", flush=True)
+    else:
+        n_members = len(result.get("members") or [])
+        print(
+            f"[discogs-lookup] artist hit: {label_artist} "
+            f"(profile={bool(result.get('profile'))}, members={n_members})",
+            flush=True,
+        )
+    return result
+
+
+async def _artist_info_inner(name: str) -> dict[str, Any] | None:
+    if not name:
+        return None
+    token = _token()
+    if token is None:
+        return None
+
+    search = await _get_json(
+        "/database/search",
+        token,
+        params={"type": "artist", "q": name, "per_page": 1},
+    )
+    artist_id = _first_artist_id(search)
+    if artist_id is None:
+        logger.debug("Discogs missed artist: %s", name)
+        return None
+    artist = await _get_json(f"/artists/{artist_id}", token)
+    if not artist:
+        return None
+    profile = _profile(artist)
+    members = _member_names(artist.get("members"))
+    if not profile and not members:
+        return None
+    return {"profile": profile, "members": members}

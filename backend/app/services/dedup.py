@@ -1,5 +1,6 @@
 from collections import OrderedDict
 
+from app.catalog.alias_index import TrackAliasIndex
 from app.catalog.search.candidate import CandidateTrack
 from app.catalog.text_normalize import track_key
 
@@ -32,10 +33,28 @@ def dedup_and_merge(
     if not candidates:
         return []
 
+    # One identity per track for the whole batch: two providers spelling the
+    # same track in different scripts must merge into one row instead of being
+    # selected and persisted twice.
+    #
+    # Every key is registered before any grouping decision, because the index
+    # only widens identity when a romanization names exactly one other key —
+    # it has to see the whole batch to know that. Registering as we grouped
+    # would hide the crowd from it: a romanized spelling arriving first would
+    # be the only key on file, and two native titles that merely read alike
+    # would each fold onto it, one legitimate-looking pair at a time. The extra
+    # pass is one normalization over a batch of tens of candidates.
+    keys = [track_key(c.artist, c.title) for c in candidates]
+    batch = TrackAliasIndex(keys)
+
+    # In-batch only — the group is keyed by the exact key of the first spelling
+    # seen, which is what callers persist. `canonical` would just hand back the
+    # key itself now that every key is indexed, so grouping asks for the
+    # other-script spelling directly and joins its group if it has one.
     groups: "OrderedDict[tuple[str, str], list[CandidateTrack]]" = OrderedDict()
-    for candidate in candidates:
-        key = track_key(candidate.artist, candidate.title)
-        groups.setdefault(key, []).append(candidate)
+    for candidate, key in zip(candidates, keys):
+        peer = batch.peer(key)
+        groups.setdefault(peer if peer in groups else key, []).append(candidate)
 
     merged: list[CandidateTrack] = []
     for group in groups.values():

@@ -1,8 +1,12 @@
 """Hard gates (spec §5.2 track blocks, §5.4 artist blocks, §5.5 exclusions,
 §5.6/§5.7 evidence-based exclusive gates, §5.8 novelty). Pure functions over
 hand-built candidates — no catalog, no DB."""
+import pytest
+
+from app.catalog.alias_index import ArtistAliasIndex, TrackAliasIndex
 from app.catalog.search.candidate import CandidateTrack
-from app.catalog.text_normalize import track_key
+from app.catalog.text_normalize import normalize_dedup_key, track_key
+from app.services.constraints import model
 from app.services.constraints.model import (
     Gates,
     RankerContext,
@@ -10,6 +14,36 @@ from app.services.constraints.model import (
     ResolvedArtist,
 )
 from app.services.gates import apply_gates, genre_vector
+
+
+# Three artist spellings on one romanization, forced through the `_alias` seam
+# for the reason given in tests/test_alias_index.py: which strings collide is
+# pykakasi/pypinyin dictionary data, not behaviour of ours. Every other key
+# keeps its own alias, so unrelated candidates in the same batch stay apart.
+_COLLIDING_ARTISTS = {
+    normalize_dedup_key(name): "natsume" for name in ("Natsume", "夏目", "奈津目")
+}
+
+
+class _CollidingArtistIndex(ArtistAliasIndex):
+    _alias = staticmethod(lambda key: _COLLIDING_ARTISTS.get(key, key))
+
+
+class _CollidingTrackIndex(TrackAliasIndex):
+    """Artist halves collide, titles keep their own alias — a pair is contested
+    only when both halves are."""
+
+    _alias = staticmethod(
+        lambda key: (_COLLIDING_ARTISTS.get(key[0], key[0]), key[1])
+    )
+
+
+@pytest.fixture
+def colliding_romanization(monkeypatch):
+    """Both block indexes and the profile-core index are built in
+    constraints.model, so that is where the seam sits."""
+    monkeypatch.setattr(model, "ArtistAliasIndex", _CollidingArtistIndex)
+    monkeypatch.setattr(model, "TrackAliasIndex", _CollidingTrackIndex)
 
 
 def _candidate(
@@ -83,6 +117,95 @@ def test_artist_block_matches_on_the_normalized_key():
     assert drops == {"artist_block": 1}
 
 
+def test_artist_block_cross_script_fallback_catches_the_romanized_credit():
+    # The exclusion was resolved via MB to a native-script canonical name;
+    # the catalog's own credit for the same artist is romanized. The exact
+    # key alone would miss it — the alias fallback must still catch it.
+    gates = _gates(artist_blocks={normalize_dedup_key("TOKYOてふてふ")})
+    kept, drops = apply_gates(
+        [_candidate(artist="Tokyo Tefutefu"), _candidate(artist="Ride")],
+        gates,
+        _directives(),
+        RankerContext(),
+    )
+    assert [c.artist for c in kept] == ["Ride"]
+    assert drops == {"artist_block": 1}
+
+
+def test_artist_block_cross_script_fallback_catches_the_native_credit():
+    # Mirror case: the block was persisted under the romanized spelling and
+    # the catalog now credits the same artist natively.
+    gates = _gates(artist_blocks={normalize_dedup_key("Tokyo Tefutefu")})
+    kept, drops = apply_gates(
+        [_candidate(artist="TOKYOてふてふ"), _candidate(artist="Ride")],
+        gates,
+        _directives(),
+        RankerContext(),
+    )
+    assert [c.artist for c in kept] == ["Ride"]
+    assert drops == {"artist_block": 1}
+
+
+def test_artist_block_loose_fallback_never_over_matches_distinct_artists():
+    gates = _gates(artist_blocks={normalize_dedup_key("夏目")})
+    kept, drops = apply_gates(
+        [_candidate(artist="Yonezu Kenshi"), _candidate(artist="Ride")],
+        gates,
+        _directives(),
+        RankerContext(),
+    )
+    assert [c.artist for c in kept] == ["Yonezu Kenshi", "Ride"]
+    assert drops == {}
+
+
+def test_artist_block_loose_fallback_skipped_when_all_latin():
+    # No non-Latin script anywhere: the alias fallback must not fire, so
+    # pure-Latin spelling variants it was never meant to cover stay distinct.
+    gates = _gates(artist_blocks={"the beatles"})
+    kept, drops = apply_gates(
+        [_candidate(artist="Th Beatles")],
+        gates,
+        _directives(),
+        RankerContext(),
+    )
+    assert [c.artist for c in kept] == ["Th Beatles"]
+    assert drops == {}
+
+
+def test_a_blocked_latin_artist_does_not_block_two_natives_that_read_alike(
+    colliding_romanization,
+):
+    """The block set holds one key per romanization however many candidates
+    arrive, so a candidate-blind index gave each native a one-member bucket and
+    dropped both on one exclusion. The batch is the population that decides."""
+    kept, drops = apply_gates(
+        [
+            _candidate(artist="Natsume"),
+            _candidate(artist="夏目"),
+            _candidate(artist="奈津目"),
+        ],
+        _gates(artist_blocks={normalize_dedup_key("Natsume")}),
+        _directives(),
+        RankerContext(),
+    )
+    # Only the exact spelling: exact keys stay authoritative under ambiguity.
+    assert [c.artist for c in kept] == ["夏目", "奈津目"]
+    assert drops == {"artist_block": 1}
+
+
+def test_a_blocked_latin_artist_still_blocks_the_one_native_it_names(
+    colliding_romanization,
+):
+    kept, drops = apply_gates(
+        [_candidate(artist="夏目"), _candidate(artist="Ride")],
+        _gates(artist_blocks={normalize_dedup_key("Natsume")}),
+        _directives(),
+        RankerContext(),
+    )
+    assert [c.artist for c in kept] == ["Ride"]
+    assert drops == {"artist_block": 1}
+
+
 def test_track_block_ignores_version_qualifiers():
     """§0: the seed song's key is qualifier-stripped, so the live take of the
     seed is the same track."""
@@ -96,6 +219,58 @@ def test_track_block_ignores_version_qualifiers():
         RankerContext(),
     )
     assert [c.title for c in kept] == ["Bones"]
+    assert drops == {"track_block": 1}
+
+
+def test_track_block_catches_the_romanized_credit_of_the_seed_song():
+    """The seed song resolved through MB to its native-script artist credit;
+    the catalog returns the same track under the romanized one. The exact
+    key misses, so only the cross-script alias catches it."""
+    kept, drops = apply_gates(
+        [
+            _candidate(artist="Tokyo Tefutefu", title="Misery"),
+            _candidate(artist="Tokyo Tefutefu", title="Another Song"),
+        ],
+        _gates(track_blocks={track_key("TOKYOてふてふ", "Misery")}),
+        _directives(),
+        RankerContext(),
+    )
+    assert [c.title for c in kept] == ["Another Song"]
+    assert drops == {"track_block": 1}
+
+
+def test_a_blocked_latin_track_does_not_block_two_natives_that_read_alike(
+    colliding_romanization,
+):
+    """§5.2's block set has the same shape as §5.4's, and the same blind spot:
+    one stored pair, two candidate pairs reading alike, both dropped."""
+    kept, drops = apply_gates(
+        [
+            _candidate(artist="Natsume", title="Misery"),
+            _candidate(artist="夏目", title="Misery"),
+            _candidate(artist="奈津目", title="Misery"),
+        ],
+        _gates(track_blocks={track_key("Natsume", "Misery")}),
+        _directives(),
+        RankerContext(),
+    )
+    assert [c.artist for c in kept] == ["夏目", "奈津目"]
+    assert drops == {"track_block": 1}
+
+
+def test_a_blocked_latin_track_still_blocks_the_one_native_it_names(
+    colliding_romanization,
+):
+    kept, drops = apply_gates(
+        [
+            _candidate(artist="夏目", title="Misery"),
+            _candidate(artist="夏目", title="Another Song"),
+        ],
+        _gates(track_blocks={track_key("Natsume", "Misery")}),
+        _directives(),
+        RankerContext(),
+    )
+    assert [c.title for c in kept] == ["Another Song"]
     assert drops == {"track_block": 1}
 
 
@@ -221,6 +396,58 @@ def test_novelty_drops_core_artists_and_marks_the_survivors():
 
     assert kept == [survivor]
     assert survivor.roles == ["novelty_candidate"]
+    assert drops == {"novelty_core": 1}
+
+
+def test_novelty_drops_a_core_artist_credited_in_the_other_script():
+    """The profile stored the artist natively; the catalog credits the
+    romanized form. §5.8 must still recognize it as the profile's core."""
+    core = _candidate(artist="Tokyo Tefutefu")
+    survivor = _candidate(artist="Duster")
+
+    kept, drops = apply_gates(
+        [core, survivor],
+        _gates(),
+        _directives(novelty=True),
+        RankerContext(core_artist_keys={normalize_dedup_key("TOKYOてふてふ")}),
+    )
+
+    assert kept == [survivor]
+    assert drops == {"novelty_core": 1}
+
+
+def test_novelty_does_not_drop_two_natives_that_read_like_one_core_artist(
+    colliding_romanization,
+):
+    """§5.8 reads the profile pool, which is candidate-blind in exactly the way
+    the block sets are: a romanization two credits share names neither of
+    them, so neither is the profile's core."""
+    kept, drops = apply_gates(
+        [
+            _candidate(artist="Natsume"),
+            _candidate(artist="夏目"),
+            _candidate(artist="奈津目"),
+        ],
+        _gates(),
+        _directives(novelty=True),
+        RankerContext(core_artist_keys={normalize_dedup_key("Natsume")}),
+    )
+
+    assert [c.artist for c in kept] == ["夏目", "奈津目"]
+    assert drops == {"novelty_core": 1}
+
+
+def test_novelty_still_drops_the_one_native_the_core_key_names(
+    colliding_romanization,
+):
+    kept, drops = apply_gates(
+        [_candidate(artist="夏目"), _candidate(artist="Duster")],
+        _gates(),
+        _directives(novelty=True),
+        RankerContext(core_artist_keys={normalize_dedup_key("Natsume")}),
+    )
+
+    assert [c.artist for c in kept] == ["Duster"]
     assert drops == {"novelty_core": 1}
 
 

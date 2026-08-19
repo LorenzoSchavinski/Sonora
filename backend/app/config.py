@@ -30,6 +30,30 @@ class Settings(BaseSettings):
     SAMBANOVA_REASONING_EFFORT: str = "low"
     GOOGLE_AI_STUDIO_API_KEY: str | None = None
     GROQ_API_KEY: str | None = None
+    # Wall-clock budget for a single provider call. The OpenAI SDK's own
+    # default (~600s) is far longer than any chat turn should hold a request
+    # open, so a hung provider would park the caller instead of failing into
+    # the pipeline's retry/fallback path. [TUNE]
+    LLM_TIMEOUT_SECONDS: float = 60.0
+
+    # Retry backoff bounds, per LLM stage. Each stage retries a rate-limited or
+    # faulting provider once, waiting as long as the provider's Retry-After asks
+    # — which on a Groq 429 can be ~8-12s, most of the pipeline's 25s wall
+    # (spec §14). So each stage bounds that wait to what it can afford: waits
+    # above MAX_DELAY are truncated to it, and waits above SKIP_ABOVE are not
+    # retried at all (the stage takes its own failure path immediately, with
+    # the rest of the wall intact). The planner is one call with the whole wall
+    # still ahead of it, so it can afford the most; the proposer and responder
+    # run after retrieval and enrichment have already spent budget. The
+    # truncation tradeoff is documented at retry_delay_seconds (llm/base.py).
+    # §14's stage-budget infrastructure is not built yet — these are flat
+    # bounds, not deadlines derived from time already spent. [TUNE]
+    PLANNER_RETRY_MAX_DELAY_SECONDS: float = 4.0
+    PLANNER_RETRY_SKIP_ABOVE_SECONDS: float = 8.0
+    PROPOSER_RETRY_MAX_DELAY_SECONDS: float = 3.0
+    PROPOSER_RETRY_SKIP_ABOVE_SECONDS: float = 6.0
+    RESPONDER_RETRY_MAX_DELAY_SECONDS: float = 3.0
+    RESPONDER_RETRY_SKIP_ABOVE_SECONDS: float = 6.0
 
     # Per-role model assignment (v2 pipeline), chosen by benchmark. Provider must
     # be one of the names registered in app/llm/roles.py.
@@ -41,6 +65,27 @@ class Settings(BaseSettings):
     PROFILE_MODEL: str = "gemini-flash-latest"
     RESPONDER_PROVIDER: str = "gemini"
     RESPONDER_MODEL: str = "gemini-flash-latest"
+
+    # Optional per-role fallback provider+model (OWNER-13). Empty — the default
+    # — means no fallback at all: every role degrades exactly as it did before
+    # the mechanism existed. When set, BOTH halves must be set and the provider
+    # must be a name registered in app/llm/roles.py; anything else aborts
+    # startup rather than sitting there as a fallback that can never fire.
+    #
+    # The fallback is tried once, after the primary has exhausted its retry on a
+    # provider outage (429/5xx/transport) — never on unparseable output, which
+    # is a prompt/model-contract failure a different model can just as easily
+    # make worse. Which model belongs here is a bakeoff question that needs the
+    # §15 fallback-activation telemetry first, so these ship unset.
+    #
+    # The profile role has no fallback: its call sites (profile_service,
+    # api/profile) retry blindly with no outage/parse split to hang one off.
+    PLANNER_FALLBACK_PROVIDER: str = ""
+    PLANNER_FALLBACK_MODEL: str = ""
+    PROPOSER_FALLBACK_PROVIDER: str = ""
+    PROPOSER_FALLBACK_MODEL: str = ""
+    RESPONDER_FALLBACK_PROVIDER: str = ""
+    RESPONDER_FALLBACK_MODEL: str = ""
 
     # Catalog
     # comma-separated subset of: deezer, itunes, youtube, spotify (case/space tolerant)
@@ -82,6 +127,13 @@ class Settings(BaseSettings):
     ENRICH_TIMEOUT_DEEZER: float = 8.0
     ENRICH_TIMEOUT_DISCOGS: float = 10.0
     ENRICH_CACHE_TTL_DAYS: int = 30
+    # A cascade that filled no record field is cached on its own, much shorter
+    # TTL. Storing it under the 30-day TTL would let one bad run (MB pool down,
+    # every source timing out) disable genre/country gating for those tracks for
+    # a month; not storing it at all would re-cascade a genuinely unknown track
+    # on every request. The short TTL buys the second protection without paying
+    # the first's cost. [TUNE]
+    ENRICH_EMPTY_CACHE_TTL_HOURS: int = 12
 
     model_config = {
         "env_file": ".env",

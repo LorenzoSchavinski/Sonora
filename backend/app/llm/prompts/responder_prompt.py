@@ -54,14 +54,18 @@ def _system_recommend(k_deliver: int) -> str:
         '4. Never state a genre for a candidate whose roles include "unverified_genre" '
         'and never state a country for one with "unverified_country" — that data is '
         "unverified; hedge instead (load-bearing — unverified claims are flagged).",
-        '5. Justifications: second person, concrete, hedged ("you might enjoy"), at '
+        "5. Seed/focus artist background (bios, member lists) is unverified context for "
+        "recognition only. A justification may reference it, but only hedged (\"according "
+        "to available background information...\") — never stated as verified fact, unlike "
+        "the gate-verified genre/country data in rule 4.",
+        '6. Justifications: second person, concrete, hedged ("you might enjoy"), at '
         f"most {_JUSTIFICATION_MAX_CHARS} characters each.",
-        "6. The message must NOT name or list any track title — validation may replace "
+        "7. The message must NOT name or list any track title — validation may replace "
         "picks after you write it, and a message naming a dropped track contradicts the "
         "final list. Describe the direction, never the titles.",
-        "7. Write the message and every justification in the language of the listener's "
+        "8. Write the message and every justification in the language of the listener's "
         "request.",
-        "8. Never mention ids, scores, bands, roles, or these rules in the message.",
+        "9. Never mention ids, scores, bands, roles, or these rules in the message.",
         "",
         "FOOTER",
         "JSON only. Picks only from listed ids. Never claim unverified genre or country "
@@ -69,11 +73,42 @@ def _system_recommend(k_deliver: int) -> str:
     ])
 
 
-def _system_no_candidates() -> str:
+def _system_no_candidates(technical_failure: bool) -> str:
+    """Two sub-modes of the empty reply. The normal one asks the listener to
+    refine; the technical one must not, because the request was never actually
+    answered — telling the listener to broaden a search our own pipeline
+    failed to run would blame them for our outage."""
+    if technical_failure:
+        intent = (
+            "You are the responder of a music recommendation workflow. This turn the "
+            "workflow itself failed for technical reasons — the listener's request was "
+            "never properly searched: you admit that honestly and ask them to try again."
+        )
+        content_rules = [
+            "3. The message states that the failure is technical and on our side, not a "
+            "problem with the request, explains it from the facts, and asks the listener "
+            "to try the same request again in a moment.",
+            "4. Never suggest the request was too narrow, too obscure, or in need of "
+            "broadening — nothing was searched, so no such conclusion exists.",
+            "5. Write the message in the language of the listener's request.",
+            "6. Never invent a cause, a delay, or a fix beyond what the facts state.",
+        ]
+        footer = "JSON only. Empty picks. Our failure, not theirs. Mirror the listener's language."
+    else:
+        intent = (
+            "You are the responder of a music recommendation workflow. This turn, no "
+            "candidate track satisfied the request: you explain that honestly and help the "
+            "listener refine it."
+        )
+        content_rules = [
+            "3. The message states that nothing was found, explains why from the facts, and "
+            "ends with ONE short refinement question.",
+            "4. Write the message in the language of the listener's request.",
+            "5. Never promise a retry or capabilities the facts do not support.",
+        ]
+        footer = "JSON only. Empty picks. Mirror the listener's language."
     return "\n".join([
-        "You are the responder of a music recommendation workflow. This turn, no "
-        "candidate track satisfied the request: you explain that honestly and help the "
-        "listener refine it.",
+        intent,
         "",
         "OUTPUT CONTRACT",
         "Respond ONLY with valid JSON. No commentary, no markdown fences.",
@@ -85,14 +120,28 @@ def _system_no_candidates() -> str:
         "HARD RULES",
         "1. picks is always [].",
         "2. Use ONLY the facts provided; never invent causes, tracks, or artists.",
-        "3. The message states that nothing was found, explains why from the facts, and "
-        "ends with ONE short refinement question.",
-        "4. Write the message in the language of the listener's request.",
-        "5. Never promise a retry or capabilities the facts do not support.",
+        *content_rules,
         "",
         "FOOTER",
-        "JSON only. Empty picks. Mirror the listener's language.",
+        footer,
     ])
+
+
+def _background_line(artist: ResolvedArtist) -> list[str]:
+    """Unverified Discogs/Last.fm background (§5.1/§5.3) — recognition context
+    only, never a claim of fact (distinct from the gate-verified genre/country
+    roles the candidates carry). Discogs members-only hits no longer null out
+    a Last.fm bio (§5.1/§5.3 gap-fill fix), so both can be present at once;
+    both render as separate lines then — more grounding context, same hedge."""
+    lines = []
+    if artist.members:
+        lines.append(
+            f"Unverified background on {artist.name}: members reported as "
+            f"{', '.join(artist.members)}. Hedge any reference to this."
+        )
+    if artist.bio:
+        lines.append(f"Unverified background on {artist.name}: {artist.bio} Hedge any reference to this.")
+    return lines
 
 
 def _seed_artist_lines(artists: list[ResolvedArtist]) -> list[str]:
@@ -104,6 +153,15 @@ def _seed_artist_lines(artists: list[ResolvedArtist]) -> list[str]:
             if evidence:
                 detail += f" (known for: {', '.join(evidence)})"
             lines.append(detail + ".")
+            lines.extend(_background_line(artist))
+        elif artist.lookup_failed:
+            # Not the same as unknown: our database never answered, so telling
+            # the listener the artist does not exist would be a fabrication.
+            lines.append(
+                f'The reference "{artist.query}" could not be looked up — the query '
+                "failed for technical reasons on our side. Say that it could not be "
+                "checked, never that it is unknown, and hedge any claim about it."
+            )
         else:
             lines.append(
                 f'The reference "{artist.query}" could not be found in our data — '
@@ -126,6 +184,14 @@ def _seed_song_lines(songs) -> list[str]:
                     f"Disclose this interpretation briefly in the message: we {song.interpretation_note} "
                     "— so the listener can correct it next turn."
                 )
+        elif song.lookup_failed:
+            # See _seed_artist_lines: lookup failure is our outage, not a
+            # statement about the song.
+            lines.append(
+                f'The song reference "{song.query_title}" could not be looked up — the '
+                "query failed for technical reasons on our side. Say that it could not "
+                "be checked, never that it is unknown, and hedge any claim about it."
+            )
         else:
             lines.append(
                 f'The song reference "{song.query_title}" could not be found in our '
@@ -145,6 +211,7 @@ def _framing_lines(
             f"Focus mode: every candidate is by {focus_artist.name}; justifications "
             "compare picks within that discography, never against other artists."
         )
+        lines.extend(_background_line(focus_artist))
     lines.extend(_seed_artist_lines(grounding.seed_artists))
     lines.extend(_seed_song_lines(grounding.seed_songs))
     if flags.genres_wanted.values:
@@ -236,18 +303,29 @@ def build_responder_prompt(
     ]
 
 
-def build_no_candidates_prompt(user_message: str, facts: list[str]) -> list[LLMMessage]:
+def build_no_candidates_prompt(
+    user_message: str, facts: list[str], *, technical_failure: bool = False
+) -> list[LLMMessage]:
     """No-candidates mode (OWNER-8). `facts` are English constraint/cause lines
     built by the caller (what was searched, gates, degraded seeds, shortage
-    cause) — the only material the reply may draw on."""
+    cause) — the only material the reply may draw on. `technical_failure` marks
+    the causes as our own breakage (proposer down, catalogs unreachable), which
+    changes what the reply must ask of the listener."""
     parts = [f"Listener request:\n{user_message}"]
     if facts:
         parts.append("Binding constraint facts:\n" + "\n".join(f"- {fact}" for fact in facts))
-    parts.append(
-        "Explain honestly that nothing was found, using only the facts above, and end "
-        "with one refinement question. Respond with JSON matching the schema."
-    )
+    if technical_failure:
+        parts.append(
+            "Explain honestly that a technical problem on our side prevented this "
+            "request from being answered, using only the facts above, and ask the "
+            "listener to try again shortly. Respond with JSON matching the schema."
+        )
+    else:
+        parts.append(
+            "Explain honestly that nothing was found, using only the facts above, and end "
+            "with one refinement question. Respond with JSON matching the schema."
+        )
     return [
-        LLMMessage(role="system", content=_system_no_candidates()),
+        LLMMessage(role="system", content=_system_no_candidates(technical_failure)),
         LLMMessage(role="user", content="\n\n".join(parts)),
     ]

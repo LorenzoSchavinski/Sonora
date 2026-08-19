@@ -214,15 +214,26 @@ async def _cleanup(db: AsyncSession, session_id: str, watermark: datetime) -> No
 
 
 async def main() -> None:
-    configure_logging()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=int, default=None, help="1-based profile index, skips the prompt")
     parser.add_argument("--keep", action="store_true", help="keep this run's writes instead of cleaning up")
+    parser.add_argument(
+        "--verbose", action="store_true",
+        help="DEBUG-level logging: full LLM prompts/raw responses, bio/members "
+             "gap-fill, seed MB resolution, and hint fan-out results",
+    )
     args = parser.parse_args()
+
+    if args.verbose:
+        os.environ["LOG_LEVEL"] = "debug"
+    configure_logging()
 
     print("Test mode: proposer/profile/responder forced to Groq (openai/gpt-oss-120b). "
           "Gemini is never called by this script. Prompts run strictly sequentially, "
           "one provider call chain at a time, to respect rate limits.")
+    if args.verbose:
+        print("Verbose mode: DEBUG logging enabled (full prompts, raw LLM responses, "
+              "seed/hint resolution, bio/members gap-fill).")
 
     async with SessionLocal() as db:
         profiles = await _load_profiles(db)

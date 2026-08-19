@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -37,6 +38,12 @@ class _RaisingYTMusic:
 
 class _EmptyYTMusic:
     def search(self, *args, **kwargs):
+        return []
+
+
+class _HangingYTMusic:
+    def search(self, *args, **kwargs):
+        time.sleep(0.3)
         return []
 
 
@@ -92,6 +99,14 @@ async def test_youtube_valid_empty_payload_returns_empty(monkeypatch):
     monkeypatch.setattr(youtube_search, "_ytmusic", _EmptyYTMusic())
 
     assert await youtube_search.search_youtube("unknown song") == []
+
+
+async def test_youtube_hung_search_raises_timeout(monkeypatch):
+    monkeypatch.setattr(youtube_search, "_ytmusic", _HangingYTMusic())
+    monkeypatch.setattr(youtube_search, "_TIMEOUT", 0.05)
+
+    with pytest.raises(TimeoutError):
+        await youtube_search.search_youtube("unknown song")
 
 
 async def test_spotify_propagates_transport_failure(monkeypatch):

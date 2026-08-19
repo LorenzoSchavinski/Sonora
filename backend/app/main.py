@@ -17,6 +17,7 @@ from app.api.recommendations import router as recommendations_router
 from app.catalog import mb_lookup
 from app.config import get_settings
 from app.database import create_tables, get_db
+from app.llm.roles import fallback_assignment
 from app.logging_config import configure_logging
 from app.services import profile_service
 
@@ -74,7 +75,12 @@ def _print_role_assignment() -> None:
     """Resolved role→provider→model for the v2 pipeline (llm/roles.py /
     config.py are the source of truth), so a glance at startup output
     confirms which providers/models the v2 path will actually call.
-    No keys/secrets in this output."""
+    No keys/secrets in this output.
+
+    Also the point where an unusable <ROLE>_FALLBACK_* pair is caught:
+    fallback_assignment raises on a half-configured or unregistered fallback,
+    which aborts startup rather than leaving a fallback that can never fire to
+    be discovered during the outage it exists for (OWNER-13)."""
     s = get_settings()
     assignment = {
         "planner": (s.PLANNER_PROVIDER, s.PLANNER_MODEL),
@@ -85,6 +91,13 @@ def _print_role_assignment() -> None:
     lines = ["[startup] v2 role assignment:"]
     for role, (provider, model) in assignment.items():
         lines.append(f"  {role}: {provider}/{model}")
+        if role == "profile":
+            continue  # no fallback by design — see FallbackRole in llm/roles.py
+        fallback = fallback_assignment(role)
+        lines.append(
+            f"    fallback: {fallback[0]}/{fallback[1]}" if fallback
+            else "    fallback: none"
+        )
     print("\n".join(lines), flush=True)
 
 
