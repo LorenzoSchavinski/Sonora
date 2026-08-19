@@ -11,10 +11,12 @@ or language-specific is hardcoded (OWNER-7).
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 
+from app.catalog.alias_index import ArtistAliasIndex
 from app.catalog.search.candidate import CandidateTrack
-from app.catalog.text_normalize import normalize_dedup_key, track_key
+from app.catalog.text_normalize import normalize_dedup_key
 from app.services.candidate_roles import (
     EXPLICIT_GENRE_MATCH,
     MORE_BY_ARTIST,
@@ -25,7 +27,7 @@ from app.services.candidate_roles import (
     parse_country_match,
     parse_seed_neighbor,
 )
-from app.services.constraints.model import Gates
+from app.services.constraints.model import Gates, ResolvedArtist
 from app.services.fuzzy_genre import any_overlap
 from app.services.gates import genre_vector
 
@@ -58,8 +60,23 @@ def repair_picks(
     pool: list[CandidateTrack],
     gates: Gates,
     limit: int,
+    *,
+    gate_batch: Sequence[CandidateTrack],
 ) -> RepairResult:
-    """Run the §13 repair loop over the responder's raw picks list."""
+    """Run the §13 repair loop over the responder's raw picks list.
+
+    `pool` is what gets validated and delivered; `gate_batch` is the population
+    the §5 gates were applied to — the pool plus everything ranking left behind.
+    They are separate because cross-script identity is a judgement about a
+    population (see constraints/model.py): narrowing it can UN-contest a
+    romanization, so a candidate the gates deliberately passed would be dropped
+    here, silently and for no reason the listener could ever act on. Binding to
+    the batch the gates saw keeps the two answers identical.
+    """
+    gates = gates.for_batch(gate_batch)
+    # Same population, same reason: the focus test is a judgement about the
+    # whole batch, so its index is built once here rather than per candidate.
+    focus_aliases = _focus_index(gates.focus_artist, gate_batch)
     k_deliver = k_deliver_for(limit)
     picked_indices: set[int] = set()
     picks: list[RepairedPick] = []
@@ -80,7 +97,7 @@ def repair_picks(
         if not 1 <= pick_id <= len(pool):
             continue  # step 2: out-of-pool
         candidate = pool[pick_id - 1]
-        if _violates_invariants(candidate, gates):
+        if _violates_invariants(candidate, gates, focus_aliases):
             continue  # step 3
         picked_indices.add(pick_id)
         picks.append(RepairedPick(candidate=candidate, justification=justification))
@@ -94,7 +111,7 @@ def repair_picks(
     for candidate in pool:
         if len(picks) >= target:
             break
-        if id(candidate) in chosen or _violates_invariants(candidate, gates):
+        if id(candidate) in chosen or _violates_invariants(candidate, gates, focus_aliases):
             continue
         if VALIDATION_BACKFILL not in candidate.roles:
             candidate.roles.append(VALIDATION_BACKFILL)
@@ -136,19 +153,47 @@ def _coerce_id(raw: object) -> int | None:
     return None
 
 
-def _violates_invariants(candidate: CandidateTrack, gates: Gates) -> bool:
+def _focus_index(
+    focus: ResolvedArtist | None, batch: Sequence[CandidateTrack]
+) -> ArtistAliasIndex | None:
+    """The focus artist as a one-key pool, probed by the gated batch.
+
+    The catalog's own credit (often romanized) can mismatch MB's resolved
+    canonical name (often native script) for the same artist, so identity has to
+    widen across scripts. Pairwise widening cannot: two distinct native
+    candidates that romanize onto the focus's Latin name each look like its
+    other-script spelling, and both would satisfy the focus invariant. Handing
+    the whole batch in as probes makes that romanization contested, and a
+    contested alias confers no identity (app/catalog/alias_index.py) — the
+    exact key stays authoritative, the contested candidates are dropped.
+    """
+    if focus is None:
+        return None
+    return ArtistAliasIndex(
+        {normalize_dedup_key(focus.name)},
+        probes=(candidate.artist for candidate in batch),
+    )
+
+
+def _violates_invariants(
+    candidate: CandidateTrack,
+    gates: Gates,
+    focus_aliases: ArtistAliasIndex | None,
+) -> bool:
     """Step 3 hard invariants: focus-artist equality (§5.3), seed absence
-    (§5.1/§5.2) and the exclusive gates (§5.6/§5.7). The gates make violations
-    unreachable — a hit here means an upstream regression, which is exactly why
-    they are re-asserted."""
-    artist_key = normalize_dedup_key(candidate.artist)
-    if gates.focus_artist is not None and artist_key != normalize_dedup_key(
-        gates.focus_artist.name
-    ):
+    (§5.1/§5.2) and the exclusive gates (§5.6/§5.7).
+
+    The block and gate tests re-assert what `apply_gates` already enforced, so a
+    hit means an upstream regression — but that only holds because `gates` and
+    `focus_aliases` are bound to the same population the gates judged (see
+    `repair_picks`); on a narrower one these tests are free to disagree with it.
+    The focus test has no gate counterpart and is enforced here. `focus_aliases`
+    is None outside the focus branch."""
+    if focus_aliases is not None and candidate.artist not in focus_aliases:
         return True
-    if artist_key in gates.artist_blocks:
+    if gates.blocks_artist(candidate.artist):
         return True
-    if track_key(candidate.artist, candidate.title) in gates.track_blocks:
+    if gates.blocks_track(candidate.artist, candidate.title):
         return True
     # Mirrors `gates._drop_reason`'s evidence-based predicate (OWNER-3): only a
     # non-empty vector with no overlap is a proven violation. An empty vector is

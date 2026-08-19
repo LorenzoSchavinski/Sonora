@@ -8,7 +8,12 @@ import asyncio
 import json
 import logging
 
-from app.catalog.text_normalize import normalize_dedup_key, track_key
+from app.catalog.text_normalize import (
+    loose_equal,
+    normalize_dedup_key,
+    opposite_scripts,
+    track_key,
+)
 
 from app.services import profile_service
 from app.services.constraints.countries import to_alpha2
@@ -25,7 +30,7 @@ from app.services.constraints.model import (
     ResolvedSong,
 )
 from app.services.constraints.seed_resolution import (
-    gap_fill_lastfm,
+    gap_fill_bio,
     resolve_one_artist,
     resolve_one_song,
 )
@@ -38,6 +43,18 @@ logger = logging.getLogger(__name__)
 # Whole-builder deadline (spec §14: constraint builder 1.5 s p95). [TUNE]
 # Lookups that miss it degrade to bare unresolved names, never raise.
 BUILDER_BUDGET_S = 1.5
+
+# Floor under phase 2's share of that deadline. Phase 2 normally gets what
+# phase-1 MB resolution left, capped at HINT_BUDGET_S — but a slow phase 1 used
+# to leave exactly zero, and asyncio.wait(timeout=0) cancels the whole fan-out
+# before a single request can land, so the stage silently produced no hints and
+# no track tags at all. Same class of owner-approved §14 deviation as
+# seed_resolution.BIO_BUDGET_S: the builder may overrun 1.5 s by this much.
+# Deliberately below HINT_BUDGET_S so a fast phase 1 still buys phase 2 its
+# full budget, and deliberately below the 3.0 s Last.fm client timeout: this
+# guarantees a warm (cached) call completes, not a cold one — a cold miss stays
+# cancellable, which is the accepted degradation for best-effort context. [TUNE]
+PHASE2_FLOOR_S = 0.75
 
 # Conflict question templates (spec §6.1) — moved from the planner, which no
 # longer validates: canonical-aware validation lives here only. English and
@@ -68,10 +85,18 @@ def _same_artist(a: ResolvedArtist, b: ResolvedArtist) -> bool:
     """mbid equality when both resolved through MB; else canonical-name key
     equality — canonical_name falls back to the query, so a resolved
     "The Beatles" still collides with an unresolved "Beatles" under partial
-    MB degrade (§6.1)."""
+    MB degrade (§6.1).
+
+    The cross-script fallback covers the partial-degrade case the key equality
+    misses: one side resolved to MB's native-script canonical name while the
+    other is the planner's romanized string with no MB row to match it on. It
+    needs that opposite-script pairing as proof — two native names that happen
+    to share a romanization are two artists, not a conflict."""
     if a.mbid and b.mbid:
         return a.mbid == b.mbid
-    return _key(a) == _key(b)
+    if _key(a) == _key(b):
+        return True
+    return opposite_scripts(a.name, b.name) and loose_equal(a.name, b.name)
 
 
 def _uniq(values) -> list[str]:
@@ -84,10 +109,24 @@ def _completed(task: asyncio.Task) -> bool:
     return task.done() and not task.cancelled() and task.exception() is None
 
 
+# Both bare fallbacks carry lookup_failed=True: the reference was never looked
+# up, which downstream (responder_prompt, recommendation_service's cause lines)
+# must not report as "not found in our music database" — that would state a
+# search result we never obtained. It is the same user-facing meaning as a
+# raising MB query, so it reuses the same flag; the `builder_timeout` degraded
+# tag keeps the two apart for telemetry.
+#
+# This is genuinely the no-answer case only because the resolvers commit MB's
+# answer before their gap-fill calls and hand it back when the cancellation
+# below reaches one (seed_resolution): a task cancelled there completes with a
+# result, so the deadline can no longer relabel an answered lookup as a failed
+# one.
 def _artist_or_bare(task: asyncio.Task, name: str) -> ResolvedArtist:
     if _completed(task):
         return task.result()
-    return ResolvedArtist(query=name, resolved=False, canonical_name=name)
+    return ResolvedArtist(
+        query=name, resolved=False, canonical_name=name, lookup_failed=True
+    )
 
 
 def _song_or_bare(task: asyncio.Task, entry: dict) -> ResolvedSong:
@@ -97,6 +136,7 @@ def _song_or_bare(task: asyncio.Task, entry: dict) -> ResolvedSong:
         query_artist=entry.get("artist") or None,
         query_title=entry["title"],
         resolved=False,
+        lookup_failed=True,
     )
 
 
@@ -111,7 +151,8 @@ async def build_constraints(
     degraded: list[str] = []
 
     # Phase 1 — MB canonicalization, parallel, bounded by the builder deadline.
-    # A lookup that misses it degrades to a bare unresolved name (§6.2); §6.1
+    # A lookup that misses it degrades to a bare unresolved name flagged as
+    # never looked up (§6.2, see _artist_or_bare/_song_or_bare); §6.1
     # then validates on whatever resolution state exists. Excludes need only a
     # canonical name for comparison, so their Last.fm gap-fill is skipped.
     loop = asyncio.get_running_loop()
@@ -144,6 +185,10 @@ async def build_constraints(
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            logger.warning(
+                "builder phase1 MB resolution timed out after %.1fs, %d/%d tasks still pending",
+                BUILDER_BUDGET_S, len(pending), len(phase1),
+            )
             degraded.append("builder_timeout")
 
     excludes = [
@@ -209,9 +254,18 @@ async def build_constraints(
     # Seed-SONG artists are deliberately absent: only seed ARTISTS and
     # exclusions block (§5.2, OWNER-2). Seed folding never runs on the
     # more_by_artist branch (§5.10).
-    artist_blocks = set(_uniq(key for artist in excludes for key in _keys(artist)))
+    #
+    # Every block registers BOTH spellings its reference is known by — MB's
+    # canonical name and the planner's own string. The alias index widens
+    # identity across scripts, but it fails OPEN on a contested romanization
+    # (app/catalog/alias_index.py), so a block carrying only the canonical name
+    # rests on a path that is allowed to decline: "similar_to Yorushika"
+    # resolved to ヨルシカ would let a candidate credited "Yorushika" through and
+    # recommend the seed back. Both keys is exact, deterministic and
+    # batch-independent.
+    artist_blocks = {key for artist in excludes for key in _keys(artist)}
     if focus is None:
-        artist_blocks.update(_key(seed) for seed in kept_seeds)
+        artist_blocks.update(key for seed in kept_seeds for key in _keys(seed))
 
     # §5.2: the seed song itself is hard-excluded. An unresolved title-only
     # seed has no artist to key on, so it simply cannot be blocked — visible
@@ -221,6 +275,11 @@ async def build_constraints(
         artist = song.artist_name or song.query_artist
         if artist:
             track_blocks.add(track_key(artist, song.canonical_title or song.query_title))
+            # The planner's pair, for the same reason the artist blocks carry
+            # both keys. It is absent only when the seed was title-only, in
+            # which case the canonical pair above is all there ever was.
+            if song.query_artist:
+                track_blocks.add(track_key(song.query_artist, song.query_title))
         else:
             degraded.append(f"seed_song_unblockable:{song.query_title}")
 
@@ -243,11 +302,14 @@ async def build_constraints(
         country_gate=codes if (flags.countries.exclusive and codes) else None,
     )
 
-    # Phase 2 — parallel external fan-out: hints plus Last.fm gap-fill (§5.2
-    # track tags, §5.1 bios), each side bounded by what remains of the builder
-    # deadline. The profile read uses the same fan-out and only supplies the
-    # existing profile-dependent ranker and proposer directives.
-    budget = min(HINT_BUDGET_S, max(deadline - loop.time(), 0.0))
+    # Phase 2 — parallel external fan-out: hints plus bio gap-fill (§5.2 track
+    # tags, §5.1 Discogs/Last.fm background), bounded by what remains of the
+    # builder deadline but never below PHASE2_FLOOR_S — except the
+    # Discogs/Last.fm background race inside gap_fill_bio, which runs on its own
+    # longer BIO_BUDGET_S (owner-approved deviation from §14, see
+    # seed_resolution.py). The profile read uses the same fan-out and only
+    # supplies the existing profile-dependent ranker and proposer directives.
+    budget = max(min(HINT_BUDGET_S, deadline - loop.time()), PHASE2_FLOOR_S)
     profile_task = asyncio.create_task(
         profile_service.get_profile(memory.db, session_id)
     )
@@ -255,13 +317,13 @@ async def build_constraints(
     if focus is None:
         hints, _, profile = await asyncio.gather(
             gather_hints(kept_seeds, session_id, artist_blocks, degraded, budget=budget),
-            gap_fill_lastfm(kept_seeds, seed_songs, degraded, budget=budget),
+            gap_fill_bio(kept_seeds, seed_songs, degraded, budget=budget),
             profile_task,
         )
     else:
-        # The focus artist's bio feeds the responder context (§5.3).
+        # The focus artist's background feeds the responder context (§5.3).
         _, profile = await asyncio.gather(
-            gap_fill_lastfm([focus], [], degraded, budget=budget),
+            gap_fill_bio([focus], [], degraded, budget=budget),
             profile_task,
         )
     grounding = GroundingContext(

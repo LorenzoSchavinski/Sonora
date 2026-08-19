@@ -10,7 +10,6 @@ import logging
 from collections import Counter
 
 from app.catalog.search.candidate import CandidateTrack
-from app.catalog.text_normalize import normalize_dedup_key, track_key
 from app.services.candidate_roles import (
     EXPLICIT_GENRE_MATCH,
     NOVELTY_CANDIDATE,
@@ -39,6 +38,13 @@ def apply_gates(
     context: RankerContext,
 ) -> tuple[list[CandidateTrack], dict[str, int]]:
     """Return the survivors plus per-reason drop counts."""
+    # Both key pools are bound to the batch before the first test: whether a
+    # romanization names one artist is a property of the population, not of the
+    # candidate holding it (see constraints/model.py). The population is the
+    # batch as it arrived — dropping a candidate mid-loop does not make a
+    # contested romanization any less contested.
+    gates = gates.for_batch(candidates)
+    context = context.for_batch(candidates)
     drops: Counter[str] = Counter()
     kept: list[CandidateTrack] = []
     for candidate in candidates:
@@ -65,12 +71,11 @@ def _drop_reason(
 ) -> str | None:
     """The first gate this candidate violates, or None. Roles are stamped as
     each gate clears — a candidate dropped later never reaches a consumer."""
-    artist_key = normalize_dedup_key(candidate.artist)
     # §5.4: the primary credit is projected onto `artist` upstream, so a
     # featured guest of a blocked artist survives.
-    if artist_key in gates.artist_blocks:
+    if gates.blocks_artist(candidate.artist):
         return "artist_block"
-    if track_key(candidate.artist, candidate.title) in gates.track_blocks:
+    if gates.blocks_track(candidate.artist, candidate.title):
         return "track_block"
 
     vector = genre_vector(candidate)
@@ -109,7 +114,7 @@ def _drop_reason(
 
     if directives.novelty:
         # §5.8: core artists are the profile, so leaving it means dropping them.
-        if artist_key in context.core_artist_keys:
+        if context.is_core_artist(candidate.artist):
             return "novelty_core"
         _role(candidate, NOVELTY_CANDIDATE)
     return None

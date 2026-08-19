@@ -5,12 +5,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.llm.prompts.chitchat_prompt import build_chitchat_prompt
-from app.llm.roles import get_llm_for_role
-from app.services import planner, profile_service, recommendation_service
+from app.services import planner, profile_service, recommendation_service, responder
 from app.services.constraints import ConflictOverride, build_constraints
 from app.services.memory_service import MemoryService
 from app.services.recommendation_service import QueryGenerationError
+from app.services.responder import ResponderFailure
 
 logger = logging.getLogger(__name__)
 
@@ -48,19 +47,19 @@ async def _reply(memory: MemoryService, db: AsyncSession, session_id: str, text:
 
 
 async def _chitchat_text(message: str, memory: MemoryService, session_id: str) -> str:
-    """Responder in chitchat mode; failure → fixed greeting (spec §3.2)."""
+    """Responder in chitchat mode — the call carries the same §14 retry, budgeted
+    backoff and provider fallback as the recommend modes, so only an exhausted
+    chain degrades to the fixed greeting (spec §3.2)."""
     recent = await memory.get_recent_messages(session_id)
     # plan() already persisted this turn, so the tail of the history is the
     # message being answered — it belongs in the prompt only as the current one.
     if recent and recent[-1].role == "user" and recent[-1].content == message:
         recent = recent[:-1]
-    messages = build_chitchat_prompt(message, [(m.role, m.content) for m in recent])
     try:
-        response = await get_llm_for_role("responder").generate(
-            messages, temperature=0.7, max_tokens=256
+        return await responder.respond_chitchat(
+            message, [(m.role, m.content) for m in recent]
         )
-        return response.content.strip() or CHITCHAT_FALLBACK_EN
-    except Exception as exc:
+    except ResponderFailure as exc:
         logger.warning("chitchat responder failed: %s", exc)
         return CHITCHAT_FALLBACK_EN
 

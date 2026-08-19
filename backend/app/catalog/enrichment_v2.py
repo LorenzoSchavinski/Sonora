@@ -12,6 +12,9 @@ the year — neither may pre-empt a real source.
 
 Records are cached per §0 track key. A hit is served even when stale: the hot
 path never waits on a refetch, staleness spawns one detached refresh per key.
+A record that filled nothing is cached too, but only for a few hours
+(ENRICH_EMPTY_CACHE_TTL_HOURS) — one run with every source down must not gate
+those tracks out for the full TTL.
 
 Legacy `enrichment_cascade` is untouched and still serves the legacy branch and
 playlist import; the two share lookup clients, not logic.
@@ -30,6 +33,7 @@ from sqlalchemy import select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.catalog import deezer_lookup, discogs_lookup, lastfm_lookup, mb_lookup
+from app.catalog.alias_index import TrackAliasIndex
 from app.catalog.search.candidate import CandidateTrack
 from app.catalog.text_normalize import track_key
 from app.config import get_settings
@@ -103,6 +107,36 @@ def _empty_record() -> dict[str, Any]:
     }
 
 
+def _is_empty(record: dict[str, Any]) -> bool:
+    """Whether the cascade filled nothing the record contract cares about.
+
+    The extra fields are ignored on purpose: a bpm alone leaves the candidate
+    ungated, so such a record is still the negative-cache case.
+
+    Read with `.get` so the answer is defined for any dict: cached records are
+    unversioned JSON (see `_record_of`), and a missing field is simply unfilled.
+    """
+    return not any(record.get(field) for field in _RECORD_FIELDS)
+
+
+def _record_of(payload: Any) -> dict[str, Any] | None:
+    """The record of a cached payload, or None when the row cannot be read.
+
+    The JSON cache has no migration story: a row written before `_RECORD_FIELDS`
+    changed still sits there for up to ENRICH_CACHE_TTL_DAYS, and everything
+    downstream (`_apply`) indexes the record by field. Such a row — and any
+    payload missing its "record" — is reported unreadable so the caller treats
+    the key as a plain miss and re-cascades it, rather than raising KeyError on
+    the hot path.
+    """
+    record = payload.get("record") if isinstance(payload, dict) else None
+    if not isinstance(record, dict):
+        return None
+    if any(field not in record for field in (*_RECORD_FIELDS, *_EXTRA_FIELDS)):
+        return None
+    return record
+
+
 def _clean(values: Any) -> list[str]:
     """Stripped, case-insensitively unique strings, first spelling wins.
 
@@ -164,13 +198,24 @@ async def _fetch(source: _Source, artist: str, title: str) -> dict[str, Any] | N
             source.name, timeout, artist, title,
         )
         return None
+    except Exception:
+        # A malformed provider payload breaking a lookup's parsing is that
+        # source missing, not the request failing — §9's degraded state is
+        # partial enrichment. asyncio.CancelledError derives from BaseException,
+        # so cancellation and shutdown still propagate through here.
+        logger.warning(
+            "enrichment %s failed for %s — %s", source.name, artist, title,
+            exc_info=True,
+        )
+        return None
 
 
 async def _cascade(artist: str, title: str) -> tuple[dict[str, Any], dict[str, str]]:
     """Run the source chain for one track key.
 
-    Never raises: the lookup clients report their own failures as a miss, and a
-    timeout skips its source — partial enrichment is the degraded state (§9).
+    Never raises: `_fetch` turns a timeout or a broken lookup into a miss, so a
+    failing source only skips its own fields — partial enrichment is the
+    degraded state (§9), and `_cascade_all` gathers these without a guard.
     """
     record = _empty_record()
     provenance: dict[str, str] = {}
@@ -216,32 +261,57 @@ def _utcnow() -> datetime:
 async def _load(
     db: AsyncSession, keys: list[tuple[str, str]]
 ) -> dict[tuple[str, str], _Entry]:
-    cutoff = _utcnow() - timedelta(days=get_settings().ENRICH_CACHE_TTL_DAYS)
+    settings = get_settings()
+    now = _utcnow()
+    cutoff = now - timedelta(days=settings.ENRICH_CACHE_TTL_DAYS)
+    empty_cutoff = now - timedelta(hours=settings.ENRICH_EMPTY_CACHE_TTL_HOURS)
     # Staleness is decided in SQL: SQLite returns naive datetimes, which cannot
-    # be compared against an aware cutoff in Python.
+    # be compared against an aware cutoff in Python. Which of the two cutoffs
+    # applies depends on the payload, so both come back and Python picks.
     rows = await db.execute(
         select(
             EnrichmentCache.artist_key,
             EnrichmentCache.title_key,
             EnrichmentCache.payload,
             EnrichmentCache.updated_at < cutoff,
+            EnrichmentCache.updated_at < empty_cutoff,
         ).where(tuple_(EnrichmentCache.artist_key, EnrichmentCache.title_key).in_(keys))
     )
-    return {
-        (artist_key, title_key): _Entry(payload["record"], payload["provenance"], bool(stale))
-        for artist_key, title_key, payload, stale in rows.all()
-    }
+    entries: dict[tuple[str, str], _Entry] = {}
+    for artist_key, title_key, payload, stale, empty_expired in rows.all():
+        record = _record_of(payload)
+        if record is None:
+            continue
+        if _is_empty(record):
+            # Negative cache: an empty record answers repeat lookups of a track
+            # no source knows, but only for ENRICH_EMPTY_CACHE_TTL_HOURS. Past
+            # that it is dropped here, so the key is a plain miss and cascades
+            # again on the hot path — serving it stale would keep gating off.
+            if empty_expired:
+                continue
+            # The short TTL is the whole mechanism; no off-path refresh on top.
+            stale = False
+        entries[(artist_key, title_key)] = _Entry(
+            record, payload.get("provenance") or {}, bool(stale)
+        )
+    return entries
 
 
 async def _store(db: AsyncSession, entries: dict[tuple[str, str], _Entry]) -> None:
     if not entries:
         return
     for (artist_key, title_key), entry in entries.items():
-        db.add(
+        # merge, not add: an expired negative-cache row is re-cascaded as a
+        # miss, so the key may already exist. updated_at is set explicitly
+        # because a track that comes back empty again leaves the payload
+        # untouched, and an unmodified row never fires the column's onupdate —
+        # its negative TTL would then never restart.
+        await db.merge(
             EnrichmentCache(
                 artist_key=artist_key,
                 title_key=title_key,
                 payload={"record": entry.record, "provenance": entry.provenance},
+                updated_at=_utcnow(),
             )
         )
     await db.flush()
@@ -258,17 +328,37 @@ async def _refresh(key: tuple[str, str], artist: str, title: str) -> None:
 
     Opens its own session: the request session is inside another transaction
     and is closed with the response.
+
+    An empty refetch is discarded when the row already holds a real record.
+    `_cascade` never raises, so every source being transiently down produces
+    exactly the same all-empty record as a track no source knows: writing it
+    would strip the track's genres and country, and the short negative TTL would
+    then pin that regression for its whole window. Only `updated_at` moves in
+    that case, which keeps the row fresh so the refresh is not re-spawned by
+    every following request.
     """
     record, provenance = await _cascade(artist, title)
+    where = (
+        EnrichmentCache.artist_key == key[0],
+        EnrichmentCache.title_key == key[1],
+    )
     async with SessionLocal() as session:
-        await session.execute(
-            update(EnrichmentCache)
-            .where(
-                EnrichmentCache.artist_key == key[0],
-                EnrichmentCache.title_key == key[1],
+        values: dict[str, Any] = {
+            "payload": {"record": record, "provenance": provenance},
+            "updated_at": _utcnow(),
+        }
+        if _is_empty(record):
+            cached = _record_of(
+                await session.scalar(select(EnrichmentCache.payload).where(*where))
             )
-            .values(payload={"record": record, "provenance": provenance})
-        )
+            if cached is not None and not _is_empty(cached):
+                values = {"updated_at": _utcnow()}
+                logger.info(
+                    "enrichment refresh discarded for %s: every source came back "
+                    "empty over a cached record that has data",
+                    key,
+                )
+        await session.execute(update(EnrichmentCache).where(*where).values(**values))
         await session.commit()
 
 
@@ -313,7 +403,27 @@ async def enrich_candidates(candidates: list[CandidateTrack], db: AsyncSession) 
     """
     if not candidates:
         return
-    keyed = [(c, track_key(c.artist, c.title)) for c in candidates]
+    # One key per track for the whole batch: two candidates whose providers
+    # spelled the same track in different scripts are one track, so they must
+    # not cascade (or cache) twice. In-batch only — the cache rows themselves
+    # stay keyed exactly as they were written.
+    #
+    # Every key is registered before any folding decision, because the index
+    # only widens identity when a romanization names exactly one other key and
+    # it has to see the whole batch to know that. Folding as we went would hide
+    # the crowd from it: a romanized spelling arriving first would be the only
+    # key on file, and two native titles that merely read alike would each fold
+    # onto it, one legitimate-looking pair at a time.
+    keys = [track_key(c.artist, c.title) for c in candidates]
+    batch = TrackAliasIndex(keys)
+    keyed: list[tuple[CandidateTrack, tuple[str, str]]] = []
+    # The first spelling seen owns the key, so the later one folds onto it.
+    assigned: set[tuple[str, str]] = set()
+    for candidate, key in zip(candidates, keys):
+        peer = batch.peer(key)
+        key = peer if peer in assigned else key
+        assigned.add(key)
+        keyed.append((candidate, key))
     cached = await _load(db, [key for _, key in keyed])
 
     pending: dict[tuple[str, str], tuple[str, str]] = {}
@@ -326,5 +436,18 @@ async def enrich_candidates(candidates: list[CandidateTrack], db: AsyncSession) 
 
     fetched = await _cascade_all(pending)
     await _store(db, fetched)
+    entries = {key: cached.get(key) or fetched[key] for _, key in keyed}
     for candidate, key in keyed:
-        _apply(candidate, cached.get(key) or fetched[key])
+        _apply(candidate, entries[key])
+
+    # Coverage, not candidate count: a batch that enriched everything and one
+    # where every source was down are the same length, and only this line tells
+    # them apart. Counted per track key, before iTunes' candidate-side fallback.
+    logger.info(
+        "[enrich-v2] %d tracks (%d cached, %d fetched): %d with genres, %d empty",
+        len(entries),
+        len(entries) - len(fetched),
+        len(fetched),
+        sum(1 for entry in entries.values() if entry.record["genres"]),
+        sum(1 for entry in entries.values() if _is_empty(entry.record)),
+    )

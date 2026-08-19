@@ -2,8 +2,11 @@
 builder's blocklist, no second DB read) → enrich → gates → rank → K_POOL slice,
 plus the §15 funnel counters and the legacy branch staying on its own stages.
 """
+import pytest
+
+from app.catalog.alias_index import TrackAliasIndex
 from app.catalog.search.candidate import CandidateTrack
-from app.catalog.text_normalize import track_key
+from app.catalog.text_normalize import normalize_dedup_key, track_key
 from app.models.profile import UserProfile
 from app.services import recommendation_service
 from app.services.catalog_verifier import VerificationBatch, VerificationCounts
@@ -20,7 +23,7 @@ from app.services.constraints.model import (
 )
 from app.services.memory_service import MemoryService
 from app.services.planner import PlanDecision
-from app.services.proposer import ProposedTrack
+from app.services.proposer import ProposalBatch, ProposedTrack
 
 SESSION = "v2-stages"
 BLOCKED = ("Seen Artist", "Seen Song")
@@ -90,6 +93,7 @@ class _V2Run:
         self.calls: list[str] = []
         self.enrich_saw: list[CandidateTrack] = []
         self.responder_saw: list[CandidateTrack] = []
+        self.responder_gate_batch: list[CandidateTrack] = []
         self.responder_funnel: dict[str, int] = {}
         self.blocklist_reads: list[str] = []
         self.ranker = _FakeRankerV2(self.calls)
@@ -103,7 +107,12 @@ class _V2Run:
         proposals = [ProposedTrack(artist=c.artist, title=c.title) for c in verified]
 
         async def propose(_plan, _constraints):
-            return proposals
+            return ProposalBatch(
+                tracks=proposals,
+                raw_count=len(proposals),
+                blocklisted=0,
+                malformed=0,
+            )
 
         async def verify(_proposals, _providers, *, per_name_limit):
             self.calls.append("verify")
@@ -121,9 +130,12 @@ class _V2Run:
             kept = [c for c in candidates if c.artist != GATED]
             return kept, {"artist_block": len(candidates) - len(kept)}
 
-        async def respond_v2(_message, _plan, _constraints, pool, funnel, _limit):
+        async def respond_v2(
+            _message, _plan, _constraints, pool, funnel, _limit, *, gate_batch
+        ):
             self.calls.append("respond")
             self.responder_saw.extend(pool)
+            self.responder_gate_batch = list(gate_batch)
             self.responder_funnel = dict(funnel)
             return recommendation_service._V2Response(
                 picks=[], summary="resumo", counts={"delivered": 0}
@@ -158,6 +170,66 @@ class _V2Run:
         )
 
 
+def test_seen_filter_drops_a_track_credited_in_the_other_script():
+    """§10 keys are stored exactly as the delivering provider spelled them, so
+    a later provider offering the same track natively would slip through an
+    exact-only comparison."""
+    kept, dropped = recommendation_service._filter_blocked(
+        [_candidate("TOKYOてふてふ", "Misery"), _candidate("TOKYOてふてふ", "Another Song")],
+        {track_key("Tokyo Tefutefu", "Misery")},
+    )
+    assert [c.title for c in kept] == ["Another Song"]
+    assert dropped == 1
+
+
+# Three artist spellings on one romanization, forced through the `_alias` seam
+# for the reason given in tests/test_alias_index.py: which strings collide is
+# pykakasi/pypinyin dictionary data, not behaviour of ours. Titles keep their
+# own alias, so a pair is contested only when both halves are.
+_COLLIDING_ARTISTS = {
+    normalize_dedup_key(name): "natsume" for name in ("Natsume", "夏目", "奈津目")
+}
+
+
+class _CollidingTrackIndex(TrackAliasIndex):
+    _alias = staticmethod(
+        lambda key: (_COLLIDING_ARTISTS.get(key[0], key[0]), key[1])
+    )
+
+
+@pytest.fixture
+def colliding_romanization(monkeypatch):
+    monkeypatch.setattr(recommendation_service, "TrackAliasIndex", _CollidingTrackIndex)
+
+
+def test_one_seen_row_does_not_drop_two_candidates_that_read_alike(
+    colliding_romanization,
+):
+    """§10's keys hold one spelling per romanization however many candidates
+    arrive, so a batch-blind index gave each native a one-member bucket and
+    dropped both — a track the listener has never seen, erased."""
+    kept, dropped = recommendation_service._filter_blocked(
+        [
+            _candidate("Natsume", "Misery"),
+            _candidate("夏目", "Misery"),
+            _candidate("奈津目", "Misery"),
+        ],
+        {track_key("Natsume", "Misery")},
+    )
+    # Only the exact spelling: exact keys stay authoritative under ambiguity.
+    assert [c.artist for c in kept] == ["夏目", "奈津目"]
+    assert dropped == 1
+
+
+def test_a_seen_row_still_drops_the_one_candidate_it_names(colliding_romanization):
+    kept, dropped = recommendation_service._filter_blocked(
+        [_candidate("夏目", "Misery"), _candidate("夏目", "Another Song")],
+        {track_key("Natsume", "Misery")},
+    )
+    assert [c.title for c in kept] == ["Another Song"]
+    assert dropped == 1
+
+
 async def test_v2_stages_run_in_spec_order(db, monkeypatch):
     run = _V2Run(monkeypatch)
     await run.execute(db)
@@ -182,6 +254,11 @@ async def test_v2_gated_survivors_reach_ranker_and_k_pool_slices(db, monkeypatch
     assert run.ranker.received[3] is None  # focus_artist from constraints.gates
     assert run.ranker.received[4] >= 2026  # current_year computed at call time
     assert [c.artist for c in run.responder_saw] == ["Kept A", "Kept B"]
+    # §13 re-asserts the gates, so it travels with the population they judged —
+    # the pre-gate batch, gate drop included, not the delivered slice.
+    assert [c.artist for c in run.responder_gate_batch] == [
+        GATED, "Kept A", "Kept B", "Kept C"
+    ]
 
 
 async def test_v2_funnel_counters(db, monkeypatch):

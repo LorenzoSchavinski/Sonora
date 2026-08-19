@@ -3,6 +3,7 @@ from typing import AsyncIterator
 
 from openai import AsyncOpenAI
 
+from app.config import get_settings
 from app.llm.base import LLMMessage, LLMProvider, LLMResponse
 
 logger = logging.getLogger(__name__)
@@ -17,7 +18,23 @@ class OpenAICompatibleProvider(LLMProvider):
     def __init__(self, *, base_url: str, api_key: str, model: str):
         if not api_key:
             raise ValueError(f"{type(self).__name__} requires a non-empty api_key")
-        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url)
+        # max_retries=0: the SDK's own default retry (up to 2, honoring the
+        # server's Retry-After) is invisible to callers and stacks silently
+        # underneath proposer.py/responder.py's own explicit 429/5xx retry —
+        # up to 6 real attempts for what looks like "1 retry" from here.
+        # Disabling it makes our own retry logic the only layer, so a 429
+        # surfaces immediately instead of after the SDK already spent one
+        # or more hidden backoff waits on our behalf.
+        # timeout: explicit, because the SDK default (~600s) would let one
+        # hung provider hold a chat turn open long past any useful deadline.
+        # A breach raises APITimeoutError, which base.is_retryable classifies
+        # as retryable.
+        self._client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            max_retries=0,
+            timeout=get_settings().LLM_TIMEOUT_SECONDS,
+        )
         self._model_name = model
 
     def _build_messages(self, messages: list[LLMMessage]) -> list[dict]:

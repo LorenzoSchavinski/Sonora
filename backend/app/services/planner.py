@@ -5,21 +5,37 @@ read-context-then-persist ordering for the user message. Conflict validation
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.llm.base import extract_json_object
+from app.config import get_settings
+from app.llm.base import (
+    LLMMessage,
+    extract_json_object,
+    is_retryable,
+    retry_delay_seconds,
+)
 from app.llm.prompts.planner_prompt import build_planner_prompt
-from app.llm.roles import get_llm_for_role
+from app.llm.fallback_telemetry import record_fallback, reset_fallback_counts
+from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
 from app.services import profile_service
 from app.services.memory_service import MemoryService
 
 logger = logging.getLogger(__name__)
 
 ACTIONS = frozenset({"recommend", "ask_followup", "update_profile", "chitchat"})
+
+# Flat wait when the provider names no Retry-After of its own; the bounds that
+# cap a named one live in config (PLANNER_RETRY_*).
+_RETRY_BACKOFF_SECONDS = 0.2
+# Intent extraction: near-deterministic, short output (doctrine parameter table).
+# Named because the fallback provider must be called on identical terms.
+_TEMPERATURE = 0.1
+_MAX_TOKENS = 1024
 
 # Per-flag list caps (spec §3.1); over-limit lists keep the head, logged.
 _LIMITS = {
@@ -222,12 +238,53 @@ def _active_flag_names(flags: PlanFlags) -> list[str]:
     return names
 
 
+def _log_decision(decision: PlanDecision) -> None:
+    logger.info(
+        "[planner] action=%s flags=%s", decision.action, _active_flag_names(decision.flags)
+    )
+
+
+async def _plan_via_fallback(messages: list[LLMMessage]) -> PlanDecision | None:
+    """One attempt on the planner's configured fallback provider (OWNER-13),
+    after the primary exhausted its retry on an outage. None means there is no
+    fallback configured, or it failed too — either way the caller degrades to
+    §3.1 exactly as it would have without the mechanism.
+
+    Not tried on unparseable primary output: that is a prompt/model-contract
+    failure, and whether another model helps or hurts there is a question for
+    the bakeoff the §15 activation telemetry is meant to feed.
+    """
+    try:
+        # Provider acquisition is inside the guard, as it is for the primary: a
+        # fallback naming a keyless provider fails like the outage it is.
+        llm = get_fallback_llm_for_role("planner")
+        if llm is None:
+            return None
+        record_fallback("planner")
+        logger.warning("planner falling back to its secondary provider")
+        response = await llm.generate(
+            messages, temperature=_TEMPERATURE, max_tokens=_MAX_TOKENS
+        )
+        return parse_plan(response.content)
+    except Exception as exc:
+        # An unusable answer from the fallback counts as a failed fallback: what
+        # broke this turn is still the primary's outage, and that is the failure
+        # the caller reports.
+        logger.warning("planner fallback provider failed: %s", exc)
+        return None
+
+
 async def plan(session_id: str, user_message: str, db: AsyncSession) -> PlanDecision:
     """Read context, persist the user message, extract intent. Never raises
     for LLM/provider/parse failures — those degrade to the §3.1 deterministic
     fallbacks. Db errors before the retry loop (context reads, the user-
     message commit) are not caught and still propagate, by design.
     """
+    # The turn starts here — this is the call that persists the user message —
+    # and so does its §15 fallback tally. It cannot start any later: the planner
+    # is itself a stage that can fall back, and recommendation_service reads the
+    # counters at the end of the same turn (llm/fallback_telemetry.py).
+    reset_fallback_counts()
     memory = MemoryService(db)
     # Context reads happen before the user message is persisted (spec §3), so
     # the request being planned never appears in its own context window.
@@ -249,28 +306,81 @@ async def plan(session_id: str, user_message: str, db: AsyncSession) -> PlanDeci
     )
 
     last_failure = ""
+    # Whether *any* attempt failed retryable-class, i.e. an outage rather than a
+    # refusal — the only kind a second provider could answer differently
+    # (OWNER-13). Sticky on purpose: a retry that dies non-retryably (a 400 from
+    # a provider already degraded) does not turn the turn back into a refusal,
+    # and the primary is exhausted either way.
+    saw_outage = False
     for attempt in (1, 2):
         try:
             # Provider acquisition is inside the guard: a misconfigured or
             # keyless role fails like an outage, not as an unhandled error.
             llm = get_llm_for_role("planner")
-            response = await llm.generate(messages, temperature=0.1, max_tokens=1024)
+            response = await llm.generate(
+                messages, temperature=_TEMPERATURE, max_tokens=_MAX_TOKENS
+            )
         except Exception as exc:
             last_failure = "provider"
+            retryable = is_retryable(exc)
+            saw_outage = saw_outage or retryable
             logger.warning("planner attempt %d provider failure: %s", attempt, exc)
+            if attempt == 1:
+                if not retryable:
+                    # A refused request (400/401-class) or a misconfigured role
+                    # answers the same way next time: the second call and its
+                    # backoff would buy nothing but latency. Same rule the
+                    # proposer and responder already apply.
+                    logger.warning(
+                        "planner skipping retry: provider failure is not retryable"
+                    )
+                    break
+                settings = get_settings()
+                delay = retry_delay_seconds(
+                    exc,
+                    default=_RETRY_BACKOFF_SECONDS,
+                    max_delay=settings.PLANNER_RETRY_MAX_DELAY_SECONDS,
+                    skip_above=settings.PLANNER_RETRY_SKIP_ABOVE_SECONDS,
+                )
+                if delay is None:
+                    # The provider wants longer than this stage can wait: take
+                    # the §3.1 provider fallback now instead of spending the
+                    # pipeline's wall budget on a retry it would refuse anyway.
+                    logger.warning(
+                        "planner skipping retry: requested backoff exceeds the stage bound"
+                    )
+                    break
+                await asyncio.sleep(delay)
             continue
         try:
             decision = parse_plan(response.content)
         except ValueError as exc:
+            # No backoff: retrying identical input against the same model
+            # can't fix a parse error by waiting (unlike the provider branch
+            # above, this isn't hitting an external rate limit).
             last_failure = "parse"
             logger.warning("planner attempt %d invalid output: %s", attempt, exc)
             continue
-        logger.info(
-            "[planner] action=%s flags=%s", decision.action, _active_flag_names(decision.flags)
-        )
+        _log_decision(decision)
         return decision
 
     if last_failure == "provider":
+        # The licensing rule, decided and shared by all three LLM stages: an
+        # outage-class failure licenses the fallback only while the primary
+        # never gave a usable answer. `last_failure` is what enforces it here,
+        # and it holds the LAST attempt's failure: a 429 followed by an
+        # unparseable retry leaves it "parse", so the turn takes the §3.1
+        # invalid-output degradation and the second provider is never asked. The
+        # primary DID answer that time; it answered off-contract, which is a
+        # prompt/model question for the bakeoff, not a failover. The reverse
+        # order is deliberately not the same: an unparseable first attempt
+        # followed by a 429 is a primary that ended the turn giving no answer at
+        # all, so the fallback is licensed (test_planner.py pins both).
+        if saw_outage:
+            decision = await _plan_via_fallback(messages)
+            if decision is not None:
+                _log_decision(decision)
+                return decision
         # Outage: honest apology, never a fake clarification question (spec §3.1).
         return PlanDecision(action="chitchat", fallback_reason="provider_error")
     return PlanDecision(

@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from collections import Counter
 
+from app.catalog.alias_index import ArtistAliasIndex
 from app.catalog.search.candidate import CandidateTrack
 from app.catalog.text_normalize import normalize_dedup_key, track_key
 from app.services.candidate_roles import TOPUP_LANE, UNVERIFIED_COUNTRY, UNVERIFIED_GENRE
@@ -53,7 +54,30 @@ def rank(
 ) -> list[CandidateTrack]:
     """Score, order and diversity-cap. Scores and bands are stamped on the
     candidates; the caller slices K_POOL off the returned list."""
-    focus_key = normalize_dedup_key(focus_artist.name) if focus_artist else None
+    # The profile lookups ride on the same population rule as the diversity
+    # index below, so the history snapshot is bound to this batch first: a
+    # romanization two credits share names neither of them, and neither takes
+    # the core bonus or the exposure penalty (see constraints/model.py).
+    context = context.for_batch(candidates)
+    # One index for the whole batch: it folds every spelling of an artist onto
+    # the first key seen, which both exempts the §5.3 focus artist when the
+    # catalog credits it romanized and keeps two spellings of the same artist
+    # on a single diversity counter instead of two.
+    #
+    # The whole artist population is registered before the first fold, exactly
+    # as the batch dedup does (see app/services/dedup.py): the index widens
+    # identity only when a romanization names one other key, so it has to see
+    # every spelling to know that. Registering as we counted would hide the
+    # crowd from it — a Latin spelling seen first would be the only key on file,
+    # and two unrelated native artists that merely read alike would each fold
+    # onto it, corrupting both the diversity counts and the focus exemption.
+    focus_key: str | None = (
+        None if focus_artist is None else normalize_dedup_key(focus_artist.name)
+    )
+    candidate_keys = [normalize_dedup_key(candidate.artist) for candidate in candidates]
+    artist_keys = ArtistAliasIndex(
+        candidate_keys if focus_key is None else [*candidate_keys, focus_key]
+    )
     scored = []
     for candidate in candidates:
         score, exposure = _score(candidate, directives, context, current_year)
@@ -74,7 +98,17 @@ def rank(
     tail: list[CandidateTrack] = []
     per_artist: Counter[str] = Counter()
     for *_, candidate in scored:
-        artist_key = normalize_dedup_key(candidate.artist)
+        key = normalize_dedup_key(candidate.artist)
+        # Every key is indexed, so `canonical` would only hand back the key
+        # itself; the fold has to ask for the other-script spelling directly and
+        # join it when that spelling is one this pass already committed to — the
+        # focus artist, or an artist already on a counter. `peer` is None as soon
+        # as the romanization is shared by more than one other key, which is what
+        # keeps two natives reading alike on two counters.
+        peer = artist_keys.peer(key)
+        artist_key = (
+            peer if peer is not None and (peer == focus_key or peer in per_artist) else key
+        )
         # §11 diversity: overflow moves to the tail, never dropped; the
         # more_by_artist focus is exempt (§5.3).
         if artist_key != focus_key and per_artist[artist_key] >= _DIVERSITY_CAP:
@@ -100,7 +134,7 @@ def _score(
     """Final score plus the exposure term, which the tie-break also reads."""
     vector = genre_vector(candidate)
     exposure = _exposure(candidate, vector, context)
-    core = 1.0 if normalize_dedup_key(candidate.artist) in context.core_artist_keys else 0.0
+    core = 1.0 if context.is_core_artist(candidate.artist) else 0.0
     locale = 1.0 if (candidate.country or "").upper() in directives.target_countries else 0.0
     # §5.9: fresh doubles the exposure weight and rewards untouched corners of
     # the profile; the builder already checked that exposure data exists.
@@ -189,7 +223,7 @@ def _recency(release_year: int | None, current_year: int) -> float:
 def _exposure(
     candidate: CandidateTrack, vector: list[str], context: RankerContext
 ) -> float:
-    artist_recs = context.artist_exposure.get(normalize_dedup_key(candidate.artist), 0)
+    artist_recs = context.exposure_of(candidate.artist)
     # Exposure keys are persisted lowercased genre strings and the vector is
     # lowercased, so this is an exact match — no fuzzy widening of history.
     genre_recs = max((context.genre_exposure.get(genre, 0) for genre in vector), default=0)

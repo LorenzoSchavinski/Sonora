@@ -5,11 +5,13 @@ from ytmusicapi import YTMusic
 from app.catalog.search.candidate import CandidateTrack
 
 _ytmusic = YTMusic()
+_TIMEOUT = 10.0
 
 
 async def search_youtube(query: str, limit: int = 10) -> list[CandidateTrack]:
-    results = await asyncio.to_thread(
-        _ytmusic.search, query, filter="songs", limit=limit
+    results = await asyncio.wait_for(
+        asyncio.to_thread(_ytmusic.search, query, filter="songs", limit=limit),
+        timeout=_TIMEOUT,
     )
     return [_parse(item) for item in results][:limit]
 

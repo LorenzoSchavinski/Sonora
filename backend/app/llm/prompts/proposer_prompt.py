@@ -7,6 +7,13 @@ from app.services.constraints.model import ConstraintSet, ResolvedArtist, Resolv
 from app.services.planner import PlanDecision
 
 
+# Blocklist pairs rendered into the prompt. The listing is advisory only —
+# _clean_tracks drops every blocklisted proposal deterministically against the
+# full set — so a playlist-import user's thousands of pairs would be pure input
+# token cost. Sorted then truncated keeps the rendered slice deterministic.
+_MAX_RENDERED_BLOCKLIST = 200
+
+
 def _quoted(values: list[str]) -> str:
     return ", ".join(json.dumps(value, ensure_ascii=False) for value in values) or "none"
 
@@ -27,6 +34,13 @@ def _artist_context(artist: ResolvedArtist) -> str:
         details.append(f"tags: {_quoted(artist.tags)}")
     if artist.country:
         details.append(f"country: {artist.country}")
+    # Discogs members-only hits no longer null out a Last.fm bio (§5.1/§5.3
+    # gap-fill fix), so both can be present at once — render both when so,
+    # it's more grounding context and still hedged the same way.
+    if artist.members:
+        details.append(f"background (unverified): members {_quoted(artist.members)}")
+    if artist.bio:
+        details.append(f"background (unverified): {json.dumps(artist.bio, ensure_ascii=False)}")
     return " ; ".join(details)
 
 
@@ -165,12 +179,17 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
             ]
         )
         for hint in constraints.grounding.hints:
-            lines.append(f"  {hint.source} [low trust]: {_quoted(hint.names)}")
+            lines.append(f"  {hint.source} [{hint.trust} trust]: {_quoted(hint.names)}")
     else:
         lines.append("No related artist hints are available.")
 
     excluded_artists = _merge_values(flags.exclude_artists)
     lines.extend(["", "HARD RESTRICTIONS"])
+    lines.append(
+        "Artist background context (marked \"background (unverified)\") may help you "
+        "recognize an artist but is never a verified fact. Never assert it and never let "
+        "it appear in the output tracks."
+    )
     lines.append(f"Excluded artist names: {_quoted(excluded_artists)}.")
     lines.append(
         "An excluded artist means the track's primary credit. Do not reject a track "
@@ -225,10 +244,16 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
         ]
     )
     if directives.active_blocklist:
+        blocklist = sorted(directives.active_blocklist)
         lines.extend(
             f"{json.dumps(artist, ensure_ascii=False)} | {json.dumps(title, ensure_ascii=False)}"
-            for artist, title in sorted(directives.active_blocklist)
+            for artist, title in blocklist[:_MAX_RENDERED_BLOCKLIST]
         )
+        # Name the remainder so the model reads the list as partial and does not
+        # infer that an unlisted track is therefore allowed.
+        hidden = len(blocklist) - _MAX_RENDERED_BLOCKLIST
+        if hidden > 0:
+            lines.append(f"...and {hidden} more prohibited pairs not listed here.")
     else:
         lines.append("none")
 

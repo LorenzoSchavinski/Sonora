@@ -2,8 +2,18 @@
 
 ConstraintSet is what the proposer/ranker sub-blocks consume; ConflictOverride
 is the §6.1 authoritative action override back to ask_followup.
+
+Gates and RankerContext also carry the §0 key pools their consumers test
+candidates against. Those tests are BATCH-BOUND — `for_batch` before the first
+one — because cross-script identity is a judgement about the candidate
+population and not about one candidate at a time (app/catalog/alias_index.py).
 """
+from collections.abc import Sequence
+from copy import copy
 from dataclasses import dataclass, field
+
+from app.catalog.alias_index import ArtistAliasIndex, TrackAliasIndex
+from app.catalog.search.candidate import CandidateTrack
 
 
 @dataclass
@@ -17,7 +27,23 @@ class ResolvedArtist:
     genres: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     country: str | None = None          # ISO alpha-2 or None
-    bio: str | None = None              # Last.fm gap-fill, optional
+    bio: str | None = None              # Discogs profile, Last.fm fallback — unverified (§5.1/§5.3)
+    members: list[str] = field(default_factory=list)  # Discogs group lineup, unverified
+    # No answer was ever obtained for this reference: an MB query errored, or
+    # the builder's deadline cancelled it before it ran. Set alongside
+    # resolved=False by the resolvers, and additionally by the more_by branch
+    # when the artist canonicalized but its discography lookup then failed —
+    # both mean the opposite of a miss: unknown reference vs. our lookup never
+    # happening. Without it the responder tells the listener their artist does
+    # not exist whenever MusicBrainz is unavailable or slow.
+    lookup_failed: bool = False
+    # MusicBrainz answered and holds no such artist — the exact opposite of
+    # `lookup_failed`, and independent of `resolved`: the Last.fm tag rescue in
+    # seed_resolution may still ground the reference, and either way the more_by
+    # branch owes it the non-MB discography fallback, which is the only listing
+    # such an artist can get (artist_discography). A confirmed absence is the
+    # only thing that sets it; after an outage we know nothing either way.
+    mb_absent: bool = False
 
     @property
     def name(self) -> str:
@@ -37,6 +63,18 @@ class ResolvedSong:
     artist_name: str | None = None
     tag_vector: list[str] = field(default_factory=list)
     interpretation_note: str | None = None  # title-only ambiguity disclosure (§5.2)
+    # The reference's resolution never completed: the MB recording query never
+    # answered (see ResolvedArtist), or the §5.2 Last.fm rescue MB's miss hands
+    # off to never answered. A song has no discography fallback to recover with,
+    # so either half being unreachable leaves us unable to say the recording is
+    # absent — and the listener must not be told that it is.
+    lookup_failed: bool = False
+    # Grounded from Last.fm track tags after MB answered with no such recording
+    # (seed_resolution.resolve_one_song). The names are then the planner's own
+    # strings rather than an MB canonicalization and the tag vector is Last.fm's
+    # alone — the song mirror of resolve_one_artist's tag rescue, which is
+    # likewise recognizable by its absent MB ids.
+    lastfm_grounded: bool = False
 
 
 @dataclass
@@ -63,6 +101,57 @@ class Gates:
     exclude_genres: list[str]      # raw names; matching via stem_jaccard downstream
     genre_gate: list[str] | None   # genres_wanted.values iff exclusive, else None
     country_gate: list[str] | None  # ISO codes iff exclusive, else None
+    # Cross-script companions to the two block sets: MB canonicalizes to native
+    # script while the catalog credits the romanized form (or the reverse), so
+    # the exact keys above miss the same artist/track under a different
+    # spelling. The sets stay the §0 exact keys — mutating them after
+    # construction would leave these stale, so nothing does.
+    #
+    # They are bound to a candidate batch rather than derived from the request
+    # alone: a romanization only names one artist if the batch holds one
+    # candidate spelling it, so an index that has seen only the blocks would
+    # fold two distinct natives onto one blocked Latin key and drop both. Each
+    # evaluator calls `for_batch` before its first test. Unbound, the tests
+    # answer on exact keys only — the conservative half of the same rule.
+    _artist_aliases: ArtistAliasIndex = field(init=False, repr=False, compare=False)
+    _track_aliases: TrackAliasIndex = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self._bind(())
+
+    def for_batch(self, candidates: Sequence[CandidateTrack]) -> "Gates":
+        """These gates with their membership tests bound to one batch.
+
+        A copy rather than a rebind in place: one turn gates two different
+        populations (the enriched candidates, then the ranked pool), and each
+        must be judged against its own. The block sets are shared, not copied.
+        """
+        bound = copy(self)
+        bound._bind(candidates)
+        return bound
+
+    def _bind(self, candidates: Sequence[CandidateTrack]) -> None:
+        self._artist_aliases = ArtistAliasIndex(
+            self.artist_blocks, probes=(candidate.artist for candidate in candidates)
+        )
+        self._track_aliases = TrackAliasIndex(
+            self.track_blocks,
+            probes=((candidate.artist, candidate.title) for candidate in candidates),
+        )
+
+    def blocks_artist(self, artist: str) -> bool:
+        """§5.4/§5.5 membership test, cross-script tolerant within the bound
+        batch (see alias_index): an exact key always blocks, an alias blocks
+        only when it names a single candidate. A romanization several
+        candidates share blocks none of them — the block would be as likely to
+        erase an unrelated artist as to catch the excluded one."""
+        return artist in self._artist_aliases
+
+    def blocks_track(self, artist: str, title: str) -> bool:
+        """§5.2 seed-song membership test, same widening and same fail-open on
+        a contested romanization. Takes the raw credit: the index applies §0's
+        qualifier stripping itself."""
+        return (artist, title) in self._track_aliases
 
 
 @dataclass
@@ -93,6 +182,39 @@ class RankerContext:
     # Mirrors genres_wanted.values being non-empty: drives §11's empty-vector
     # rule (0.5 neutral without genre intent, 0.0 + unverified_genre with it).
     genres_wanted_active: bool = False
+    # Cross-script companions, same contract as Gates': the profile keys and
+    # the persisted exposure keys stay exact, the lookups widen, and they widen
+    # only within the batch `for_batch` bound them to. A romanization two
+    # credits in that batch share names neither of them, so neither is credited
+    # — no core bonus, no exposure penalty, no §5.8 novelty drop.
+    _core_aliases: ArtistAliasIndex = field(init=False, repr=False, compare=False)
+    _exposure_aliases: ArtistAliasIndex = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self._bind(())
+
+    def for_batch(self, candidates: Sequence[CandidateTrack]) -> "RankerContext":
+        """This history with its artist lookups bound to one batch (see Gates:
+        the gates and the ranker score different populations of one turn)."""
+        bound = copy(self)
+        bound._bind(candidates)
+        return bound
+
+    def _bind(self, candidates: Sequence[CandidateTrack]) -> None:
+        artists = [candidate.artist for candidate in candidates]
+        self._core_aliases = ArtistAliasIndex(self.core_artist_keys, probes=artists)
+        self._exposure_aliases = ArtistAliasIndex(self.artist_exposure, probes=artists)
+
+    def is_core_artist(self, artist: str) -> bool:
+        """§5.8/§11 profile-core membership under any spelling of the name that
+        the bound batch can attribute to one artist."""
+        return artist in self._core_aliases
+
+    def exposure_of(self, artist: str) -> int:
+        """§11 recommendation count for `artist` under the spelling it was
+        persisted as, which need not be the one the catalog just credited. A
+        credit the batch cannot attribute counts as unexposed."""
+        return self.artist_exposure.get(self._exposure_aliases.canonical(artist), 0)
 
 
 @dataclass

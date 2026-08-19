@@ -10,7 +10,14 @@ from app.services.constraints.model import (
     RankerDirectives,
 )
 from app.services.planner import PlanDecision
-from app.services.proposer import ProposedTrack
+from app.services.proposer import ProposalBatch, ProposedTrack
+
+
+def _batch(*tracks: ProposedTrack) -> ProposalBatch:
+    """A clean proposer answer: nothing was dropped on the way out."""
+    return ProposalBatch(
+        tracks=list(tracks), raw_count=len(tracks), blocklisted=0, malformed=0
+    )
 
 
 def _constraints() -> ConstraintSet:
@@ -52,7 +59,7 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
     await db.flush()
 
     async def fake_propose(_plan, _constraints):
-        return [ProposedTrack(artist="Radiohead", title="Idioteque")]
+        return _batch(ProposedTrack(artist="Radiohead", title="Idioteque"))
 
     async def fake_verify(_proposals, _provider_order, *, per_name_limit):
         return VerificationBatch(
@@ -61,7 +68,9 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
 
     pools_seen: list[list] = []
 
-    async def fake_respond_v2(_message, _plan, _constraints, pool, _funnel, _limit):
+    async def fake_respond_v2(
+        _message, _plan, _constraints, pool, _funnel, _limit, *, gate_batch
+    ):
         pools_seen.append(list(pool))
         return recommendation_service._V2Response(
             picks=[], summary="nothing found", counts={"delivered": 0}
@@ -90,6 +99,7 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
     assert result["verification_counts"] == {
         "proposed": 1,
         "strict_resolved": 0,
+        "verified_unique": 0,
         "ambiguous": 0,
         "hallucinated": 0,
         "dropped_no_preview": 0,
@@ -99,4 +109,51 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
         "post_gates": 0,
         "ranked": 0,
         "delivered": 0,
+        "weak_provenance_count": 0,
     }
+
+
+async def test_v2_empty_proposal_list_is_reported_as_an_honest_dead_end(db, monkeypatch):
+    """A VALID proposer answer with zero tracks: verification never ran, so the
+    reply must not claim any track failed it — and it is not a technical
+    failure either, since the model did answer."""
+    profile = UserProfile(session_id="v2-empty-proposals", profile_text="likes rock")
+    db.add(profile)
+    await db.flush()
+
+    async def fake_propose(_plan, _constraints):
+        return _batch()
+
+    calls: list[dict] = []
+
+    async def fake_respond_no_candidates(_message, facts, *, technical_failure=False):
+        calls.append({"facts": list(facts), "technical_failure": technical_failure})
+        return {"message": "não achei nada dessa vez", "picks": []}
+
+    monkeypatch.setattr(recommendation_service, "propose_tracks", fake_propose)
+    monkeypatch.setattr(
+        recommendation_service.responder,
+        "respond_no_candidates",
+        fake_respond_no_candidates,
+    )
+
+    result = await recommendation_service.generate_recommendations(
+        profile,
+        "recommend something",
+        5,
+        profile.session_id,
+        db,
+        plan=PlanDecision(),
+        constraints=_constraints(),
+    )
+
+    assert result["items"] == []
+    assert result["summary"] == "não achei nada dessa vez"
+    counts = result["verification_counts"]
+    assert counts["proposed"] == 0
+    assert "proposer_failed" not in counts  # a real answer, not a failure
+    assert (counts["ranked"], counts["delivered"]) == (0, 0)
+    assert calls[0]["technical_failure"] is False
+    assert calls[0]["facts"] == [
+        "No track suggestions at all were produced for this request."
+    ]

@@ -31,6 +31,7 @@ Examples:
 """
 from __future__ import annotations
 
+import functools
 import re
 import unicodedata
 
@@ -132,6 +133,18 @@ def _strip_diacritics(text: str) -> str:
     Han, Hangul, including their extension blocks) are preserved verbatim —
     see _CJK_PRESERVE comment for why.
     """
+    # Fast path for text with nothing to strip — one whole-string NFD in C
+    # instead of an NFD call plus a category lookup per character. NFD leaving
+    # the text untouched means every char is already fully decomposed, so the
+    # loop below would rebuild the same string unless it found a combining mark
+    # to drop. The equality check is load-bearing: a few canonical
+    # decompositions expand to non-Mn sequences (e.g. Bengali U+09CB → U+09C7
+    # U+09BE, category Mc), and those the loop does expand.
+    if unicodedata.normalize("NFD", text) == text and not any(
+        unicodedata.category(ch) == "Mn" for ch in text
+    ):
+        return text
+
     out: list[str] = []
     for ch in text:
         if _CJK_PRESERVE.match(ch):
@@ -242,6 +255,12 @@ def normalize_loose(text: str) -> str:
     return _WS.sub(" ", text).strip()
 
 
+# Pure str -> str, so memoizable. The population asked about is small and
+# repeats: every turn re-keys the same persisted blocklist, the same profile
+# artists and the same exposure counters, and several stages key the same
+# candidate batch, so the hit rate approaches 1 after the first turn. The cap
+# is per process and holds a few thousand keys at a handful of bytes each.
+@functools.lru_cache(maxsize=16384)
 def normalize_dedup_key(text: str) -> str:
     """Stable cross-provider dedup key: NFKC + kyuujitai fold + casefold +
     diacritic strip, drops punctuation, preserves CJK (and any other Unicode
@@ -296,6 +315,59 @@ _QUALIFIER_BODY = re.compile(
 )
 
 
+def contains_non_latin_letter(text: str) -> bool:
+    """True if text has a case-less-script letter (Han, Hiragana, Katakana,
+    Hangul syllables, etc — Unicode category 'Lo', "Letter, Other"). Accented
+    Latin letters are 'Lu'/'Ll' and don't trip this, so western names with
+    diacritics never take the loose-match path below.
+    """
+    return any(unicodedata.category(ch) == "Lo" for ch in text)
+
+
+def opposite_scripts(a: str, b: str) -> bool:
+    """Gate for the loose cross-script fallback: the two strings are proven
+    OPPOSITE representations — exactly one of them is non-Latin.
+
+    Romanization is only evidence of identity ACROSS scripts. Two native-script
+    strings that romanize alike (时 and 十 both "shi") are almost always
+    different words, so pairing them would merge unrelated artists and tracks;
+    two Latin strings need no romanization to be compared in the first place.
+    Native-vs-Latin is both the only split this mechanism exists to close and
+    the only pair where the romanization cost buys anything.
+    """
+    return contains_non_latin_letter(a) != contains_non_latin_letter(b)
+
+
+# Memoized for the same reason as normalize_dedup_key, and more urgently: this
+# is the romanizing path (pykakasi / pypinyin / hangulpy), it runs on the event
+# loop, and alias_index calls it once per pool member — a blocklist of a few
+# thousand entries — as soon as any single non-Latin string is in play.
+@functools.lru_cache(maxsize=16384)
+def loose_key(text: str) -> str:
+    """The cross-script alias of a piece of text: normalize_loose over its
+    dedup key.
+
+    Dedup key FIRST, deliberately. Half the comparison sites hold raw provider
+    text and half hold keys read back from the database, and only this order
+    gives both the same alias — normalize_dedup_key is idempotent, so
+    `loose_key(x) == loose_key(normalize_dedup_key(x))` always holds. It also
+    strips punctuation before romanization, which keeps "は・な" and "はな" on
+    one alias where normalize_loose alone would split the first into "ha na".
+
+    This is the comparison-time widening of §0's identity; the dedup keys
+    themselves stay script-preserving and are what gets persisted.
+    """
+    return normalize_loose(normalize_dedup_key(text))
+
+
+def loose_equal(a: str, b: str) -> bool:
+    """Equality on the alias key. Only meaningful once `opposite_scripts` has
+    confirmed the pair is a native-vs-Latin one — on its own it would happily
+    equate two unrelated native strings that share a romanization.
+    """
+    return loose_key(a) == loose_key(b)
+
+
 def canonical_title(title: str) -> str:
     """Drop trailing whitelisted qualifiers so track versions share one identity.
 
@@ -320,9 +392,36 @@ def canonical_title(title: str) -> str:
     return current
 
 
+# Trailing collaboration credit. Suffix-anchored on purpose: the lead artist is
+# what precedes it, so a credit that opens with the marker ("feat. X") has no
+# lead to keep and is left whole.
+_COLLABORATION_SUFFIX = re.compile(r"\s+(?:feat\.?|ft\.?|with)\s+.*$", re.IGNORECASE)
+
+
+def primary_credit(credit: str) -> str:
+    """The lead artist of a catalog credit: "X feat. Y" -> "X".
+
+    Identity in this codebase is the lead artist's (§0) — the catalog verifier
+    matches proposals against it, the gates and the focus test key on it — so
+    every source of artist strings has to reduce a collaboration credit the same
+    way before its output is compared with anything.
+    """
+    return _COLLABORATION_SUFFIX.sub("", credit).strip()
+
+
 def track_key(artist: str, title: str) -> tuple[str, str]:
     """The (artist_key, title_key) dedup pair used on every read and write."""
     return normalize_dedup_key(artist), normalize_dedup_key(canonical_title(title))
 
 
-__all__ = ["normalize_loose", "normalize_dedup_key", "canonical_title", "track_key"]
+__all__ = [
+    "normalize_loose",
+    "normalize_dedup_key",
+    "canonical_title",
+    "primary_credit",
+    "track_key",
+    "contains_non_latin_letter",
+    "opposite_scripts",
+    "loose_key",
+    "loose_equal",
+]
