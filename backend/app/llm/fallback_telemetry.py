@@ -1,9 +1,9 @@
 """Per-request count of LLM role fallback activations (OWNER-13), for the §15
 funnel.
 
-A ContextVar rather than a return value: the three stages that can fall back
-(planner, proposer, responder) each degrade through a different type, and
-threading a "did we fall back" flag through all of them would touch far more
+A ContextVar rather than a return value: the stages that can fall back
+(planner, proposer, profile, responder) each degrade through a different type,
+and threading a "did we fall back" flag through all of them would touch far more
 surface than the mechanism is worth. Every stage runs inside the request's own
 task, which gets its own copy of the context, so counts never leak sideways
 between concurrent turns; `reset_fallback_counts` is what keeps them from
@@ -11,7 +11,7 @@ carrying forward between two turns served by the SAME task.
 """
 from contextvars import ContextVar
 
-from app.llm.roles import FallbackRole
+from app.llm.roles import Role
 
 _FUNNEL_PREFIX = "llm_fallback_"
 
@@ -20,7 +20,7 @@ _activations: ContextVar[dict[str, int]] = ContextVar(
 )
 
 
-def record_fallback(role: FallbackRole) -> None:
+def record_fallback(role: Role) -> None:
     """Count one activation of `role`'s fallback provider for this request.
 
     Rebinds a fresh dict instead of mutating: the ContextVar's default object

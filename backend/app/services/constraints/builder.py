@@ -28,6 +28,7 @@ from app.services.constraints.model import (
     RankerDirectives,
     ResolvedArtist,
     ResolvedSong,
+    ResponderDirectives,
 )
 from app.services.constraints.seed_resolution import (
     gap_fill_bio,
@@ -37,6 +38,7 @@ from app.services.constraints.seed_resolution import (
 from app.services.fuzzy_genre import genres_overlap
 from app.services.memory_service import MemoryService
 from app.services.planner import PlanDecision
+from app.services.request_telemetry import RequestRecord, substage
 
 logger = logging.getLogger(__name__)
 
@@ -140,8 +142,25 @@ def _song_or_bare(task: asyncio.Task, entry: dict) -> ResolvedSong:
     )
 
 
+async def _timed_bio(
+    artists: list[ResolvedArtist],
+    songs: list[ResolvedSong],
+    degraded: list[str],
+    budget: float,
+    record: RequestRecord | None,
+) -> None:
+    """gap_fill_bio, timed apart from the phase it runs inside: OWNER-9 grants
+    the bio race its own 5.0 s budget, independent of the builder's 1.5 s, and
+    one combined number would leave neither of them revisable."""
+    with substage(record, "constraint_builder", "bio"):
+        await gap_fill_bio(artists, songs, degraded, budget=budget)
+
+
 async def build_constraints(
-    decision: PlanDecision, session_id: str, memory: MemoryService
+    decision: PlanDecision,
+    session_id: str,
+    memory: MemoryService,
+    record: RequestRecord | None = None,
 ) -> ConstraintSet | ConflictOverride:
     if decision.action != "recommend":
         raise ValueError(
@@ -180,16 +199,17 @@ async def build_constraints(
 
     phase1 = [t for t in (*exclude_tasks, focus_task, *seed_tasks, *song_tasks) if t]
     if phase1:
-        _, pending = await asyncio.wait(phase1, timeout=BUILDER_BUDGET_S)
-        if pending:
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            logger.warning(
-                "builder phase1 MB resolution timed out after %.1fs, %d/%d tasks still pending",
-                BUILDER_BUDGET_S, len(pending), len(phase1),
-            )
-            degraded.append("builder_timeout")
+        with substage(record, "constraint_builder", "phase1"):
+            _, pending = await asyncio.wait(phase1, timeout=BUILDER_BUDGET_S)
+            if pending:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                logger.warning(
+                    "builder phase1 MB resolution timed out after %.1fs, %d/%d tasks still pending",
+                    BUILDER_BUDGET_S, len(pending), len(phase1),
+                )
+                degraded.append("builder_timeout")
 
     excludes = [
         _artist_or_bare(task, name)
@@ -314,18 +334,22 @@ async def build_constraints(
         profile_service.get_profile(memory.db, session_id)
     )
     hints = []
-    if focus is None:
-        hints, _, profile = await asyncio.gather(
-            gather_hints(kept_seeds, session_id, artist_blocks, degraded, budget=budget),
-            gap_fill_bio(kept_seeds, seed_songs, degraded, budget=budget),
-            profile_task,
-        )
-    else:
-        # The focus artist's background feeds the responder context (§5.3).
-        _, profile = await asyncio.gather(
-            gap_fill_bio([focus], [], degraded, budget=budget),
-            profile_task,
-        )
+    with substage(record, "constraint_builder", "phase2"):
+        if focus is None:
+            hints, _, profile = await asyncio.gather(
+                gather_hints(
+                    kept_seeds, session_id, artist_blocks, degraded,
+                    budget=budget, record=record,
+                ),
+                _timed_bio(kept_seeds, seed_songs, degraded, budget, record),
+                profile_task,
+            )
+        else:
+            # The focus artist's background feeds the responder context (§5.3).
+            _, profile = await asyncio.gather(
+                _timed_bio([focus], [], degraded, budget, record),
+                profile_task,
+            )
     grounding = GroundingContext(
         seed_artists=kept_seeds, seed_songs=seed_songs, hints=hints
     )
@@ -376,9 +400,13 @@ async def build_constraints(
     artist_exposure = await memory.artist_exposure(session_id)
     genre_exposure = await memory.genre_exposure(session_id)
 
-    novelty = (
-        flags.wants_novelty and focus is None and not profile_neutral
-    )  # §5.8: no-op with an empty profile; §5.10: disabled on more_by
+    # §5.10 disables novelty in FULL on the more_by branch — a known artist is
+    # by definition not a departure — while §5.8's empty profile disables only
+    # the mechanisms and leaves §13's framing standing. Two decisions, so two
+    # names: `novelty` drives the ranker terms and the proposer instruction,
+    # `novelty_framing` is what the responder frames on.
+    novelty_framing = flags.wants_novelty and focus is None
+    novelty = novelty_framing and not profile_neutral
     ranker = RankerDirectives(
         target_genres=target_genres,
         target_countries=codes,
@@ -406,6 +434,22 @@ async def build_constraints(
     all_seeds_unresolved = bool(seed_artists or seed_songs) and not any(
         s.resolved for s in [*seed_artists, *seed_songs]
     )
+
+    # The proposer sees the profile whenever the request leaves room for taste:
+    # no target genres of its own (the genre term IS profile overlap then — the
+    # bare "recommend me something" turn and §5.1's all-seeds-unresolved one
+    # both land here), or genres asked for at all, exclusive or not. §5.6's
+    # "an exclusive gate must not be diluted" is a RANKER scoring rule (owner,
+    # 2026-08-19): the proposer needs the taste to propose THIS listener's kind
+    # of jazz rather than generic jazz, and the prompt subordinates it to the
+    # gate explicitly. Novelty inverts the profile into the avoid_ lists below;
+    # more_by_artist skips the proposer entirely (§5.3).
+    profile_background = (
+        not profile_neutral
+        and not novelty
+        and focus is None
+        and (not target_genres or bool(flags.genres_wanted.values))
+    )
     proposer = ProposerDirectives(
         active_blocklist=await memory.active_blocklist(session_id),
         profile_grounded_only=all_seeds_unresolved
@@ -421,6 +465,19 @@ async def build_constraints(
         # Display names: the proposer prompt renders these verbatim for the
         # LLM. Hard enforcement stays with the normalized core_artist_keys.
         avoid_core_artists=_uniq(profile_core_artists) if novelty else [],
+        profile_genres=_uniq(profile_genres) if profile_background else [],
+        profile_core_artists=(
+            _uniq(profile_core_artists) if profile_background else []
+        ),
+    )
+
+    # §13/OWNER-14: the reply writer gets the taste whenever there is one. No
+    # request shape withholds it, unlike the proposer's copy above — novelty
+    # included, since under §5.8 the profile is what the picks depart FROM and
+    # `novelty_framing` is what tells the prompt which of the two it renders.
+    responder = ResponderDirectives(
+        profile_genres=_uniq(profile_genres),
+        profile_core_artists=_uniq(profile_core_artists),
     )
 
     return ConstraintSet(
@@ -429,5 +486,7 @@ async def build_constraints(
         ranker=ranker,
         ranker_context=ranker_context,
         proposer=proposer,
+        responder=responder,
+        novelty_framing=novelty_framing,
         degraded=degraded,
     )

@@ -17,6 +17,7 @@ from app.catalog.text_normalize import track_key
 from app.config import get_settings
 from app.database import Base
 from app.models.enrichment_cache import EnrichmentCache
+from app.services.request_telemetry import RequestRecord
 
 ARTIST = "Radiohead"
 TITLE = "Idioteque"
@@ -482,6 +483,65 @@ async def test_stale_cache_is_served_and_refreshed_off_path(db, monkeypatch):
     assert spawned == [(KEY, ARTIST, TITLE)]
 
 
+async def test_fully_cached_batch_counts_only_hits(db, monkeypatch):
+    chain = _Chain(monkeypatch, {"musicbrainz": {"genres": ["Rock"]}})
+    await enrichment_v2.enrich_candidates([_candidate()], db)
+
+    chain.calls.clear()
+    record = RequestRecord()
+    await enrichment_v2.enrich_candidates([_candidate()], db, record)
+
+    assert chain.calls == []
+    assert record.funnel == {"enrich_cache_hit": 1}
+
+
+async def test_fully_cold_batch_counts_only_misses(db, monkeypatch):
+    _Chain(monkeypatch, {"musicbrainz": {"genres": ["Rock"]}})
+    record = RequestRecord()
+
+    await enrichment_v2.enrich_candidates([_candidate()], db, record)
+
+    assert record.funnel == {"enrich_cache_miss": 1}
+
+
+async def test_mixed_batch_splits_hits_and_misses(db, monkeypatch):
+    chain = _Chain(monkeypatch, {"musicbrainz": {"genres": ["Rock"]}})
+    await enrichment_v2.enrich_candidates([_candidate()], db)
+
+    chain.calls.clear()
+    cold_candidate = CandidateTrack(
+        source="deezer", source_id="2", title="Everything In Its Right Place",
+        artist=ARTIST,
+    )
+    record = RequestRecord()
+
+    await enrichment_v2.enrich_candidates([_candidate(), cold_candidate], db, record)
+
+    assert record.funnel == {"enrich_cache_hit": 1, "enrich_cache_miss": 1}
+
+
+async def test_stale_batch_counts_as_stale_and_still_serves_from_cache(db, monkeypatch):
+    db.add(_stale_row())
+    await db.flush()
+    monkeypatch.setattr(enrichment_v2, "_spawn_refresh", lambda *args: None)
+    chain = _Chain(monkeypatch, {"musicbrainz": {"genres": ["Fresh"]}})
+    candidate = _candidate()
+    record = RequestRecord()
+
+    await enrichment_v2.enrich_candidates([candidate], db, record)
+
+    assert candidate.genres == ["Cached"]
+    assert chain.calls == []
+    assert record.funnel == {"enrich_cache_stale": 1}
+
+
+async def test_no_record_is_harmless(db, monkeypatch):
+    _Chain(monkeypatch, {"musicbrainz": {"genres": ["Rock"]}})
+    # No exception, no funnel to write into — same tolerance the substage
+    # timing helpers in this module already have.
+    await enrichment_v2.enrich_candidates([_candidate()], db, record=None)
+
+
 async def test_refresh_dedups_in_flight_keys(monkeypatch):
     refreshed: list[tuple[str, str]] = []
 
@@ -586,6 +646,44 @@ async def test_an_unreadable_cached_row_re_cascades(db, monkeypatch, payload):
     assert candidate.genres == ["Rock"]
     row = await db.get(EnrichmentCache, KEY)
     assert row.payload["record"]["genres"] == ["Rock"]
+
+
+async def test_shutdown_drains_the_detached_refreshes(monkeypatch):
+    """The refresh commits through its own session once its cascade is done, so
+    a shutdown that does not wait for it drops the write it was spawned for."""
+    committed: list[tuple[str, str]] = []
+
+    async def slow_refresh(key, _artist, _title):
+        await asyncio.sleep(0.05)
+        committed.append(key)
+
+    monkeypatch.setattr(enrichment_v2, "_refresh", slow_refresh)
+    enrichment_v2._spawn_refresh(KEY, ARTIST, TITLE)
+
+    await enrichment_v2.drain_refreshes()
+
+    assert committed == [KEY]
+    assert enrichment_v2._refresh_tasks == set()
+
+
+async def test_the_drain_does_not_hold_shutdown_open(monkeypatch):
+    """A refresh still cascading past the bound is left running rather than
+    holding the process: its row stays stale and refreshes again next request,
+    which is where it was before the task was spawned."""
+    monkeypatch.setattr(enrichment_v2, "_DRAIN_TIMEOUT_S", 0.01)
+    release = asyncio.Event()
+
+    async def stuck_refresh(_key, _artist, _title):
+        await release.wait()
+
+    monkeypatch.setattr(enrichment_v2, "_refresh", stuck_refresh)
+    enrichment_v2._spawn_refresh(KEY, ARTIST, TITLE)
+
+    await asyncio.wait_for(enrichment_v2.drain_refreshes(), 1.0)
+
+    assert enrichment_v2._refresh_tasks
+    release.set()
+    await asyncio.gather(*list(enrichment_v2._refresh_tasks))
 
 
 def test_mb_row_exposes_the_release_year():

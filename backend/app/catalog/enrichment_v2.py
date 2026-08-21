@@ -11,7 +11,8 @@ produced. The catalog's own release date is the same kind of last resort for
 the year — neither may pre-empt a real source.
 
 Records are cached per §0 track key. A hit is served even when stale: the hot
-path never waits on a refetch, staleness spawns one detached refresh per key.
+path never waits on a refetch, staleness spawns one detached refresh per key
+(drained at shutdown so a restart does not land between one's work and commit).
 A record that filled nothing is cached too, but only for a few hours
 (ENRICH_EMPTY_CACHE_TTL_HOURS) — one run with every source down must not gate
 those tracks out for the full TTL.
@@ -40,6 +41,7 @@ from app.config import get_settings
 from app.database import SessionLocal
 from app.models.enrichment_cache import EnrichmentCache
 from app.services.constraints.countries import to_alpha2
+from app.services.request_telemetry import RequestRecord, persisting, substage
 
 logger = logging.getLogger(__name__)
 
@@ -187,11 +189,16 @@ def _merge(
             record[field] = values[field]
 
 
-async def _fetch(source: _Source, artist: str, title: str) -> dict[str, Any] | None:
+async def _fetch(
+    source: _Source, artist: str, title: str, record: RequestRecord | None
+) -> dict[str, Any] | None:
     timeout = getattr(get_settings(), source.timeout_setting)
     try:
-        # every lookup client takes (title, artist)
-        return await asyncio.wait_for(source.fetch(title, artist), timeout)
+        # every lookup client takes (title, artist). Timed per source: the chain
+        # is sequential per track, so the stage total says nothing about which
+        # link a per-source timeout would have to fit.
+        with substage(record, "enrichment", source.name):
+            return await asyncio.wait_for(source.fetch(title, artist), timeout)
     except TimeoutError:
         logger.warning(
             "enrichment %s timed out after %.1fs for %s — %s",
@@ -210,7 +217,9 @@ async def _fetch(source: _Source, artist: str, title: str) -> dict[str, Any] | N
         return None
 
 
-async def _cascade(artist: str, title: str) -> tuple[dict[str, Any], dict[str, str]]:
+async def _cascade(
+    artist: str, title: str, telemetry: RequestRecord | None = None
+) -> tuple[dict[str, Any], dict[str, str]]:
     """Run the source chain for one track key.
 
     Never raises: `_fetch` turns a timeout or a broken lookup into a miss, so a
@@ -222,7 +231,7 @@ async def _cascade(artist: str, title: str) -> tuple[dict[str, Any], dict[str, s
     for source in _SOURCES:
         if all(record[field] for field in source.fields):
             continue
-        if raw := await _fetch(source, artist, title):
+        if raw := await _fetch(source, artist, title, telemetry):
             _merge(record, provenance, source.name, _values(raw))
     return record, provenance
 
@@ -321,6 +330,11 @@ async def _store(db: AsyncSession, entries: dict[tuple[str, str], _Entry]) -> No
 # sharing a stale key must refresh it once.
 _refresh_tasks: set[asyncio.Task] = set()
 _refreshing: set[tuple[str, str]] = set()
+# How long shutdown waits for those refreshes to reach their commit. Covers the
+# write itself and any source still answering; a refresh whose cascade is still
+# running past it is left, which costs only a row that stays stale and refreshes
+# again next request — the state it was in before the task was spawned.
+_DRAIN_TIMEOUT_S = 5.0
 
 
 async def _refresh(key: tuple[str, str], artist: str, title: str) -> None:
@@ -379,8 +393,28 @@ def _spawn_refresh(key: tuple[str, str], artist: str, title: str) -> None:
     task.add_done_callback(partial(_finish_refresh, key))
 
 
+async def drain_refreshes() -> None:
+    """Let the outstanding refreshes commit, at lifespan shutdown.
+
+    They are detached and write through their own session, so without this a
+    shutdown landing between a refresh's cascade and its commit loses the work.
+    Bounded, and the leftovers are logged rather than cancelled: past the wait
+    the loop is closing anyway, and cancelling is the very kill this drain
+    exists to avoid.
+    """
+    if not _refresh_tasks:
+        return
+    _, pending = await asyncio.wait(set(_refresh_tasks), timeout=_DRAIN_TIMEOUT_S)
+    if pending:
+        logger.warning(
+            "shutdown: %d enrichment refresh(es) still running after %.1fs",
+            len(pending), _DRAIN_TIMEOUT_S,
+        )
+
+
 async def _cascade_all(
     pending: dict[tuple[str, str], tuple[str, str]],
+    telemetry: RequestRecord | None,
 ) -> dict[tuple[str, str], _Entry]:
     sem = asyncio.Semaphore(_CONCURRENCY)
 
@@ -388,14 +422,37 @@ async def _cascade_all(
         key: tuple[str, str], artist: str, title: str
     ) -> tuple[tuple[str, str], _Entry]:
         async with sem:
-            record, provenance = await _cascade(artist, title)
+            record, provenance = await _cascade(artist, title, telemetry)
         return key, _Entry(record, provenance)
 
     done = await asyncio.gather(*[one(key, *names) for key, names in pending.items()])
     return dict(done)
 
 
-async def enrich_candidates(candidates: list[CandidateTrack], db: AsyncSession) -> None:
+def _count_cache_outcomes(
+    record: RequestRecord | None, hits: int, stale_hits: int, misses: int
+) -> None:
+    """§15 funnel: per-track cache outcome for the batch, one count per track key.
+
+    A stale hit still serves from cache on the hot path (a refresh is only
+    spawned off it), so it costs like a hit and is counted apart from a miss,
+    which pays for the cascade. Omitted when zero, like the surrounding keys.
+    """
+    if record is None:
+        return
+    if hits:
+        record.funnel["enrich_cache_hit"] = hits
+    if stale_hits:
+        record.funnel["enrich_cache_stale"] = stale_hits
+    if misses:
+        record.funnel["enrich_cache_miss"] = misses
+
+
+async def enrich_candidates(
+    candidates: list[CandidateTrack],
+    db: AsyncSession,
+    record: RequestRecord | None = None,
+) -> None:
     """Fill every candidate's §9 enrichment record and provenance, cache first.
 
     The cache read and write bracket the fan-out rather than sitting inside it:
@@ -427,15 +484,30 @@ async def enrich_candidates(candidates: list[CandidateTrack], db: AsyncSession) 
     cached = await _load(db, [key for _, key in keyed])
 
     pending: dict[tuple[str, str], tuple[str, str]] = {}
+    hits = stale_hits = misses = 0
     for candidate, key in keyed:
         entry = cached.get(key)
         if entry is None:
             pending.setdefault(key, (candidate.artist, candidate.title))
+            misses += 1
         elif entry.stale:
-            _spawn_refresh(key, candidate.artist, candidate.title)
+            # §15 no_persist: the refresh writes through its own session, so it
+            # outlives the request's transaction — the one write here that a
+            # campaign run could not undo by simply never committing.
+            if persisting(record):
+                _spawn_refresh(key, candidate.artist, candidate.title)
+            stale_hits += 1
+        else:
+            hits += 1
+    _count_cache_outcomes(record, hits, stale_hits, misses)
 
-    fetched = await _cascade_all(pending)
-    await _store(db, fetched)
+    fetched = await _cascade_all(pending, record)
+    # §15 no_persist: caching what this run fetched would make the next
+    # repetition a cache hit, so the enrichment timings a campaign compares
+    # would measure the campaign's own warm-up. The candidates below are still
+    # enriched from `fetched` — only the row is left unwritten.
+    if persisting(record):
+        await _store(db, fetched)
     entries = {key: cached.get(key) or fetched[key] for _, key in keyed}
     for candidate, key in keyed:
         _apply(candidate, entries[key])

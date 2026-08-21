@@ -227,6 +227,34 @@ class ProposerDirectives:
     desired_count: int = 30        # [TUNE]
     avoid_profile_genres: list[str] = field(default_factory=list)
     avoid_core_artists: list[str] = field(default_factory=list)
+    # §5.1/§11 background taste: what the proposal grounds in when the request
+    # leaves room for taste. Empty under novelty, which sends the same profile
+    # through the avoid_ lists above as a departure reference; an exclusive
+    # gate keeps it (owner, 2026-08-19) and the prompt subordinates it to the
+    # gate. Display names for the prompt; normalized keys stay in RankerContext.
+    profile_genres: list[str] = field(default_factory=list)
+    profile_core_artists: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ResponderDirectives:
+    """§13 consumer (OWNER-14): the listener's taste, so the reply writer can
+    justify against this listener rather than against per-candidate metadata
+    alone — a pool of identically tagged candidates otherwise yields five
+    paraphrases of one sentence.
+
+    Kept apart from the proposer's copy because the two answer different
+    questions: that one is withheld whenever the request grounds itself
+    elsewhere (a seed, a novelty departure), while this one is present whenever
+    a profile is, since it steers no retrieval and only says who is being
+    written for. Display names for the prompt; hard enforcement stays with
+    RankerContext's normalized keys, and §13's never-claim-unverified rule is
+    untouched — this is phrasing context, never evidence about a candidate.
+
+    All-empty is the §5.10 profile-neutral state, hence the neutral defaults.
+    """
+    profile_genres: list[str] = field(default_factory=list)
+    profile_core_artists: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -236,6 +264,13 @@ class ConstraintSet:
     ranker: RankerDirectives
     ranker_context: RankerContext
     proposer: ProposerDirectives
+    responder: ResponderDirectives = field(default_factory=ResponderDirectives)
+    # §13's novelty decision, and the only one the responder may frame on:
+    # `ranker.novelty` is not it, because that one is also False on an empty
+    # profile, where §5.8 keeps the framing and drops only the mechanisms.
+    # False while wants_novelty is set means the request was made and §5.10
+    # disabled it (more_by_artist) — the responder acknowledges that.
+    novelty_framing: bool = False
     # Lookup-failure log ("mb_unavailable", "seed_unresolved:X",
     # "country_dropped:Y", ...) — degrade is visible, never silent (§6.2).
     degraded: list[str] = field(default_factory=list)

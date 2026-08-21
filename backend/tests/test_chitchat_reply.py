@@ -11,6 +11,7 @@ from app.config import get_settings
 from app.llm.base import LLMResponse
 from app.services import responder
 from app.services.memory_service import MemoryService
+from app.services.request_telemetry import RequestRecord
 
 SESSION = "sess-chitchat"
 
@@ -62,8 +63,10 @@ def fallback_llm(monkeypatch):
     return install
 
 
-async def _reply(db, message: str = "oi") -> str:
-    return await _chitchat_text(message, MemoryService(db), SESSION)
+async def _reply(db, message: str = "oi", record: RequestRecord | None = None) -> str:
+    return await _chitchat_text(
+        message, MemoryService(db), SESSION, record or RequestRecord()
+    )
 
 
 async def test_plain_text_reply_uses_the_chitchat_params_and_no_schema(primary_llm, db):

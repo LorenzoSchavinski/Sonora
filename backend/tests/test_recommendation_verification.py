@@ -58,10 +58,10 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
     db.add(profile)
     await db.flush()
 
-    async def fake_propose(_plan, _constraints):
+    async def fake_propose(_plan, _constraints, record=None):
         return _batch(ProposedTrack(artist="Radiohead", title="Idioteque"))
 
-    async def fake_verify(_proposals, _provider_order, *, per_name_limit):
+    async def fake_verify(_proposals, _provider_order, *, per_name_limit, record=None):
         return VerificationBatch(
             candidates=[], counts=VerificationCounts(search_error=1)
         )
@@ -69,7 +69,7 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
     pools_seen: list[list] = []
 
     async def fake_respond_v2(
-        _message, _plan, _constraints, pool, _funnel, _limit, *, gate_batch
+        _message, _plan, _constraints, pool, _limit, *, gate_batch, record
     ):
         pools_seen.append(list(pool))
         return recommendation_service._V2Response(
@@ -121,14 +121,16 @@ async def test_v2_empty_proposal_list_is_reported_as_an_honest_dead_end(db, monk
     db.add(profile)
     await db.flush()
 
-    async def fake_propose(_plan, _constraints):
+    async def fake_propose(_plan, _constraints, record=None):
         return _batch()
 
     calls: list[dict] = []
 
-    async def fake_respond_no_candidates(_message, facts, *, technical_failure=False):
+    async def fake_respond_no_candidates(
+        _message, facts, *, technical_failure=False, record=None
+    ):
         calls.append({"facts": list(facts), "technical_failure": technical_failure})
-        return {"message": "não achei nada dessa vez", "picks": []}
+        return "não achei nada dessa vez"
 
     monkeypatch.setattr(recommendation_service, "propose_tracks", fake_propose)
     monkeypatch.setattr(

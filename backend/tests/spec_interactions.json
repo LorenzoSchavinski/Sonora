@@ -1,0 +1,22 @@
+{
+  "source": "v2_spec.md §5.10 — Interaction & precedence (exhaustive)",
+  "spec_version": "v2_spec.md §5.10, v1.1 as amended 2026-08-19",
+  "copied_on": "2026-08-19",
+  "why_vendored": "Sonora is the deliverable and its test suite must run on a checkout with no spec repo beside it, so the table lives here rather than being read across repos at test time.",
+  "keeping_it_current": "Spec amendments are a deliberate logged event (v2_spec.md §19 plus an OWNER decision). Updating this file belongs on that checklist: a row added to §5.10 and not added here leaves a flag combination with no declared prompt expectation, which is the exact gap this table exists to close.",
+  "combinations": [
+    "restriction flags vs anything",
+    "genres_wanted ∩ exclude_genres overlap (same/fuzzy-equal genre)",
+    "more_by_artist + exclude_artists same artist",
+    "exclusive genres + exclusive countries together",
+    "wants_novelty vs genres_wanted/countries",
+    "wants_novelty + seed flags",
+    "wants_novelty + wants_fresh",
+    "wants_novelty/fresh + more_by_artist",
+    "similar_to_artists + similar_to_songs together",
+    "multiple seeds in one flag",
+    "seed also in exclude_artists",
+    "more_by_artist + seed flags",
+    "empty profile + any flag"
+  ]
+}

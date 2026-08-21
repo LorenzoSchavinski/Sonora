@@ -21,7 +21,11 @@ part of the chain answered and part did not (the emptiness stays
 unestablished), or nothing answered at all. Two kinds of source belong to none
 of them and simply leave the chain: one nobody configured, and one that was
 reached but could not confirm it was answering about our artist.
+
+A source that stalls instead of failing is a fifth: the branch-wide hang guard
+turns it into the same unestablished emptiness an outage produces.
 """
+import asyncio
 from dataclasses import dataclass, field
 
 import pytest
@@ -881,3 +885,31 @@ async def test_an_unconfigured_lastfm_still_leaves_an_answered_chain(fallback):
         "we can reach hold no tracks for them either."
     )
     assert "could not be reached" not in cause
+
+
+# --- a source that stalls is not an artist nobody holds ------------------------
+
+
+async def test_a_stalled_source_breaches_the_hang_guard(monkeypatch):
+    """A provider that never answers used to hold the turn open indefinitely —
+    the branch carried no ceiling at all. The breach degrades exactly like an
+    outage: nothing was listed, so the emptiness is ours and §12 must not read
+    it as the artist's catalog."""
+    monkeypatch.setattr(artist_discography, "_HANG_GUARD_S", 0.01)
+
+    async def stalls(_name: str, _limit: int) -> list[tuple[str, str]]:
+        await asyncio.sleep(60)
+        return []
+
+    monkeypatch.setattr(artist_discography, "lastfm_top_tracks", stalls)
+    degraded: list[str] = []
+
+    batch = await more_by_artist_proposals(
+        _unindexed_focus(), "session-1", 30, blocklist=set(), degraded=degraded
+    )
+
+    assert (batch.tracks, batch.raw_count) == ([], 0)
+    assert batch.fallback_source is None
+    assert batch.listed_by == []
+    assert batch.fallback_unavailable is True
+    assert degraded == ["discography_timeout"]

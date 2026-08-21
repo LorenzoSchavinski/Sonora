@@ -18,6 +18,7 @@ from app.catalog.text_normalize import normalize_dedup_key
 
 from app.services.constraints.lookup_retry import artist_variants, first_hit
 from app.services.constraints.model import HintList, ResolvedArtist
+from app.services.request_telemetry import HINTS_OFF, RequestRecord, apply_arm
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,7 @@ async def gather_hints(
     blocked_keys: set[str],
     degraded: list[str],
     budget: float = HINT_BUDGET_S,
+    record: RequestRecord | None = None,
 ) -> list[HintList]:
     """Run each eligible source for every resolved seed in parallel, inside the
     budget (the builder passes its remaining deadline, capped at the default).
@@ -71,14 +73,21 @@ async def gather_hints(
     `blocked_keys` is the ARTIST-level block set (seed artists ∪ exclusions);
     the track-keyed active blocklist deliberately does not filter hints.
     """
-    tasks = [
-        asyncio.create_task(_fetch(source, seed))
+    eligible = [
+        (source, seed)
         for seed in seeds
         for source in _SOURCES
         if _source_eligible(source, seed)
     ]
-    if not tasks:
+    if not eligible:
         return []
+    # §15 arm 3: the fan-out simply does not run. Tested past the eligibility
+    # check above, so a request that had no hint source to begin with reports
+    # the arm as unapplied instead of claiming an ablation the full pipeline
+    # would have matched name for name.
+    if apply_arm(record, HINTS_OFF):
+        return []
+    tasks = [asyncio.create_task(_fetch(source, seed)) for source, seed in eligible]
     done, pending = await asyncio.wait(tasks, timeout=budget)
     if pending:
         for task in pending:

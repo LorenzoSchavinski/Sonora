@@ -22,11 +22,13 @@ from app.services.constraints.model import (
     RankerDirectives,
     ResolvedArtist,
     ResolvedSong,
+    ResponderDirectives,
 )
 from app.services.memory_service import MemoryService
 from app.services.output_validation import RepairedPick
 from app.services.planner import PlanDecision
 from app.services.proposer import ProposalBatch, ProposedTrack, ProposerFailure
+from app.services.request_telemetry import RequestRecord
 from app.services.responder import ResponderFailure
 
 
@@ -125,25 +127,36 @@ class _FakeResponder:
         responder_module = recommendation_service.responder
 
         async def respond(user_message, flags, grounding, pool, k_deliver,
-                          *, focus_artist=None, shortage=None):
+                          *, focus_artist=None, novelty=False, profile=None,
+                          shortage=None, record=None):
             self.respond_calls.append({
                 "pool": list(pool),
                 "k_deliver": k_deliver,
                 "focus_artist": focus_artist,
+                # The builder's §5.10 decision, not the raw flag — recorded so a
+                # regression that hands the responder `flags.wants_novelty` again
+                # is visible here.
+                "novelty": novelty,
+                # §13/OWNER-14 listener taste, display names.
+                "profile": profile,
                 "shortage": shortage,
             })
             if isinstance(self.payload, Exception):
                 raise self.payload
             return self.payload
 
-        async def respond_no_candidates(user_message, facts, *, technical_failure=False):
+        async def respond_no_candidates(
+            user_message, facts, *, technical_failure=False, record=None
+        ):
             self.no_candidates_calls.append({
                 "facts": list(facts),
                 "technical_failure": technical_failure,
             })
             if isinstance(self.payload, Exception):
                 raise self.payload
-            return self.payload
+            # The real mode returns the usable message itself (a blank one
+            # raises inside the responder, never reaching this caller).
+            return self.payload["message"]
 
         monkeypatch.setattr(responder_module, "respond", respond)
         monkeypatch.setattr(
@@ -166,8 +179,8 @@ async def _run(constraints, pool, funnel, limit=5):
     # bands, not about the pool being a slice of a wider batch (that binding is
     # pinned in test_output_validation.py).
     return await recommendation_service._respond_v2(
-        "recommend something", PlanDecision(), constraints, pool, funnel, limit,
-        gate_batch=pool,
+        "recommend something", PlanDecision(), constraints, pool, limit,
+        gate_batch=pool, record=RequestRecord(funnel=funnel),
     )
 
 
@@ -259,6 +272,21 @@ async def test_topup_band_flag_on_warns_not_implemented(monkeypatch, caplog):
         result = await _run(_constraints(), _pool(6), _funnel(6))
     assert "top-up lane is not implemented" in caplog.text
     assert "topup_skipped_disabled" not in result.counts
+
+
+async def test_the_listener_profile_reaches_the_responder(monkeypatch):
+    """§13/OWNER-14: the builder's display-name copy travels to the reply
+    writer. What the prompt does with it is test_prompt_contents' table; that
+    it gets there at all is only visible here."""
+    fake = _FakeResponder(monkeypatch, {"message": "ok", "picks": []})
+    constraints = _constraints()
+    constraints.responder = ResponderDirectives(
+        profile_genres=["j-rock"], profile_core_artists=["Ave Mujica"]
+    )
+
+    await _run(constraints, _pool(12), _funnel(12))
+
+    assert fake.respond_calls[0]["profile"] is constraints.responder
 
 
 async def test_normal_band_has_no_topup_or_shortage(monkeypatch):
@@ -428,10 +456,10 @@ async def test_technical_failure_fallback_asks_for_a_retry_not_a_broader_request
 async def test_proposer_failure_reports_its_own_funnel_counter(db, monkeypatch):
     fake = _FakeResponder(monkeypatch, {"message": "problema técnico", "picks": []})
 
-    async def propose(_plan, _constraints):
+    async def propose(_plan, _constraints, record=None):
         raise ProposerFailure("provider_error")
 
-    async def verify(_proposals, _providers, *, per_name_limit):
+    async def verify(_proposals, _providers, *, per_name_limit, record=None):
         raise AssertionError("verification must not run without proposals")
 
     monkeypatch.setattr(recommendation_service, "propose_tracks", propose)
@@ -683,7 +711,7 @@ async def test_discography_outage_is_not_an_artist_without_recordings(db, monkey
     async def unavailable(_focus, _session_id, _limit, *, blocklist, degraded):
         raise MusicBrainzUnavailable("musicbrainz pool unavailable")
 
-    async def verify(_proposals, _providers, *, per_name_limit):
+    async def verify(_proposals, _providers, *, per_name_limit, record=None):
         return VerificationBatch(candidates=[], counts=VerificationCounts())
 
     monkeypatch.setattr(recommendation_service, "more_by_artist_proposals", unavailable)
@@ -719,8 +747,9 @@ async def test_finish_v2_counts_failed_seed_lookups(db, monkeypatch):
 
     pool = _pool(2)
     result = await recommendation_service._finish_v2(
-        "recommend something", PlanDecision(), constraints, pool, _funnel(2),
+        "recommend something", PlanDecision(), constraints, pool,
         5, {}, MemoryService(db), "lookup-failed", db, gate_batch=pool,
+        record=RequestRecord(funnel=_funnel(2)),
     )
 
     assert result["verification_counts"]["seed_lookup_failed"] == 1
@@ -761,10 +790,10 @@ def test_a_cleaned_to_zero_list_names_only_the_reasons_that_fired():
 async def test_cleaned_to_zero_reaches_the_responder_as_its_own_cause(db, monkeypatch):
     fake = _FakeResponder(monkeypatch, {"message": "tudo já tocado", "picks": []})
 
-    async def propose(_plan, _constraints):
+    async def propose(_plan, _constraints, record=None):
         return ProposalBatch(tracks=[], raw_count=4, blocklisted=4, malformed=0)
 
-    async def verify(_proposals, _providers, *, per_name_limit):
+    async def verify(_proposals, _providers, *, per_name_limit, record=None):
         return VerificationBatch(candidates=[], counts=VerificationCounts())
 
     monkeypatch.setattr(recommendation_service, "propose_tracks", propose)
@@ -840,8 +869,8 @@ async def test_finish_v2_marks_a_focus_we_could_not_list(db, monkeypatch):
 
     result = await recommendation_service._finish_v2(
         "more by Sobs", PlanDecision(), _constraints(focus=focus), [],
-        _funnel(0, proposed=0, verified=0), 5, {}, MemoryService(db),
-        "unindexed-focus", db, gate_batch=[],
+        5, {}, MemoryService(db), "unindexed-focus", db, gate_batch=[],
+        record=RequestRecord(funnel=_funnel(0, proposed=0, verified=0)),
     )
 
     counts = result["verification_counts"]
@@ -864,7 +893,7 @@ async def test_a_served_fallback_names_its_source_instead_of_the_marker(db, monk
             raw_count=40, blocklisted=39, malformed=0, fallback_source="lastfm",
         )
 
-    async def verify(_proposals, _providers, *, per_name_limit):
+    async def verify(_proposals, _providers, *, per_name_limit, record=None):
         return VerificationBatch(candidates=[], counts=VerificationCounts())
 
     monkeypatch.setattr(recommendation_service, "more_by_artist_proposals", sample)
@@ -896,7 +925,7 @@ async def test_a_served_fallback_grounds_a_focus_mb_could_not(db, monkeypatch):
             fallback_source="lastfm",
         )
 
-    async def verify(_proposals, _providers, *, per_name_limit):
+    async def verify(_proposals, _providers, *, per_name_limit, record=None):
         return VerificationBatch(candidates=[], counts=VerificationCounts())
 
     monkeypatch.setattr(recommendation_service, "more_by_artist_proposals", sample)
@@ -933,7 +962,7 @@ async def test_an_unreachable_fallback_is_not_an_unknown_artist(db, monkeypatch)
             fallback_unavailable=True,
         )
 
-    async def verify(_proposals, _providers, *, per_name_limit):
+    async def verify(_proposals, _providers, *, per_name_limit, record=None):
         return VerificationBatch(candidates=[], counts=VerificationCounts())
 
     monkeypatch.setattr(recommendation_service, "more_by_artist_proposals", sample)
@@ -986,8 +1015,8 @@ async def test_a_repair_that_delivers_nothing_reenters_the_no_candidates_path(
     # Every ranked track is by someone else: the §13 focus invariant drops the
     # responder's pick and the backfill has nothing left to offer.
     result = await recommendation_service._respond_v2(
-        "more by Björk", PlanDecision(), _constraints(focus=focus), pool,
-        funnel, 5, gate_batch=pool,
+        "more by Björk", PlanDecision(), _constraints(focus=focus), pool, 5,
+        gate_batch=pool, record=RequestRecord(funnel=funnel),
     )
 
     assert result.picks == []
@@ -1017,8 +1046,8 @@ async def test_the_zero_repair_cause_names_the_stage_that_rejected_them(monkeypa
     ]
 
     result = await recommendation_service._respond_v2(
-        "recommend something", PlanDecision(), constraints, pool, _funnel(2), 5,
-        gate_batch=pool,
+        "recommend something", PlanDecision(), constraints, pool, 5,
+        gate_batch=pool, record=RequestRecord(funnel=_funnel(2)),
     )
 
     assert result.counts["delivered"] == 0
@@ -1037,8 +1066,8 @@ async def test_a_delivering_repair_never_touches_the_no_candidates_path(monkeypa
     pool = _pool(3)
 
     result = await recommendation_service._respond_v2(
-        "recommend something", PlanDecision(), _constraints(), pool, funnel, 5,
-        gate_batch=pool,
+        "recommend something", PlanDecision(), _constraints(), pool, 5,
+        gate_batch=pool, record=RequestRecord(funnel=funnel),
     )
 
     assert result.counts["delivered"] == 3
@@ -1058,10 +1087,13 @@ def test_novelty_overlap_warning_fires_over_half(caplog):
         RepairedPick(candidate=_candidate("B", "2", ["hard rock"]), justification="j"),
         RepairedPick(candidate=_candidate("C", "3", ["jazz"]), justification="j"),
     ]
+    record = RequestRecord()
     with caplog.at_level(logging.WARNING, logger="app.services.recommendation_service"):
-        counts = recommendation_service._warning_counts(picks, constraints)
+        counts = recommendation_service._warning_counts(picks, constraints, record)
     assert counts["novelty_overlap_warning"] == 1
     assert "novelty overlap" in caplog.text
+    # §15 keeps the raw pair the 0/1 flag above discards.
+    assert (record.novelty_overlap.overlapping, record.novelty_overlap.delivered) == (2, 3)
 
 
 def test_novelty_overlap_warning_quiet_at_half_or_below():
@@ -1072,7 +1104,10 @@ def test_novelty_overlap_warning_quiet_at_half_or_below():
         RepairedPick(candidate=_candidate("A", "1", ["rock"]), justification="j"),
         RepairedPick(candidate=_candidate("B", "2", ["jazz"]), justification="j"),
     ]
-    assert recommendation_service._warning_counts(picks, constraints) == {}
+    record = RequestRecord()
+    assert recommendation_service._warning_counts(picks, constraints, record) == {}
+    # Measured on every novelty turn, warn or not.
+    assert (record.novelty_overlap.overlapping, record.novelty_overlap.delivered) == (1, 2)
 
 
 def test_unverified_claim_warning_counts_gate_term_claims(caplog):
@@ -1092,7 +1127,9 @@ def test_unverified_claim_warning_counts_gate_term_claims(caplog):
         RepairedPick(candidate=honest_pick, justification="A vibrant track you might enjoy."),
     ]
     with caplog.at_level(logging.WARNING, logger="app.services.recommendation_service"):
-        counts = recommendation_service._warning_counts(picks, constraints)
+        counts = recommendation_service._warning_counts(
+            picks, constraints, RequestRecord()
+        )
     assert counts["unverified_claim_warning"] == 2
     assert "OWNER-3" in caplog.text
 
@@ -1135,7 +1172,9 @@ def test_unverified_claim_warning_ignores_genre_substrings():
             justification="A popular track wrapped in warm production.",
         )
     ]
-    assert recommendation_service._warning_counts(picks, constraints) == {}
+    assert recommendation_service._warning_counts(
+        picks, constraints, RequestRecord()
+    ) == {}
 
 
 # --- both ranked=0 paths through generate_recommendations ----------------------
@@ -1161,8 +1200,9 @@ async def test_finish_v2_folds_degraded_tags_into_funnel(db, monkeypatch):
 
     pool = _pool(2)
     result = await recommendation_service._finish_v2(
-        "recommend something", PlanDecision(), constraints, pool, _funnel(2),
+        "recommend something", PlanDecision(), constraints, pool,
         5, {}, memory, "degraded-fold", db, gate_batch=pool,
+        record=RequestRecord(funnel=_funnel(2)),
     )
 
     counts = result["verification_counts"]
@@ -1184,8 +1224,9 @@ async def test_finish_v2_omits_degraded_keys_when_none_present(db, monkeypatch):
 
     pool = _pool(2)
     result = await recommendation_service._finish_v2(
-        "recommend something", PlanDecision(), constraints, pool, _funnel(2),
+        "recommend something", PlanDecision(), constraints, pool,
         5, {}, memory, "degraded-empty", db, gate_batch=pool,
+        record=RequestRecord(funnel=_funnel(2)),
     )
 
     assert not any(key.startswith("degraded_") for key in result["verification_counts"])
@@ -1194,10 +1235,10 @@ async def test_finish_v2_omits_degraded_keys_when_none_present(db, monkeypatch):
 async def test_zero_verified_early_path_routes_into_no_candidates(db, monkeypatch):
     fake = _FakeResponder(monkeypatch, {"message": "explained honestly", "picks": []})
 
-    async def propose(_plan, _constraints):
+    async def propose(_plan, _constraints, record=None):
         return _proposal_batch(ProposedTrack(artist="Radiohead", title="Idioteque"))
 
-    async def verify(_proposals, _providers, *, per_name_limit):
+    async def verify(_proposals, _providers, *, per_name_limit, record=None):
         # hallucinated, not search_error: the catalogs answered and the track
         # simply is not there. An all-errored batch is the outage path below.
         return VerificationBatch(candidates=[], counts=VerificationCounts(hallucinated=1))
@@ -1225,16 +1266,16 @@ async def test_zero_verified_early_path_routes_into_no_candidates(db, monkeypatc
 async def test_post_rank_zero_path_routes_into_no_candidates(db, monkeypatch):
     fake = _FakeResponder(monkeypatch, {"message": "filters ate it all", "picks": []})
 
-    async def propose(_plan, _constraints):
+    async def propose(_plan, _constraints, record=None):
         return _proposal_batch(ProposedTrack(artist="Radiohead", title="Idioteque"))
 
-    async def verify(_proposals, _providers, *, per_name_limit):
+    async def verify(_proposals, _providers, *, per_name_limit, record=None):
         return VerificationBatch(
             candidates=[_candidate("Radiohead", "Idioteque")],
             counts=VerificationCounts(strict_resolved=1),
         )
 
-    async def enrich(_candidates, _db):
+    async def enrich(_candidates, _db, _record=None):
         return None
 
     def gates(candidates, _gates, _directives, _context):

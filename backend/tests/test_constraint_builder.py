@@ -12,6 +12,7 @@ from app.api import recommendations
 from app.catalog.search.candidate import CandidateTrack
 from app.catalog.text_normalize import normalize_dedup_key, track_key
 from app.llm.prompts import responder_prompt
+from app.llm.prompts.proposer_prompt import build_proposer_prompt
 from app.models.profile import UserProfile
 from app.services import recommendation_service
 from app.services.constraints import ConflictOverride, ConstraintSet, build_constraints
@@ -19,6 +20,7 @@ from app.services.constraints import builder, hints, seed_resolution
 from app.services.constraints.model import RankerContext, ResolvedArtist
 from app.services.memory_service import MemoryService
 from app.services.planner import PlanDecision, PlanFlags, ScopedValues
+from app.services.request_telemetry import RequestRecord
 
 SESSION = "cb-session"
 
@@ -59,6 +61,7 @@ class FakeCatalog:
         self.lastfm_tags: dict[str, list[str]] = {}
         self.track_tags: dict[str, list[str]] = {}
         self.bios: dict[str, str] = {}
+        self.discogs_info: dict[str, dict] = {}
         self.neighbors: list[dict] = []
         self.relationships: list[str] = []
         self.similar: list[str] = []
@@ -90,6 +93,10 @@ def catalog(monkeypatch) -> FakeCatalog:
         fake.calls["artist_bio"] += 1
         return fake.bios.get(artist.lower())
 
+    async def artist_info(artist):
+        fake.calls["artist_info"] += 1
+        return fake.discogs_info.get(artist.lower())
+
     async def artist_tag_neighbors(artist_id, min_shared=2, limit=12):
         return fake.neighbors
 
@@ -107,6 +114,9 @@ def catalog(monkeypatch) -> FakeCatalog:
     monkeypatch.setattr(seed_resolution, "artist_top_tags", artist_top_tags)
     monkeypatch.setattr(seed_resolution, "track_top_tags", track_top_tags)
     monkeypatch.setattr(seed_resolution, "artist_bio", artist_bio)
+    # Discogs is the other bio/members source and was the one stub missing here:
+    # with a DISCOGS_TOKEN in the ambient .env these tests hit the live API.
+    monkeypatch.setattr(seed_resolution, "artist_info", artist_info)
     # Last.fm's presence is read from config now (lastfm_lookup.is_enabled), and
     # it gates both the §5.2 song rescue and the phase-2 track-tag fill — an
     # ambient .env must not decide whether the stubs above are consulted.
@@ -281,6 +291,23 @@ async def test_multi_seed_union_grounding_and_blocks(catalog, memory):
     assert [a.canonical_name for a in out.grounding.seed_artists] == ["Slowdive", "Ride"]
     assert out.ranker.target_genres == ["shoegaze", "britpop"]
     assert {"slowdive", "ride"} <= out.gates.artist_blocks
+
+
+async def test_builder_phases_and_bio_are_timed_apart(catalog, memory):
+    """§15: OWNER-9 grants the bio race its own 5.0 s budget, independent of the
+    builder's 1.5 s — one combined number leaves neither revisable."""
+    catalog.artists["slowdive"] = _artist_row("Slowdive", 4, genres=["shoegaze"])
+    catalog.bios["slowdive"] = "a shoegaze band"
+    record = RequestRecord()
+
+    await build_constraints(
+        _decision(similar_to_artists=["Slowdive"]), SESSION, memory, record
+    )
+
+    assert set(record.substages["constraint_builder"]) == {"phase1", "phase2", "bio"}
+    # The bio race runs inside phase 2, so its own timing can only be shorter.
+    section = record.substages["constraint_builder"]
+    assert section["bio"].total <= section["phase2"].total
 
 
 async def test_seed_block_registers_both_spellings(catalog, memory):
@@ -778,6 +805,140 @@ async def test_novelty_avoid_core_artists_carry_display_names(db, catalog, memor
     assert out.ranker_context.core_artist_keys == {"the beatles"}
 
 
+# -- §5.1/§11 proposer profile grounding -----------------------------------
+# Asserted on the rendered prompt, not on the directives alone: the failure
+# these cover is a prompt that grounds the proposal in nothing and gets nothing
+# back, which a populated field alone does not rule out.
+
+PROFILE_FEATURES = (
+    '{"genres": ["J-Rock", "Symphonic Metal"], "artists_core": ["Ave Mujica"]}'
+)
+
+
+async def _store_profile(db, features: str = PROFILE_FEATURES) -> None:
+    db.add(UserProfile(session_id=SESSION, taste_features=features))
+    await db.flush()
+
+
+async def test_bare_request_grounds_the_proposer_in_the_profile(db, catalog, memory):
+    """The commonest turn — action=recommend, every flag empty. Nothing but the
+    profile can ground it, and §11 scores it on the profile alone."""
+    await _store_profile(db)
+    decision = _decision()
+    out = await build_constraints(decision, SESSION, memory)
+    assert out.proposer.profile_genres == ["j-rock", "symphonic metal"]
+    assert out.proposer.profile_core_artists == ["Ave Mujica"]
+
+    text = build_proposer_prompt(decision, out)
+    assert "ground the proposal in the explicit intent and the listener profile" in text
+    assert "use explicit intent only" not in text
+    assert 'genres they listen to: "j-rock", "symphonic metal"' in text
+    assert 'artists they already listen to: "Ave Mujica"' in text
+    assert "a reference point, not a target" in text
+
+
+async def test_empty_profile_renders_no_profile_section(catalog, memory):
+    """§5.10: an empty profile leaves the pipeline unchanged — no section, no
+    empty heading, and the original no-grounding line stands."""
+    decision = _decision()
+    out = await build_constraints(decision, SESSION, memory)
+    assert out.ranker.profile_neutral is True
+    assert out.proposer.profile_genres == []
+    assert out.proposer.profile_core_artists == []
+
+    text = build_proposer_prompt(decision, out)
+    assert "Listener profile" not in text
+    assert "genres they listen to" not in text
+    assert "Retrieval: no seed context is available; use explicit intent only." in text
+
+
+async def test_unresolved_seed_falls_back_to_profile_grounding(db, catalog, memory):
+    """§5.1: all seeds unresolved and nothing else grounding the turn → the
+    proposer proceeds profile-grounded instead of with no grounding at all."""
+    await _store_profile(db)
+    decision = _decision(similar_to_artists=["Obscure Band"])
+    out = await build_constraints(decision, SESSION, memory)
+    assert out.proposer.profile_grounded_only is True
+    assert out.proposer.profile_genres == ["j-rock", "symphonic metal"]
+
+    text = build_proposer_prompt(decision, out)
+    assert "The named seed references were not resolved" in text
+    assert 'genres they listen to: "j-rock", "symphonic metal"' in text
+
+
+async def test_novelty_renders_the_profile_as_a_departure_not_a_target(
+    db, catalog, memory
+):
+    """§5.8: novelty means leaving the profile. The same genres reach the
+    proposer as the avoid_ lists and never as taste to propose within."""
+    await _store_profile(db)
+    decision = _decision(wants_novelty=True)
+    out = await build_constraints(decision, SESSION, memory)
+    assert out.proposer.profile_genres == []
+    assert out.proposer.profile_core_artists == []
+    assert out.proposer.avoid_profile_genres == ["j-rock", "symphonic metal"]
+
+    text = build_proposer_prompt(decision, out)
+    assert 'Novelty avoid_profile_genres: "j-rock", "symphonic metal".' in text
+    assert 'Novelty avoid_core_artists: "Ave Mujica".' in text
+    assert "leave the listener profile and seek a different musical area" in text
+    assert "Listener profile" not in text
+    assert "Propose tracks that fit this taste" not in text
+
+
+async def test_exclusive_genre_gate_keeps_the_profile_subordinate_to_the_gate(
+    db, catalog, memory
+):
+    """§5.6 exclusive (owner, 2026-08-19): "the profile must not dilute the
+    gate" governs the RANKER's scoring, not the proposer prompt — the proposer
+    needs the taste to propose this listener's kind of jazz. The gate stays
+    dominant in words, so drifting to the profile cannot empty the pool."""
+    await _store_profile(db)
+    decision = _decision(genres_wanted=ScopedValues(values=["jazz"], exclusive=True))
+    out = await build_constraints(decision, SESSION, memory)
+    assert out.proposer.profile_genres == ["j-rock", "symphonic metal"]
+    assert out.proposer.profile_core_artists == ["Ave Mujica"]
+    # Unchanged: the gate and the ranker's exclusive mode.
+    assert out.gates.genre_gate == ["jazz"]
+    assert out.ranker.exclusive_genres is True
+
+    text = build_proposer_prompt(decision, out)
+    assert 'Exclusive genre gate: keep proposals within "jazz"' in text
+    assert 'genres they listen to: "j-rock", "symphonic metal"' in text
+    assert "The exclusive gate below overrides this taste" in text
+    assert "Never leave the gate to stay closer to the taste." in text
+
+
+async def test_non_exclusive_genres_keep_the_profile_as_background(
+    db, catalog, memory
+):
+    """§5.6 non-exclusive / §11: the genre term is 0.7·target + 0.3·profile, so
+    the proposer filling that pool sees what the ranker will score."""
+    await _store_profile(db)
+    decision = _decision(genres_wanted=ScopedValues(values=["jazz"]))
+    out = await build_constraints(decision, SESSION, memory)
+    assert out.proposer.profile_genres == ["j-rock", "symphonic metal"]
+
+    text = build_proposer_prompt(decision, out)
+    assert 'Genre direction: "jazz" (preferred).' in text
+    assert 'genres they listen to: "j-rock", "symphonic metal"' in text
+
+
+async def test_resolved_seed_turn_carries_no_profile_section(db, catalog, memory):
+    """A grounded turn is unchanged: §11's targets are the seed's genres, so the
+    seed stays the proposer's only taste context."""
+    await _store_profile(db)
+    catalog.artists["slowdive"] = _artist_row("Slowdive", 4, genres=["shoegaze"])
+    decision = _decision(similar_to_artists=["Slowdive"])
+    out = await build_constraints(decision, SESSION, memory)
+    assert out.ranker.target_genres == ["shoegaze"]
+    assert out.proposer.profile_genres == []
+
+    text = build_proposer_prompt(decision, out)
+    assert "Resolved artist seeds:" in text
+    assert "Listener profile" not in text
+
+
 # -- §5.9 fresh guard ------------------------------------------------------
 
 async def test_fresh_without_exposure_is_instruction_only(catalog, memory):
@@ -818,7 +979,7 @@ async def test_conflicting_plan_returns_ask_followup_envelope(db, catalog, monke
     await db.flush()
     conflicted = _decision(more_by_artist="Beatles", exclude_artists=["Beatles"])
 
-    async def fake_plan(session_id, message, _db):
+    async def fake_plan(session_id, message, _db, _record=None):
         return conflicted
 
     monkeypatch.setattr(recommendations.planner, "plan", fake_plan)
@@ -840,12 +1001,16 @@ async def test_constraints_reach_the_generator(db, catalog, monkeypatch):
     decision = _decision(genres_wanted=ScopedValues(values=["jazz"]))
     captured = {}
 
-    async def fake_plan(session_id, message, _db):
+    async def fake_plan(session_id, message, _db, _record=None):
         return decision
 
-    async def fake_generate(profile, message, limit, session_id, _db, plan=None, constraints=None):
+    async def fake_generate(
+        profile, message, limit, session_id, _db,
+        plan=None, constraints=None, record=None,
+    ):
         captured["plan"] = plan
         captured["constraints"] = constraints
+        captured["record"] = record
         return {"items": [], "summary": "ok", "source_counts": {}}
 
     monkeypatch.setattr(recommendations.planner, "plan", fake_plan)
@@ -860,3 +1025,6 @@ async def test_constraints_reach_the_generator(db, catalog, monkeypatch):
     assert captured["plan"] is decision
     assert isinstance(captured["constraints"], ConstraintSet)
     assert captured["constraints"].ranker.target_genres == ["jazz"]
+    # §15: the route's own record travels down, carrying the planner and
+    # constraint-builder timings the generator never sees.
+    assert set(captured["record"].timings) == {"planner", "constraint_builder"}
