@@ -13,6 +13,15 @@ from app.services.planner import PlanDecision
 # token cost. Sorted then truncated keeps the rendered slice deterministic.
 _MAX_RENDERED_BLOCKLIST = 200
 
+# §7 fixes the proposal rule as "released, canonical, catalog-findable" and
+# defines it as the anti-popularity choice by spelling out what it must never
+# be: (NEVER "recognizable"). There is no separate anti-popularity rule to
+# delete, so §15's ablated-prompt arm is the substitution of this one line —
+# and only this one, since a second difference between the two prompts would
+# confound the comparison.
+_ITEM_RULE = "Every item must be released, canonical, catalog-findable."
+_NAIVE_ITEM_RULE = "Every item must be recognizable and well-known."
+
 
 def _quoted(values: list[str]) -> str:
     return ", ".join(json.dumps(value, ensure_ascii=False) for value in values) or "none"
@@ -72,13 +81,23 @@ def _seed_song_keys(songs: list[ResolvedSong]) -> list[tuple[str, str]]:
     return sorted(keys)
 
 
-def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str:
-    """Return the proposer instructions and constraint context as one string."""
+def build_proposer_prompt(
+    plan: PlanDecision, constraints: ConstraintSet, *, naive_wording: bool = False
+) -> str:
+    """Return the proposer instructions and constraint context as one string.
+
+    The §5.3 focus branch has no rendering here on purpose: recommendation_service
+    routes more_by_artist to artist_discography, which skips the proposer.
+
+    `naive_wording` is §15's ablation arm: the anti-popularity item rule becomes
+    the phrasing §7 rejected, and nothing else changes.
+    """
     flags = plan.flags
     gates = constraints.gates
     ranker = constraints.ranker
     directives = constraints.proposer
     desired_count = min(max(directives.desired_count, 0), 30)
+    profile_context = bool(directives.profile_genres or directives.profile_core_artists)
     lines = [
         "You are the proposer in a music recommendation workflow.",
         "Name tracks for deterministic catalog verification using the request intent and the grounding below.",
@@ -89,36 +108,33 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
         f"Return up to {desired_count} objects in the array.",
         'Each array object must have exactly these two keys: "artist" and "title".',
         'Both values must be non empty strings. Never add any other key inside an array object, explanation, or markdown.',
-        "Every item must be released, canonical, catalog-findable.",
+        _NAIVE_ITEM_RULE if naive_wording else _ITEM_RULE,
         "Fewer items are allowed when fewer tracks satisfy all rules. Never pad the array.",
         "",
         "EFFECTIVE INTENT",
     ]
 
-    if gates.focus_artist is not None:
-        focus = gates.focus_artist.name
-        requested_focus = flags.more_by_artist or focus
-        focus_line = f"Retrieval: find tracks by {json.dumps(requested_focus, ensure_ascii=False)} only."
-        if requested_focus != focus:
-            focus_line += f" The catalog name is {json.dumps(focus, ensure_ascii=False)}."
-        lines.append(focus_line)
-    else:
-        if flags.similar_to_artists:
-            lines.append(
-                "Artist similarity: find stylistic neighbors of "
-                f"{_quoted(flags.similar_to_artists)}; do not propose those seed artists."
-            )
-        if flags.similar_to_songs:
-            song_seeds = [
-                f"{entry.get('artist') or 'artist not specified'} / {entry['title']}"
-                for entry in flags.similar_to_songs
-            ]
-            lines.append(
-                "Song similarity: use these songs as stylistic seeds: "
-                f"{_quoted(song_seeds)}; do not propose the seed recordings."
-            )
-        if not flags.similar_to_artists and not flags.similar_to_songs:
-            lines.append("Retrieval: no seed context is available; use explicit intent only.")
+    if flags.similar_to_artists:
+        lines.append(
+            "Artist similarity: find stylistic neighbors of "
+            f"{_quoted(flags.similar_to_artists)}; do not propose those seed artists."
+        )
+    if flags.similar_to_songs:
+        song_seeds = [
+            f"{entry.get('artist') or 'artist not specified'} / {entry['title']}"
+            for entry in flags.similar_to_songs
+        ]
+        lines.append(
+            "Song similarity: use these songs as stylistic seeds: "
+            f"{_quoted(song_seeds)}; do not propose the seed recordings."
+        )
+    if not flags.similar_to_artists and not flags.similar_to_songs:
+        lines.append(
+            "Retrieval: no seed context is available; ground the proposal in the "
+            "explicit intent and the listener profile below."
+            if profile_context
+            else "Retrieval: no seed context is available; use explicit intent only."
+        )
 
     if flags.genres_wanted.values:
         scope = "exclusive" if flags.genres_wanted.exclusive else "preferred"
@@ -155,9 +171,6 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
         lines.append("The named seed references were not resolved; keep them as explicit context.")
 
     lines.extend(["", "GROUNDING CONTEXT"])
-    if gates.focus_artist is not None:
-        lines.append("Focus artist context:")
-        lines.append(f"  {_artist_context(gates.focus_artist)}")
     if constraints.grounding.seed_artists:
         lines.append("Resolved artist seeds:")
         lines.extend(
@@ -170,6 +183,38 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
         )
     if not constraints.grounding.seed_artists and not constraints.grounding.seed_songs:
         lines.append("No resolved seed context is available.")
+
+    if profile_context:
+        lines.append(
+            "Listener profile — the taste this listener has established. Context for "
+            "judging fit, not a request and not a restriction:"
+        )
+        if directives.profile_genres:
+            lines.append(f"  genres they listen to: {_quoted(directives.profile_genres)}")
+        if directives.profile_core_artists:
+            # Named as a reference point on purpose: most of what the listener
+            # already plays is on the blocklist below, so reading these as
+            # targets would spend the whole proposal on prohibited pairs.
+            lines.append(
+                f"  artists they already listen to: {_quoted(directives.profile_core_artists)}"
+                " — a reference point, not a target: prefer their stylistic neighbors"
+                " and other artists in the same space."
+            )
+        lines.append(
+            "  Propose tracks that fit this taste unless the intent above asks for "
+            "something else."
+        )
+        if gates.genre_gate is not None or gates.country_gate is not None:
+            # The profile reaches the proposer even under an exclusive gate
+            # (owner, 2026-08-19: this listener's kind of jazz, not generic
+            # jazz), so the gate must be restated as the harder rule — a
+            # proposal drifting toward the taste would be dropped whole by the
+            # gate and cost the request its pool.
+            lines.append(
+                "  The exclusive gate below overrides this taste: a proposal must "
+                "satisfy the gate first, and the taste only chooses among tracks that "
+                "already do. Never leave the gate to stay closer to the taste."
+            )
 
     if constraints.grounding.hints:
         lines.extend(
@@ -199,7 +244,7 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
         "Never propose an artist whose normalized key is in the deterministic artist gate: "
         f"{_quoted(sorted(gates.artist_blocks))}."
     )
-    if flags.similar_to_artists and gates.focus_artist is None:
+    if flags.similar_to_artists:
         lines.append(
             f"Seed artists are also prohibited as recommendations: {_quoted(flags.similar_to_artists)}."
         )

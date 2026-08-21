@@ -1,14 +1,17 @@
 """End-to-end v2 pipeline test harness. Dev/diagnostic tool, not part of the app.
 
 Run from the repo root:
-    uv run python backend/scripts/e2e_recommend_test.py [--profile N] [--keep]
+    uv run python backend/scripts/e2e_recommend_test.py [--profile N] [--keep] [--reps N]
 
 Interactively pick a stored profile (or pass --profile N to skip the prompt),
 then runs a fixed battery of test messages through the REAL v2 pipeline —
 the same orchestration api/recommendations.py uses: planner -> constraint
 builder -> proposer -> catalog verification -> seen filter -> enrichment ->
 gates -> ranker -> responder -> output validation -> persistence — printing
-the planner's flags, the §15 funnel counts, and the final picks per prompt.
+the planner's flags, the §15 funnel counts, the per-stage timings and the
+final picks per prompt. Each prompt also emits one §15 JSON record line on the
+telemetry logger, which is what a batch aggregator reads; --reps repeats the
+battery, since a single sample per prompt cannot produce a p95.
 
 Proposer/profile/responder are forced onto Groq (gpt-oss-120b) regardless of
 .env, so this never depends on or burns Gemini's free-tier quota. Planner is
@@ -62,6 +65,7 @@ from app.services import planner, recommendation_service  # noqa: E402
 from app.services.constraints import ConflictOverride, build_constraints  # noqa: E402
 from app.services.memory_service import MemoryService  # noqa: E402
 from app.services.planner import PlanFlags  # noqa: E402
+from app.services.request_telemetry import RequestRecord  # noqa: E402
 
 _PROMPT_DELAY_S = 1.0  # courtesy pause between prompts — provider rate limits
 
@@ -151,6 +155,17 @@ def _print_funnel(counts: dict) -> None:
     print("  funnel: " + " ".join(parts + extra) if (parts or extra) else "  funnel: (empty)")
 
 
+def _print_timings(record: RequestRecord) -> None:
+    parts = [f"{name}={seconds:.2f}s" for name, seconds in record.timings.items()]
+    print(f"  timings: {' '.join(parts)} total={record.total:.2f}s")
+    for stage, section in record.substages.items():
+        inner = " ".join(
+            f"{name}={t.total:.2f}s/max{t.max:.2f}s/x{t.calls}"
+            for name, t in section.items()
+        )
+        print(f"    {stage}: {inner}")
+
+
 async def _run_prompt(
     db: AsyncSession, profile: UserProfile, session_id: str, label: str, message: str
 ) -> None:
@@ -158,37 +173,68 @@ async def _run_prompt(
     print(f"{label}\n> {message!r}")
     print("=" * 78)
 
-    decision = await planner.plan(session_id, message, db)
-    print(f"  planner: action={decision.action} flags=[{', '.join(_active_flag_names(decision.flags))}]")
+    # §15: this harness bypasses the HTTP route, so it owns the record the same
+    # way the route does — it is the tool that collects the measurement data.
+    # Emitted in the `finally` for the same reason the route does it there:
+    # exactly one JSON row per prompt, whatever action the planner chose, and
+    # `emit` is guarded so a telemetry failure cannot kill the battery.
+    record = RequestRecord()
+    try:
+        with record.stage("planner"):
+            decision = await planner.plan(session_id, message, db, record)
+        print(f"  planner: action={decision.action} flags=[{', '.join(_active_flag_names(decision.flags))}]")
 
-    if decision.action == "recommend":
-        memory = MemoryService(db)
-        constraints = await build_constraints(decision, session_id, memory)
-        if isinstance(constraints, ConflictOverride):
-            print(f"  constraint conflict -> {constraints.followup_question}")
+        if decision.action == "recommend":
+            memory = MemoryService(db)
+            with record.stage("constraint_builder"):
+                constraints = await build_constraints(decision, session_id, memory, record)
+            if isinstance(constraints, ConflictOverride):
+                # §6.1 is authoritative, so the row reports the answered action
+                # (same as the route does).
+                record.planner_action = "ask_followup"
+                record.conflict_override = constraints.reason
+                print(f"  constraint conflict -> {constraints.followup_question}")
+                return
+            result = await recommendation_service.generate_recommendations(
+                profile, message, None, session_id, db,
+                plan=decision, constraints=constraints, record=record,
+            )
+            _print_funnel(result.get("verification_counts") or {})
+            _print_timings(record)
+            print(f"  summary: {result.get('summary')}")
+            items = result.get("items") or []
+            if not items:
+                print("  (no tracks delivered)")
+            for item in items:
+                print(f"    - {item.get('artist')} - {item.get('title')} :: {item.get('reason')}")
             return
-        result = await recommendation_service.generate_recommendations(
-            profile, message, None, session_id, db,
-            plan=decision, constraints=constraints,
-        )
-        _print_funnel(result.get("verification_counts") or {})
-        print(f"  summary: {result.get('summary')}")
-        items = result.get("items") or []
-        if not items:
-            print("  (no tracks delivered)")
-        for item in items:
-            print(f"    - {item.get('artist')} - {item.get('title')} :: {item.get('reason')}")
-        return
 
-    if decision.action == "ask_followup":
-        print(f"  -> {decision.followup_question or planner.FALLBACK_FOLLOWUP_EN}")
-        return
+        if decision.action == "ask_followup":
+            print(f"  -> {decision.followup_question or planner.FALLBACK_FOLLOWUP_EN}")
+            return
 
-    if decision.action == "update_profile":
-        print(f"  -> update_profile requested ({decision.feedback_summary!r}); skipped by this harness")
-        return
+        if decision.action == "update_profile":
+            # The route runs a real profile-LLM call and commit here; this
+            # harness deliberately never mutates the profile. Marked so an
+            # aggregator cannot read the missing stage as a free one.
+            record.outcome = "skipped"
+            print(f"  -> update_profile requested ({decision.feedback_summary!r}); skipped by this harness")
+            return
 
-    print(f"  -> chitchat (fallback_reason={decision.fallback_reason})")
+        # chitchat: the route answers a planner outage deterministically, with
+        # no LLM call — nothing is skipped on that variant. A real chitchat
+        # reply is its own responder call, which this harness does not make.
+        if decision.fallback_reason != "provider_error":
+            record.outcome = "skipped"
+        print(f"  -> chitchat (fallback_reason={decision.fallback_reason})")
+    except BaseException as exc:
+        # Same classification the route applies: a prompt that crashed (or a
+        # battery interrupted mid-prompt) must not be written out as a clean
+        # turn — this is the tool that collects the campaign data.
+        record.failed(exc)
+        raise
+    finally:
+        record.emit()
 
 
 async def _cleanup(db: AsyncSession, session_id: str, watermark: datetime) -> None:
@@ -218,11 +264,18 @@ async def main() -> None:
     parser.add_argument("--profile", type=int, default=None, help="1-based profile index, skips the prompt")
     parser.add_argument("--keep", action="store_true", help="keep this run's writes instead of cleaning up")
     parser.add_argument(
+        "--reps", type=int, default=1,
+        help="repeat the whole prompt battery N times; one sample per prompt "
+             "cannot produce a p95",
+    )
+    parser.add_argument(
         "--verbose", action="store_true",
         help="DEBUG-level logging: full LLM prompts/raw responses, bio/members "
              "gap-fill, seed MB resolution, and hint fan-out results",
     )
     args = parser.parse_args()
+    if args.reps < 1:
+        parser.error("--reps must be at least 1")
 
     if args.verbose:
         os.environ["LOG_LEVEL"] = "debug"
@@ -245,21 +298,30 @@ async def main() -> None:
         print(f"\nUsing session {session_id}")
 
         prompts = _build_test_prompts(profile)
+        # Taken once, before the first rep: cleanup deletes everything written
+        # after it, so every rep's writes are covered by the single sweep.
         watermark = datetime.now(timezone.utc)
-        print(f"Running {len(prompts)} test prompts...")
+        print(f"Running {len(prompts)} test prompts x {args.reps} rep(s)...")
 
-        for i, (label, message) in enumerate(prompts):
-            try:
-                await _run_prompt(db, profile, session_id, label, message)
-            except Exception as exc:  # one bad prompt should not kill the batch
-                print(f"  ERROR: {type(exc).__name__}: {exc}")
-                await db.rollback()
-                # Rollback expires every ORM object the session tracked; refresh
-                # `profile` explicitly (the awaitable-safe way) so later prompts
-                # don't touch an expired attribute outside an async context.
-                await db.refresh(profile)
-            if i < len(prompts) - 1:
-                await asyncio.sleep(_PROMPT_DELAY_S)
+        for rep in range(1, args.reps + 1):
+            for i, (label, message) in enumerate(prompts):
+                # Before each prompt rather than after, so the pause also
+                # separates the last prompt of one rep from the first of the
+                # next — and no run ends on a pointless sleep.
+                if rep > 1 or i > 0:
+                    await asyncio.sleep(_PROMPT_DELAY_S)
+                try:
+                    await _run_prompt(
+                        db, profile, session_id,
+                        f"[rep {rep}/{args.reps}] {label}", message,
+                    )
+                except Exception as exc:  # one bad prompt should not kill the batch
+                    print(f"  ERROR: {type(exc).__name__}: {exc}")
+                    await db.rollback()
+                    # Rollback expires every ORM object the session tracked; refresh
+                    # `profile` explicitly (the awaitable-safe way) so later prompts
+                    # don't touch an expired attribute outside an async context.
+                    await db.refresh(profile)
 
         if args.keep:
             print("\n--keep set: this run's messages and recommendations were left in place.")

@@ -12,6 +12,7 @@ from app.llm.fallback_telemetry import fallback_counts, record_fallback
 from app.services import planner
 from app.services.memory_service import MemoryService
 from app.services.planner import ScopedValues, parse_plan
+from app.services.request_telemetry import RequestRecord
 
 
 def _payload(**overrides) -> str:
@@ -171,6 +172,21 @@ async def test_retry_sleep_reflects_the_parsed_rate_limit_message(db, monkeypatc
     assert sleeps == [2.5]
     assert decision.action == "recommend"
     assert decision.fallback_reason is None
+
+
+async def test_plan_publishes_its_active_flags_onto_the_request_record(db, monkeypatch):
+    """§15: the record carries which intents fired — flag names only, never the
+    user's own strings."""
+    fake = _FakeLLM([_payload(
+        wants_novelty=True, genres_wanted={"values": ["jazz"], "exclusive": True}
+    )])
+    monkeypatch.setattr(planner, "get_llm_for_role", lambda role: fake)
+    record = RequestRecord()
+
+    decision = await planner.plan("plan-session-record", "quero jazz", db, record)
+
+    assert decision.action == "recommend"
+    assert record.planner_flags == ["genres_wanted", "wants_novelty"]
 
 
 async def test_parse_failure_retry_has_no_backoff(db, monkeypatch):

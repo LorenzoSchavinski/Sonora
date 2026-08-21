@@ -20,6 +20,7 @@ from app.catalog.search.deezer_search import search_deezer
 from app.catalog.search.itunes_search import search_itunes
 from app.catalog.search.spotify_search import search_spotify
 from app.catalog.search.youtube_search import search_youtube
+from app.catalog.text_normalize import normalize_dedup_key
 from app.config import get_settings
 from app.llm import get_llm_provider
 from app.llm.base import extract_json_object
@@ -34,6 +35,7 @@ from app.services.candidate_roles import (
     MORE_BY_ARTIST,
     UNVERIFIED_COUNTRY,
     UNVERIFIED_GENRE,
+    VALIDATION_BACKFILL,
     seed_neighbor,
 )
 from app.services.catalog_verifier import VerificationBatch, verify_proposals
@@ -52,6 +54,12 @@ from app.services.output_validation import (
 from app.services.planner import PlanDecision
 from app.services.proposer import ProposalBatch, ProposerFailure, propose_tracks
 from app.services.ranker import rank_candidates
+from app.services.request_telemetry import (
+    DeliveredTrack,
+    NoveltyOverlap,
+    RequestRecord,
+    persisting,
+)
 
 
 class QueryGenerationError(Exception):
@@ -168,11 +176,17 @@ async def generate_recommendations(
     db: AsyncSession,
     plan: PlanDecision | None = None,
     constraints: ConstraintSet | None = None,
+    record: RequestRecord | None = None,
 ) -> dict:
+    # §15: the caller that keeps a record (the route, the measurement harness)
+    # also owns the planner and constraint-builder stage timings, which happen
+    # before this call, and owns the emission. One is built here regardless
+    # because the funnel lives on it.
+    if record is None:
+        record = RequestRecord()
     taste_features = _parse_taste_features(profile.taste_features)
     final_limit = _clamp_limit(limit)
     profile_text = (profile.profile_text or profile.display_text or "").strip()
-    verification_counts: dict[str, int] | None = None
     source_counts: dict[str, int] = {}
 
     memory = MemoryService(db)
@@ -199,6 +213,7 @@ async def generate_recommendations(
                 if primary_artist:
                     candidate.artist = primary_artist
     else:
+        funnel = record.funnel
         proposer_counts: dict[str, int] = {}
         if constraints.gates.focus_artist is not None:
             focus = constraints.gates.focus_artist
@@ -206,13 +221,14 @@ async def generate_recommendations(
                 # §7's no-repeat rule applies to the discography before the
                 # sample is drawn, so repeated "more by X" turns rotate through
                 # the artist's catalog instead of re-drawing a fixed sample.
-                sample = await more_by_artist_proposals(
-                    focus,
-                    session_id,
-                    constraints.proposer.desired_count,
-                    blocklist=constraints.proposer.active_blocklist,
-                    degraded=constraints.degraded,
-                )
+                with record.stage("proposer"):
+                    sample = await more_by_artist_proposals(
+                        focus,
+                        session_id,
+                        constraints.proposer.desired_count,
+                        blocklist=constraints.proposer.active_blocklist,
+                        degraded=constraints.degraded,
+                    )
             except MusicBrainzUnavailable as exc:
                 # The discography query never ran, so the empty proposal list
                 # says nothing about the artist's catalog. Flagging the
@@ -252,38 +268,42 @@ async def generate_recommendations(
                     proposer_counts["discography_unavailable"] = 1
         else:
             try:
-                batch = await propose_tracks(plan, constraints)
+                with record.stage("proposer"):
+                    batch = await propose_tracks(plan, constraints, record)
             except ProposerFailure as exc:
                 # §14 proposer degradation: the LLM never produced a usable
                 # list, so there is nothing to verify. Reporting this as
                 # `proposed = 0` would let the cause builder blame the
                 # request; `proposer_failed` keeps it a technical failure.
                 logger.warning("[recommend-v2] proposer failed: %s", exc)
+                funnel.update(_proposer_failure_counts())
                 return await _finish_v2(
-                    message or "", plan, constraints, [], _proposer_failure_counts(),
-                    final_limit, source_counts, memory, session_id, db, gate_batch=[],
+                    message or "", plan, constraints, [], final_limit,
+                    source_counts, memory, session_id, db, gate_batch=[], record=record,
                 )
             proposals = batch.tracks
             proposer_counts = _proposer_drop_counts(batch)
-        verification = await verify_proposals(
-            proposals,
-            _provider_order(),
-            per_name_limit=5,
-        )
+        with record.stage("verification"):
+            verification = await verify_proposals(
+                proposals,
+                _provider_order(),
+                per_name_limit=5,
+                record=record,
+            )
         flat_candidates = verification.candidates
-        verification_counts = _verification_counts(len(proposals), verification)
-        verification_counts.update(proposer_counts)
+        funnel.update(_verification_counts(len(proposals), verification))
+        funnel.update(proposer_counts)
         source_counts = _source_counts(flat_candidates)
         if not flat_candidates:
             # §12 ranked=0, zero-verified path: the funnel still reports every
             # downstream stage (all zero) and the reply is a real responder
             # call in no-candidates mode (OWNER-8), not a fixed template.
-            verification_counts["post_seen_filter"] = 0
-            verification_counts["post_gates"] = 0
-            verification_counts["ranked"] = 0
+            funnel["post_seen_filter"] = 0
+            funnel["post_gates"] = 0
+            funnel["ranked"] = 0
             return await _finish_v2(
-                message or "", plan, constraints, [], verification_counts,
-                final_limit, source_counts, memory, session_id, db, gate_batch=[],
+                message or "", plan, constraints, [], final_limit,
+                source_counts, memory, session_id, db, gate_batch=[], record=record,
             )
 
     if plan is None or constraints is None:
@@ -329,39 +349,43 @@ async def generate_recommendations(
         # instead of a second DB read. Verifier in-batch dedups via
         # TrackAliasIndex, so dedup_and_merge is a proven no-op here and is
         # skipped.
-        kept, dropped_seen = _filter_blocked(
-            flat_candidates, constraints.proposer.active_blocklist
-        )
-        verification_counts["post_seen_filter"] = len(kept)
+        with record.stage("seen_filter"):
+            kept, dropped_seen = _filter_blocked(
+                flat_candidates, constraints.proposer.active_blocklist
+            )
+        funnel["post_seen_filter"] = len(kept)
         logger.info(
             "[recommend-v2] seen filter dropped %d, kept %d", dropped_seen, len(kept)
         )
 
-        await enrich_candidates(kept, db)
+        with record.stage("enrichment"):
+            await enrich_candidates(kept, db, record)
         logger.info("[recommend-v2] enriched %d candidates", len(kept))
         # `kept` stays the pre-gate batch: it is the population the gates judged
         # cross-script identity against, and §13's re-assertion of those same
         # gates has to be judged against it too (see output_validation).
-        gated, gate_drops = apply_gates(
-            kept, constraints.gates, constraints.ranker, constraints.ranker_context
-        )
-        verification_counts["post_gates"] = len(gated)
+        with record.stage("gates"):
+            gated, gate_drops = apply_gates(
+                kept, constraints.gates, constraints.ranker, constraints.ranker_context
+            )
+        funnel["post_gates"] = len(gated)
         for reason, count in gate_drops.items():
-            verification_counts[f"gate_{reason}"] = count
+            funnel[f"gate_{reason}"] = count
         logger.info("[recommend-v2] gates kept %d dropped %s", len(gated), gate_drops)
 
-        ranked = ranker_v2.rank(
-            gated,
-            constraints.ranker,
-            constraints.ranker_context,
-            constraints.gates.focus_artist,
-            datetime.now().year,
-        )
+        with record.stage("ranker"):
+            ranked = ranker_v2.rank(
+                gated,
+                constraints.ranker,
+                constraints.ranker_context,
+                constraints.gates.focus_artist,
+                datetime.now().year,
+            )
         top_ranked = ranked[:ranker_v2.K_POOL]
         # §15 funnel: `ranked` counts the full ranked list before the K_POOL
         # slice — the ranker itself never drops (diversity overflows to the
         # tail), so it always equals post_gates.
-        verification_counts["ranked"] = len(ranked)
+        funnel["ranked"] = len(ranked)
         logger.info(
             "[recommend-v2] %d gated candidates ranked, top %d to responder, gate drops %s",
             len(ranked),
@@ -373,8 +397,8 @@ async def generate_recommendations(
         # stamped on the pool the responder and the repair loop will see.
         _stamp_responder_roles(top_ranked, constraints)
         return await _finish_v2(
-            message or "", plan, constraints, top_ranked, verification_counts,
-            final_limit, source_counts, memory, session_id, db, gate_batch=kept,
+            message or "", plan, constraints, top_ranked, final_limit,
+            source_counts, memory, session_id, db, gate_batch=kept, record=record,
         )
 
     llm_picks, summary = await _ask_llm(
@@ -400,7 +424,8 @@ async def generate_recommendations(
         "items": items,
         "summary": summary_text,
         "source_counts": source_counts,
-        "verification_counts": verification_counts,
+        # The §15 funnel is a v2-only artifact; the legacy branch has none.
+        "verification_counts": None,
     }
 
 
@@ -417,6 +442,7 @@ _KNOWN_DEGRADED_TAGS = (
     "mb_unavailable",
     "lastfm_unavailable",
     "deezer_unavailable",
+    "discography_timeout",
 )
 
 
@@ -434,7 +460,6 @@ async def _finish_v2(
     plan: PlanDecision,
     constraints: ConstraintSet,
     pool: list[CandidateTrack],
-    funnel: dict[str, int],
     limit: int,
     source_counts: dict[str, int],
     memory: MemoryService,
@@ -442,13 +467,18 @@ async def _finish_v2(
     db: AsyncSession,
     *,
     gate_batch: Sequence[CandidateTrack],
+    record: RequestRecord,
 ) -> dict:
     """v2 persistence tail shared by both §12 zero paths and the normal path:
-    respond, fold the responder-stage counters into the funnel, persist.
+    respond, fold the responder-stage counters into the funnel, persist, and
+    fill in the §15 record's per-track rows. Emission belongs to whoever
+    created the record: this frame is reachable on one planner action out of
+    four, and §15 wants a row for every request.
 
     `gate_batch` is the population `apply_gates` judged, carried through for
     §13's re-assertion of those gates (see output_validation.repair_picks); the
     zero paths never gated anything, so theirs is empty."""
+    funnel = record.funnel
     # §15: how many references the constraint builder could not look up at all
     # (MB errored). Zero is the normal case and stays out of the funnel, per
     # the omit-when-zero convention the degraded keys below follow.
@@ -469,8 +499,10 @@ async def _finish_v2(
     ):
         funnel["focus_not_indexed"] = 1
     response = await _respond_v2(
-        user_message, plan, constraints, pool, funnel, limit, gate_batch=gate_batch
+        user_message, plan, constraints, pool, limit,
+        gate_batch=gate_batch, record=record,
     )
+    record.tracks = [_delivered_track(pick) for pick in response.picks]
     for key, value in response.counts.items():
         funnel[key] = value
     funnel["weak_provenance_count"] = _weak_provenance_count(response.picks)
@@ -487,15 +519,23 @@ async def _finish_v2(
     # covers that stage too; empty on a clean turn, same omit-when-zero
     # convention as the degraded keys.
     funnel.update(fallback_counts())
-    await memory.save_assistant_message(
-        session_id,
-        response.summary,
-        [
-            _candidate_to_recommendation(pick.candidate, pick.justification)
-            for pick in response.picks
-        ],
-    )
-    await db.commit()
+    # §15 no_persist: these rows ARE the active blocklist and the exposure
+    # counts the next run reads, so a campaign that wrote them would measure its
+    # own drift — seen-filter drops rising monotonically, novelty rising by
+    # construction. Guarded outside the stage rather than inside it: a persist
+    # that never ran is not a fast persist, and §14's budget comes from exactly
+    # these timings.
+    if persisting(record):
+        with record.stage("persist"):
+            await memory.save_assistant_message(
+                session_id,
+                response.summary,
+                [
+                    _candidate_to_recommendation(pick.candidate, pick.justification)
+                    for pick in response.picks
+                ],
+            )
+            await db.commit()
     logger.info("[recommend-v2] funnel=%s", funnel)
     return {
         "items": [
@@ -503,13 +543,16 @@ async def _finish_v2(
             for pick in response.picks
         ],
         "summary": response.summary,
+        # The POST-VERIFICATION population, per provider — not what was
+        # delivered. §15's provider distribution of the delivered tracks is
+        # `RequestRecord.delivered_sources`.
         "source_counts": source_counts,
         "verification_counts": funnel,
     }
 
 
 async def _no_candidates_response(
-    user_message: str, constraints: ConstraintSet, funnel: dict[str, int]
+    user_message: str, constraints: ConstraintSet, record: RequestRecord
 ) -> _V2Response:
     """§12's empty-handed reply: a real responder call in no-candidates mode fed
     the cause facts (OWNER-8), with the deterministic English templates
@@ -520,15 +563,19 @@ async def _no_candidates_response(
     either way, and the cause builders already tell the two apart from the
     funnel.
     """
+    funnel = record.funnel
+    # §15: whichever §12 zero path arrived here — nothing verified, nothing
+    # ranked, the proposer down, or §13 repair rejecting every pick — the turn
+    # delivers no track and its stage timings stop early. Marked once, at the
+    # single frame all of them pass through.
+    record.degraded = True
     facts = _no_candidate_facts(constraints, funnel)
     technical_failure = _technical_failure(constraints, funnel)
     try:
-        payload = await responder.respond_no_candidates(
-            user_message, facts, technical_failure=technical_failure
-        )
-        summary = _payload_message(payload)
-        if summary is None:
-            raise responder.ResponderFailure("empty_message")
+        with record.stage("responder"):
+            summary = await responder.respond_no_candidates(
+                user_message, facts, technical_failure=technical_failure, record=record
+            )
         return _V2Response(picks=[], summary=summary, counts={"delivered": 0})
     except responder.ResponderFailure as exc:
         logger.warning("v2 responder no-candidates fallback: %s", exc)
@@ -560,10 +607,10 @@ async def _respond_v2(
     plan: PlanDecision,
     constraints: ConstraintSet,
     pool: list[CandidateTrack],
-    funnel: dict[str, int],
     limit: int,
     *,
     gate_batch: Sequence[CandidateTrack],
+    record: RequestRecord,
 ) -> _V2Response:
     """§12 band classification + §13 responder call + repair (OWNER-6/7/8).
 
@@ -572,12 +619,13 @@ async def _respond_v2(
     deferred behind TOPUP_LANE_ENABLED (OWNER-6). Cause facts feed the prompt;
     the deterministic English templates survive only on failure paths.
     """
+    funnel = record.funnel
     ranked = funnel.get("ranked", 0)
     k_deliver = k_deliver_for(limit)
     gates = constraints.gates
 
     if ranked == 0:
-        return await _no_candidates_response(user_message, constraints, funnel)
+        return await _no_candidates_response(user_message, constraints, record)
 
     counts: dict[str, int] = {}
     shortage: ShortageFacts | None = None
@@ -599,24 +647,34 @@ async def _respond_v2(
 
     summary: str | None
     try:
-        payload = await responder.respond(
-            user_message,
-            plan.flags,
-            constraints.grounding,
-            pool,
-            k_deliver,
-            focus_artist=gates.focus_artist,
-            shortage=shortage,
-        )
+        with record.stage("responder"):
+            payload = await responder.respond(
+                user_message,
+                plan.flags,
+                constraints.grounding,
+                pool,
+                k_deliver,
+                focus_artist=gates.focus_artist,
+                novelty=constraints.novelty_framing,
+                profile=constraints.responder,
+                shortage=shortage,
+                record=record,
+            )
         raw_picks = payload.get("picks")
-        summary = _payload_message(payload)
+        # Non-blank by the responder's acceptance contract; a blank one raises
+        # the ResponderFailure below instead.
+        summary = payload["message"]
     except responder.ResponderFailure as exc:
         logger.warning("v2 responder fallback: %s", exc)
         raw_picks = []
         summary = None
         counts["responder_fallback"] = 1
+        # §15: the picks still ship, but every one of them is a §13 backfill
+        # with a templated justification and the message is a template too.
+        record.degraded = True
 
-    repair = repair_picks(raw_picks, pool, gates, limit, gate_batch=gate_batch)
+    with record.stage("output_validation"):
+        repair = repair_picks(raw_picks, pool, gates, limit, gate_batch=gate_batch)
     counts.update(repair.counts)
     if not repair.picks:
         # §13 rejected every ranked track — the focus identity test and the
@@ -626,11 +684,15 @@ async def _respond_v2(
         # marker goes into `funnel` because that is where the cause builders
         # read it, and it is the same dict §15 is assembled in.
         funnel["validation_dropped_all"] = 1
+        # Nothing of that answer ships — not a pick, and not its message — so
+        # the §15 credit for it goes with it. The no-candidates call below
+        # re-stamps whoever answers that one, or leaves the role uncredited.
+        record.discard_served("responder")
         logger.warning(
             "[recommend-v2] §13 repair delivered nothing out of %d ranked "
             "candidate(s); answering through the no-candidates path", ranked,
         )
-        empty = await _no_candidates_response(user_message, constraints, funnel)
+        empty = await _no_candidates_response(user_message, constraints, record)
         # Summed, not overwritten: both responder calls can degrade in one turn
         # and each activation is its own event. `delivered` is zero on both.
         for key, value in empty.counts.items():
@@ -649,15 +711,8 @@ async def _respond_v2(
         if extra:
             summary += f" {extra}"
 
-    counts.update(_warning_counts(repair.picks, constraints))
+    counts.update(_warning_counts(repair.picks, constraints, record))
     return _V2Response(picks=repair.picks, summary=summary, counts=counts)
-
-
-def _payload_message(payload: dict) -> str | None:
-    message = payload.get("message")
-    if isinstance(message, str) and message.strip():
-        return message.strip()
-    return None
 
 
 def _request_descriptor(constraints: ConstraintSet) -> str:
@@ -1161,7 +1216,7 @@ def _shortage_facts(constraints: ConstraintSet, funnel: dict[str, int]) -> list[
 
 
 def _warning_counts(
-    picks: list[RepairedPick], constraints: ConstraintSet
+    picks: list[RepairedPick], constraints: ConstraintSet, record: RequestRecord
 ) -> dict[str, int]:
     """Warn-level delivery telemetry: §5.8 novelty overlap and the OWNER-3
     unverified-claim instrumentation. Warn-only — never drops a pick."""
@@ -1172,6 +1227,12 @@ def _warning_counts(
             1
             for pick in picks
             if any_overlap(set(genre_vector(pick.candidate)), profile)
+        )
+        # §15 keeps the pair the warn threshold below reduces to a flag: the
+        # novelty metric is measured on every turn novelty was requested, not
+        # only on the ones that crossed 50%.
+        record.novelty_overlap = NoveltyOverlap(
+            overlapping=overlapping, delivered=len(picks)
         )
         if overlapping * 2 > len(picks):
             logger.warning(
@@ -1239,6 +1300,31 @@ def _weak_provenance_count(picks: list[RepairedPick]) -> int:
             source in _WEAK_PROVENANCE_SOURCES
             for source in pick.candidate.provenance.values()
         )
+    )
+
+
+def _delivered_track(pick: RepairedPick) -> DeliveredTrack:
+    """§15 per-track row. Built in `_finish_v2` because that is the last frame
+    holding the ranking and enrichment evidence: `_candidate_to_item` and
+    `_candidate_to_recommendation` both drop provenance, roles, score_band,
+    rank_score and the genre vector."""
+    candidate = pick.candidate
+    return DeliveredTrack(
+        artist=candidate.artist,
+        title=candidate.title,
+        artist_key=normalize_dedup_key(candidate.artist),
+        source=candidate.source,
+        alt_sources=list(candidate.alt_sources),
+        provenance=dict(candidate.provenance),
+        roles=list(candidate.roles),
+        score_band=candidate.score_band,
+        rank_score=candidate.rank_score,
+        genres=genre_vector(candidate),
+        country=candidate.country,
+        release_year=candidate.release_year,
+        has_preview=bool(candidate.preview_url),
+        validation_backfill=VALIDATION_BACKFILL in candidate.roles,
+        justification=pick.justification,
     )
 
 

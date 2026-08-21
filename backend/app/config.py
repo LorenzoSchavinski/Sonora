@@ -75,15 +75,17 @@ class Settings(BaseSettings):
     # The fallback is tried once, after the primary has exhausted its retry on a
     # provider outage (429/5xx/transport) — never on unparseable output, which
     # is a prompt/model-contract failure a different model can just as easily
-    # make worse. Which model belongs here is a bakeoff question that needs the
-    # §15 fallback-activation telemetry first, so these ship unset.
-    #
-    # The profile role has no fallback: its call sites (profile_service,
-    # api/profile) retry blindly with no outage/parse split to hang one off.
+    # make worse. The profile role is the one exception to that split: its
+    # retry loop is blind, so its fallback follows any two failed attempts
+    # (see services/profile_service.py). Which model belongs in any of these is
+    # a bakeoff question that needs the §15 fallback-activation telemetry
+    # first, so they all ship unset.
     PLANNER_FALLBACK_PROVIDER: str = ""
     PLANNER_FALLBACK_MODEL: str = ""
     PROPOSER_FALLBACK_PROVIDER: str = ""
     PROPOSER_FALLBACK_MODEL: str = ""
+    PROFILE_FALLBACK_PROVIDER: str = ""
+    PROFILE_FALLBACK_MODEL: str = ""
     RESPONDER_FALLBACK_PROVIDER: str = ""
     RESPONDER_FALLBACK_MODEL: str = ""
 
@@ -105,7 +107,10 @@ class Settings(BaseSettings):
     MUSICBRAINZ_POOL_MIN: int = 1
     MUSICBRAINZ_POOL_MAX: int = 5
     MUSICBRAINZ_QUERY_TIMEOUT: float = 10.0
-    MUSICBRAINZ_USER_AGENT: str = "Sonora/0.1 (lorenzoeulalio@gmail.com)"
+    # MusicBrainz asks for a contactable User-Agent. Set a real contact in
+    # .env; the default stays impersonal so a fork does not inherit someone
+    # else's address as its own contact.
+    MUSICBRAINZ_USER_AGENT: str = "Sonora/0.1 (+set MUSICBRAINZ_USER_AGENT)"
     # Auto-start the musicbrainz-docker stack on backend startup (best-effort).
     MUSICBRAINZ_AUTOSTART: bool = True
     # Override path to the cloned musicbrainz-docker repository (must contain

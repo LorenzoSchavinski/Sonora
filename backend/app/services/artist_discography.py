@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import random
@@ -31,6 +32,12 @@ _MAX_SAMPLE = 30
 # depth is the whole defence against the endpoints' popularity ordering
 # (PR-4 — see `_fallback_discography` and the sample below).
 _FALLBACK_WINDOW = 100
+# Ceiling on the whole branch. A HANG GUARD, NOT A TUNED BUDGET: spec §14 sets
+# the real per-stage budgets from measured telemetry, and this number is
+# deliberately far above any plausible duration of an MB discography read plus
+# the fallback chain. Its only job is to stop one stalled provider from holding
+# a batch measurement campaign open forever. Do not read it as a §14 decision.
+_HANG_GUARD_S = 120.0
 
 # Both non-MB listing endpoints share one shape: (name, window) -> (credit,
 # title) pairs, raising their own typed unavailability when they never answered.
@@ -119,8 +126,39 @@ async def more_by_artist_proposals(
     apart from an empty discography before it explains the dead end. The
     fallback sources' own outages do not — they are absorbed into
     `fallback_unavailable` and `degraded`, because a second source may still
-    answer for the same artist.
+    answer for the same artist. A branch that breaches `_HANG_GUARD_S` is
+    absorbed the same way: nothing was listed, so the empty batch is a fact
+    about us rather than about the artist's catalog, and the guard cannot say
+    which link stalled anyway.
     """
+    try:
+        return await asyncio.wait_for(
+            _sample_discography(focus, session_id, limit, blocklist, degraded),
+            _HANG_GUARD_S,
+        )
+    except TimeoutError:
+        logger.warning(
+            "more_by discography for %r exceeded the %.0fs hang guard",
+            focus.name,
+            _HANG_GUARD_S,
+        )
+        degraded.append("discography_timeout")
+        return ProposalBatch(
+            tracks=[],
+            raw_count=0,
+            blocklisted=0,
+            malformed=0,
+            fallback_unavailable=True,
+        )
+
+
+async def _sample_discography(
+    focus: ResolvedArtist,
+    session_id: str,
+    limit: int,
+    blocklist: set[tuple[str, str]],
+    degraded: list[str],
+) -> ProposalBatch:
     if limit <= 0:
         return ProposalBatch(tracks=[], raw_count=0, blocklisted=0, malformed=0)
 

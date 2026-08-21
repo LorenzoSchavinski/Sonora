@@ -15,9 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.profile import get_session_id, router as profile_router
 from app.api.recommendations import router as recommendations_router
 from app.catalog import mb_lookup
+from app.catalog.enrichment_v2 import drain_refreshes
 from app.config import get_settings
 from app.database import create_tables, get_db
-from app.llm.roles import fallback_assignment
+from app.llm.roles import fallback_assignment, role_assignment
 from app.logging_config import configure_logging
 from app.services import profile_service
 
@@ -81,18 +82,9 @@ def _print_role_assignment() -> None:
     fallback_assignment raises on a half-configured or unregistered fallback,
     which aborts startup rather than leaving a fallback that can never fire to
     be discovered during the outage it exists for (OWNER-13)."""
-    s = get_settings()
-    assignment = {
-        "planner": (s.PLANNER_PROVIDER, s.PLANNER_MODEL),
-        "proposer": (s.PROPOSER_PROVIDER, s.PROPOSER_MODEL),
-        "profile": (s.PROFILE_PROVIDER, s.PROFILE_MODEL),
-        "responder": (s.RESPONDER_PROVIDER, s.RESPONDER_MODEL),
-    }
     lines = ["[startup] v2 role assignment:"]
-    for role, (provider, model) in assignment.items():
+    for role, (provider, model) in role_assignment().items():
         lines.append(f"  {role}: {provider}/{model}")
-        if role == "profile":
-            continue  # no fallback by design — see FallbackRole in llm/roles.py
         fallback = fallback_assignment(role)
         lines.append(
             f"    fallback: {fallback[0]}/{fallback[1]}" if fallback
@@ -146,6 +138,7 @@ async def lifespan(_: FastAPI):
     _autostart_musicbrainz()
     await create_tables()
     yield
+    await drain_refreshes()
 
 
 app = FastAPI(title="Sonora Profile Demo", lifespan=lifespan)
@@ -199,13 +192,10 @@ async def profile_page():
 
 @app.get("/health")
 async def health():
-    s = get_settings()
     return {
         "musicbrainz": mb_lookup.pool_status(),
         "llm_roles": {
-            "planner": {"provider": s.PLANNER_PROVIDER, "model": s.PLANNER_MODEL},
-            "proposer": {"provider": s.PROPOSER_PROVIDER, "model": s.PROPOSER_MODEL},
-            "profile": {"provider": s.PROFILE_PROVIDER, "model": s.PROFILE_MODEL},
-            "responder": {"provider": s.RESPONDER_PROVIDER, "model": s.RESPONDER_MODEL},
+            role: {"provider": provider, "model": model}
+            for role, (provider, model) in role_assignment().items()
         },
     }

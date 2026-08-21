@@ -106,7 +106,7 @@ class _V2Run:
         ]
         proposals = [ProposedTrack(artist=c.artist, title=c.title) for c in verified]
 
-        async def propose(_plan, _constraints):
+        async def propose(_plan, _constraints, record=None):
             return ProposalBatch(
                 tracks=proposals,
                 raw_count=len(proposals),
@@ -114,14 +114,14 @@ class _V2Run:
                 malformed=0,
             )
 
-        async def verify(_proposals, _providers, *, per_name_limit):
+        async def verify(_proposals, _providers, *, per_name_limit, record=None):
             self.calls.append("verify")
             return VerificationBatch(
                 candidates=verified,
                 counts=VerificationCounts(strict_resolved=len(verified)),
             )
 
-        async def enrich(candidates, _db):
+        async def enrich(candidates, _db, _record=None):
             self.calls.append("enrich")
             self.enrich_saw.extend(candidates)
 
@@ -131,12 +131,12 @@ class _V2Run:
             return kept, {"artist_block": len(candidates) - len(kept)}
 
         async def respond_v2(
-            _message, _plan, _constraints, pool, funnel, _limit, *, gate_batch
+            _message, _plan, _constraints, pool, _limit, *, gate_batch, record
         ):
             self.calls.append("respond")
             self.responder_saw.extend(pool)
             self.responder_gate_batch = list(gate_batch)
-            self.responder_funnel = dict(funnel)
+            self.responder_funnel = dict(record.funnel)
             return recommendation_service._V2Response(
                 picks=[], summary="resumo", counts={"delivered": 0}
             )

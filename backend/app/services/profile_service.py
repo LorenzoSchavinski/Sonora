@@ -9,8 +9,11 @@ from app.llm.prompts.profile_prompt import (
     build_profile_update_prompt_edit,
     build_profile_update_prompt_feedback,
 )
-from app.llm.roles import get_llm_for_role
+from app.llm.base import LLMMessage
+from app.llm.fallback_telemetry import record_fallback
+from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
 from app.models.profile import UserProfile
+from app.services.request_telemetry import RequestRecord, persisting
 
 logger = logging.getLogger(__name__)
 
@@ -120,15 +123,46 @@ async def update_from_edit(
     return profile
 
 
+async def _fallback_rewrite(messages: list[LLMMessage]) -> dict | None:
+    """One attempt on the profile role's configured fallback provider
+    (OWNER-13), after the primary has spent both of its own. None means no
+    fallback is configured — the shipped default — or that it failed too;
+    either way the caller degrades exactly as it did before the mechanism.
+
+    No outage/refusal split, unlike the three pipeline stages: this role's
+    retry loop is deliberately blind, so there is no classification to license
+    the attempt from, and inventing one would skip the fallback on precisely
+    the failures another provider is most likely to survive.
+    """
+    try:
+        # Acquisition inside the guard, as at every other fallback site: a
+        # fallback naming a keyless provider fails like the outage it stands in
+        # for.
+        llm = get_fallback_llm_for_role("profile")
+        if llm is None:
+            return None
+        record_fallback("profile")
+        logger.warning("Profile rewrite falling back to its secondary provider")
+        return await llm.generate_json(messages, temperature=0.4)
+    except Exception as e:
+        logger.warning(f"Profile fallback provider failed: {e}")
+        return None
+
+
 async def update_from_feedback(
     db: AsyncSession,
     session_id: str,
     feedback_summary: str,
     raw_message: str,
+    record: RequestRecord | None = None,
 ) -> UserProfile | None:
     """Conversational profile update (spec §3.2): the planner routed a durable
-    taste statement here. Returns None on missing profile or LLM failure after
-    one retry — profile untouched either way; the caller emits the apology.
+    taste statement here. Returns None on missing profile, or on LLM failure
+    after one retry and the role's optional fallback provider (OWNER-13) —
+    profile untouched either way; the caller emits the apology.
+
+    `record` is the §15 request record when the caller keeps one; under
+    no_persist the rewrite is still computed and timed but never committed.
     """
     profile = await get_profile(db, session_id)
     if profile is None:
@@ -150,12 +184,14 @@ async def update_from_feedback(
         try:
             # Provider acquisition is inside the guard: a misconfigured or
             # keyless role raises (ValueError from get_llm_for_role), caught
-            # by the except below; if both attempts fail, data stays None
-            # and the caller apologizes.
+            # by the except below; if both attempts fail, data stays None and
+            # the role's fallback provider gets the last word.
             data = await get_llm_for_role("profile").generate_json(messages, temperature=0.4)
             break
         except Exception as e:
             logger.warning(f"Feedback update LLM attempt {attempt} failed: {e}")
+    if data is None:
+        data = await _fallback_rewrite(messages)
     if not isinstance(data, dict):
         return None
 
@@ -181,6 +217,11 @@ async def update_from_feedback(
         profile.taste_features = json.dumps(new_features)
 
     profile.profile_version = (profile.profile_version or 0) + 1
-    await db.commit()
-    await db.refresh(profile)
+    # §15 no_persist: the profile is the state a campaign measures against, so a
+    # run that rewrote it would change the input of every prompt after this one.
+    # The mutated object is left in the session and dies with it — nothing else
+    # on the request path commits under the switch either.
+    if persisting(record):
+        await db.commit()
+        await db.refresh(profile)
     return profile

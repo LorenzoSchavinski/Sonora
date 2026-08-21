@@ -13,7 +13,11 @@ from dataclasses import dataclass, field
 
 from app.catalog.search.candidate import CandidateTrack
 from app.llm.base import LLMMessage
-from app.services.constraints.model import GroundingContext, ResolvedArtist
+from app.services.constraints.model import (
+    GroundingContext,
+    ResolvedArtist,
+    ResponderDirectives,
+)
 from app.services.planner import PlanFlags
 
 _JUSTIFICATION_MAX_CHARS = 180
@@ -204,6 +208,7 @@ def _framing_lines(
     flags: PlanFlags,
     grounding: GroundingContext,
     focus_artist: ResolvedArtist | None,
+    novelty: bool,
 ) -> list[str]:
     lines: list[str] = []
     if focus_artist is not None:
@@ -224,10 +229,20 @@ def _framing_lines(
         lines.append(
             f"Requested artist countries ({scope}): {', '.join(flags.countries.values)}."
         )
-    if flags.wants_novelty:
+    if novelty:
         lines.append(
             "Exploration request: frame the picks as departures from the listener's "
             "usual taste."
+        )
+    elif flags.wants_novelty:
+        # Reachable only when the builder disabled novelty on the more_by
+        # branch (§5.10): every candidate is an artist the listener named, so
+        # nothing here can be a departure. The request was still made, and
+        # §5.10 has the responder note it rather than answer past it.
+        lines.append(
+            "The listener also asked to be surprised, which cannot apply here: they "
+            "asked for one specific artist. Acknowledge that briefly and frame the "
+            "picks as the less familiar corners of that discography."
         )
     if flags.wants_fresh:
         lines.append(
@@ -235,6 +250,49 @@ def _framing_lines(
             "taste, avoiding what they were recently given."
         )
     return lines
+
+
+def _profile_block(profile: ResponderDirectives | None, novelty: bool) -> str | None:
+    """§13/OWNER-14: who the reply is being written for. Without it the writer
+    can only cite per-candidate metadata, so a pool whose candidates all carry
+    the same tags gets five paraphrases of one sentence.
+
+    Never evidence: the profile is a fact about the LISTENER, and rules 3-4
+    still bind on what may be claimed about a CANDIDATE — the block says so
+    itself, because the temptation it creates is exactly to assert the fit.
+    Under novelty (§5.8) the same taste is what the request is leaving, so it
+    renders as the departure reference; rendered as a target it would invert
+    the flag the listener just set. No profile → no block, no dangling heading
+    (§5.10).
+    """
+    genres = profile.profile_genres if profile else []
+    core_artists = profile.profile_core_artists if profile else []
+    if not genres and not core_artists:
+        return None
+    if novelty:
+        header = (
+            "LISTENER PROFILE (the taste this request is leaving — phrasing "
+            "context, never a claim about a candidate)"
+        )
+        rule = (
+            "Use it to say what makes each pick a departure from this taste. "
+            "Never present a pick as matching it."
+        )
+    else:
+        header = "LISTENER PROFILE (phrasing context, never a claim about a candidate)"
+        rule = (
+            "Use it to justify each pick against this listener's taste instead of "
+            "describing every candidate the same way. It is evidence about the "
+            "listener only: what may be said about a track is still that track's own "
+            "metadata and roles."
+        )
+    lines = [header]
+    if genres:
+        lines.append(f"Genres they listen to: {', '.join(genres)}.")
+    if core_artists:
+        lines.append(f"Artists they listen to: {', '.join(core_artists)}.")
+    lines.append(rule)
+    return "\n".join(lines)
 
 
 def _shortage_block(shortage: ShortageFacts, k_deliver: int) -> str:
@@ -277,16 +335,26 @@ def build_responder_prompt(
     k_deliver: int,
     *,
     focus_artist: ResolvedArtist | None = None,
+    novelty: bool = False,
+    profile: ResponderDirectives | None = None,
     shortage: ShortageFacts | None = None,
 ) -> list[LLMMessage]:
     """Recommend mode. Ids are the 1-based position in `candidates` — the same
     convention output_validation maps back with. When `shortage` is passed the
     prompt carries the OWNER-8 mandatory shortage instruction; when framing is
-    empty (no flags, no seeds) the block is skipped entirely."""
+    empty (no flags, no seeds) the block is skipped entirely.
+
+    `novelty` is the constraint builder's §5.10 decision (`novelty_framing`),
+    never `flags.wants_novelty`: on the more_by branch the flag is set and the
+    framing is disabled, and the two must not be read off the same value. It
+    also decides how `profile` renders (§13/OWNER-14, see _profile_block)."""
     parts = [f"Listener request:\n{user_message}"]
-    framing = _framing_lines(flags, grounding, focus_artist)
+    framing = _framing_lines(flags, grounding, focus_artist, novelty)
     if framing:
         parts.append("Task framing:\n" + "\n".join(framing))
+    profile_block = _profile_block(profile, novelty)
+    if profile_block:
+        parts.append(profile_block)
     if shortage is not None:
         parts.append(_shortage_block(shortage, k_deliver))
     parts.append(

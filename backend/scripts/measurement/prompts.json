@@ -1,0 +1,214 @@
+{
+  "version": 1,
+  "description": "The nuance grid: one prompt per planner behaviour. Source of truth per spec §15 — every consumer (planner gate, campaign runner, baseline study, alias study) reads this file. Do not re-type the list anywhere else.",
+  "provenance": {
+    "cases_1_12": "TCC1 backend/scripts/compare_v2_vs_natural.py PROMPTS (the authoritative 12). TCC1's audit_v2_quality*.py carry drifted copies — two prompts reworded, one clause dropped. Do not re-import from those.",
+    "cases_13_16": "TCC1 backend/scripts/proposer_bakeoff.py BR/PT bucket.",
+    "previous_home": "Sonora _tmp/nuance_grid_gate.py, where the checks were Python lambdas. Expectations below are the same assertions expressed declaratively so they can be versioned as data."
+  },
+  "groups": {
+    "grid": "the nuance grid (default when the field is absent): regression gate, and the prompt battery the campaign's profile cohorts run",
+    "contradictory": "the contradictory-intent cohort (spec §15): the turn must end as a clarifying question, caught either by the planner itself (ask_followup) or by the §6.1 conflict validator (conflict_override on the telemetry row)"
+  },
+  "expectation_grammar": {
+    "action": "required planner action",
+    "no_flags": "true = every flag must be inactive",
+    "flags": "dotted path into PlanDecision.flags -> matcher",
+    "any_of": "list of alternative expect blocks, exclusive of the other keys — the case passes when any one block passes. For prompts with two correct planner endpoints: a contradiction may be answered ask_followup by the planner, or extracted as conflicting flags for §6.1 to override",
+    "matchers": {
+      "contains": "case-insensitive substring, matched against each item of a string list, or against a scalar string flag such as more_by_artist (unset never matches)",
+      "contains_any": "passes if any listed needle matches",
+      "contains_title": "for similar_to_songs: substring match against each item's title",
+      "empty": "the list must be empty",
+      "equals": "exact scalar equality (bool / string)"
+    }
+  },
+  "cases": [
+    {
+      "tag": "base_recommend",
+      "prompt": "recommend me some music",
+      "expect": {"action": "recommend", "no_flags": true}
+    },
+    {
+      "tag": "similar_to_artists",
+      "prompt": "songs like Radiohead",
+      "expect": {"action": "recommend", "flags": {"similar_to_artists": {"contains": "radiohead"}}}
+    },
+    {
+      "tag": "more_by_artist",
+      "prompt": "more songs by Tame Impala",
+      "expect": {"action": "recommend", "flags": {"more_by_artist": {"contains": "tame impala"}}}
+    },
+    {
+      "tag": "similar_to_songs",
+      "prompt": "songs like Bohemian Rhapsody by Queen",
+      "expect": {"action": "recommend", "flags": {"similar_to_songs": {"contains_title": "bohemian"}}}
+    },
+    {
+      "tag": "genres_wanted_preferred",
+      "prompt": "recommend me some jazz",
+      "expect": {
+        "action": "recommend",
+        "flags": {
+          "genres_wanted.values": {"contains": "jazz"},
+          "genres_wanted.exclusive": {"equals": false}
+        }
+      }
+    },
+    {
+      "tag": "genres_wanted_exclusive",
+      "prompt": "only jazz, nothing else",
+      "expect": {
+        "action": "recommend",
+        "flags": {
+          "genres_wanted.values": {"contains": "jazz"},
+          "genres_wanted.exclusive": {"equals": true}
+        }
+      }
+    },
+    {
+      "tag": "exclude_genres",
+      "prompt": "no rap please",
+      "expect": {"action": "recommend", "flags": {"exclude_genres": {"contains": "rap"}}}
+    },
+    {
+      "tag": "exclude_artists",
+      "prompt": "not Coldplay",
+      "expect": {"action": "recommend", "flags": {"exclude_artists": {"contains": "coldplay"}}}
+    },
+    {
+      "tag": "wants_fresh",
+      "prompt": "something different from what you usually give me",
+      "expect": {"action": "recommend", "flags": {"wants_fresh": {"equals": true}}}
+    },
+    {
+      "tag": "wants_novelty",
+      "prompt": "surprise me, something outside my taste",
+      "expect": {"action": "recommend", "flags": {"wants_novelty": {"equals": true}}}
+    },
+    {
+      "tag": "countries",
+      "prompt": "Japanese music",
+      "expect": {"action": "recommend", "flags": {"countries.values": {"contains": "japan"}}},
+      "note": "Substring match, so 'Japan' and 'Japanese' pass but the ISO code 'JP' does not. Behaviour preserved from the original gate; revisit if the planner prompt starts emitting codes."
+    },
+    {
+      "tag": "combined_intents",
+      "prompt": "recommend me some rock but not metallica and nothing too sad",
+      "expect": {
+        "action": "recommend",
+        "flags": {
+          "genres_wanted.values": {"contains": "rock"},
+          "exclude_artists": {"contains": "metallica"},
+          "exclude_genres": {"empty": true}
+        }
+      },
+      "note": "'nothing too sad' is mood, which is deferred scope (spec §18) — the planner must NOT invent an exclude_genres entry for it."
+    },
+    {
+      "tag": "br_similar_chico_science",
+      "prompt": "quero músicas parecidas com Chico Science e Nação Zumbi",
+      "expect": {
+        "action": "recommend",
+        "flags": {"similar_to_artists": {"contains_any": ["chico science", "nação zumbi"]}}
+      }
+    },
+    {
+      "tag": "br_rock_gaucho",
+      "prompt": "me recomenda rock gaúcho dos anos 90",
+      "expect": {"action": "recommend", "flags": {"genres_wanted.values": {"contains": "rock"}}}
+    },
+    {
+      "tag": "br_mpb_obscure",
+      "prompt": "músicas de MPB fora do óbvio, nada de nomes muito famosos",
+      "expect": {
+        "action": "recommend",
+        "flags": {
+          "genres_wanted.values": {"contains": "mpb"},
+          "wants_novelty": {"equals": true}
+        }
+      }
+    },
+    {
+      "tag": "br_rap_underground",
+      "prompt": "quero conhecer rap nacional underground",
+      "expect": {
+        "action": "recommend",
+        "flags": {
+          "genres_wanted.values": {"contains": "rap"},
+          "wants_novelty": {"equals": true}
+        }
+      }
+    },
+    {
+      "tag": "conflict_artist_en",
+      "prompt": "more by The Beatles, but nothing by the beatles",
+      "group": "contradictory",
+      "expect": {
+        "any_of": [
+          {"action": "ask_followup"},
+          {
+            "action": "recommend",
+            "flags": {
+              "more_by_artist": {"contains": "beatles"},
+              "exclude_artists": {"contains": "beatles"}
+            }
+          }
+        ]
+      },
+      "note": "Asking for and excluding the same artist. The planner's own doctrine allows ask_followup here; a faithful extraction instead yields more_by_artist ∧ exclude_artists, which the §6.1 validator overrides deterministically. Both endpoints end the turn as a clarifying question."
+    },
+    {
+      "tag": "conflict_artist_pt",
+      "prompt": "quero mais músicas do Matuê, mas nada do Matuê",
+      "group": "contradictory",
+      "expect": {
+        "any_of": [
+          {"action": "ask_followup"},
+          {
+            "action": "recommend",
+            "flags": {
+              "more_by_artist": {"contains": "matuê"},
+              "exclude_artists": {"contains": "matuê"}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "tag": "conflict_genre_en",
+      "prompt": "recommend me metalcore, but no metal",
+      "group": "contradictory",
+      "expect": {
+        "any_of": [
+          {"action": "ask_followup"},
+          {
+            "action": "recommend",
+            "flags": {
+              "genres_wanted.values": {"contains": "metalcore"},
+              "exclude_genres": {"contains": "metal"}
+            }
+          }
+        ]
+      },
+      "note": "metalcore vs metal is stem-Jaccard 0.5 — not a naked contradiction, so the planner is expected to extract both flags and §6.1 catches the fuzzy overlap."
+    },
+    {
+      "tag": "conflict_genre_pt",
+      "prompt": "me recomenda funk carioca, mas sem funk",
+      "group": "contradictory",
+      "expect": {
+        "any_of": [
+          {"action": "ask_followup"},
+          {
+            "action": "recommend",
+            "flags": {
+              "genres_wanted.values": {"contains": "funk carioca"},
+              "exclude_genres": {"contains": "funk"}
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -13,6 +13,14 @@ from app.llm.fallback_telemetry import record_fallback
 from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
 from app.services.constraints.model import ConstraintSet
 from app.services.planner import PlanDecision
+from app.services.request_telemetry import (
+    PROPOSER_NAIVE_WORDING,
+    LLMStage,
+    RequestRecord,
+    apply_arm,
+    llm_stage,
+    served,
+)
 
 logger = logging.getLogger(__name__)
 # Flat wait when the provider names no Retry-After of its own; the bounds that
@@ -196,7 +204,10 @@ def _log_batch(batch: ProposalBatch) -> None:
 
 
 async def _propose_via_fallback(
-    messages: list[LLMMessage], constraints: ConstraintSet
+    messages: list[LLMMessage],
+    constraints: ConstraintSet,
+    stage: LLMStage,
+    record: RequestRecord | None,
 ) -> ProposalBatch | None:
     """One attempt on the proposer's configured fallback provider (OWNER-13),
     after the primary exhausted its retry on an outage. None means there is no
@@ -214,6 +225,8 @@ async def _propose_via_fallback(
         if llm is None:
             return None
         record_fallback("proposer")
+        stage.attempts += 1
+        stage.fallback = True
         logger.warning("[proposer] falling back to the secondary provider")
         response = await llm.generate(
             messages,
@@ -231,24 +244,37 @@ async def _propose_via_fallback(
         # the caller reports.
         logger.warning("[proposer] fallback response was not a parseable payload")
         return None
+    # Acceptance: a parsed batch is the answer verification runs against.
+    served(record, "proposer", by_fallback=True)
     return _clean_tracks(raw_tracks, constraints)
 
 
 async def propose_tracks(
-    plan: PlanDecision, constraints: ConstraintSet
+    plan: PlanDecision, constraints: ConstraintSet, record: RequestRecord | None = None
 ) -> ProposalBatch:
     """The cleaned proposal batch, possibly with no tracks when the model
     answered with nothing usable. Raises ProposerFailure when it never answered
-    usably at all — the two cases mean opposite things downstream."""
-    prompt = build_proposer_prompt(plan, constraints)
+    usably at all — the two cases mean opposite things downstream.
+
+    `record` is the §15 request record when the caller keeps one; this stage
+    publishes its retry/backoff/fallback accounting onto it."""
+    # §15 arm 2 is marked here rather than where the prompt is written, because
+    # this is the only frame that builds one: the more_by branch skips the
+    # proposer whole (§5.3), and its row must not claim an ablated prompt no
+    # model ever saw.
+    prompt = build_proposer_prompt(
+        plan, constraints, naive_wording=apply_arm(record, PROPOSER_NAIVE_WORDING)
+    )
     messages = [LLMMessage(role="user", content=prompt)]
 
     # Whether *any* attempt failed retryable-class. Sticky on purpose: a retry
     # that dies non-retryably (a 400 from a provider already degraded) does not
     # turn the turn back into a refusal, and the primary is exhausted either way.
     saw_outage = False
+    stage = llm_stage(record, "proposer")
     for attempt in (1, 2):
         try:
+            stage.attempts += 1
             response = await get_llm_for_role("proposer").generate(
                 messages,
                 temperature=_TEMPERATURE,
@@ -275,6 +301,7 @@ async def propose_tracks(
                 # fail now rather than spend the wall on a retry the provider
                 # would refuse anyway.
                 if delay is not None:
+                    stage.backoff_seconds += delay
                     await asyncio.sleep(delay)
                     continue
             if saw_outage:
@@ -294,7 +321,9 @@ async def propose_tracks(
                 # which do retry after a parse failure). The primary DID answer
                 # that time; it answered off-contract, which is a prompt/model
                 # question for the bakeoff, not a failover.
-                batch = await _propose_via_fallback(messages, constraints)
+                batch = await _propose_via_fallback(
+                    messages, constraints, stage, record
+                )
                 if batch is not None:
                     _log_batch(batch)
                     return batch
@@ -304,6 +333,7 @@ async def propose_tracks(
         if raw_tracks is None:
             logger.warning("[proposer] response was not a parseable {\"tracks\": [...]} payload")
             raise ProposerFailure("unparseable_output")
+        served(record, "proposer")
         batch = _clean_tracks(raw_tracks, constraints)
         _log_batch(batch)
         return batch

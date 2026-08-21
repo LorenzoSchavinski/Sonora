@@ -239,9 +239,13 @@ def test_system_prompt_hedges_background_distinct_from_gate_verified_data():
 
 
 def test_novelty_and_fresh_framing_lines():
+    # `novelty` is the constraint builder's §5.10 decision, not the flag: the
+    # prompt renders the departure framing only when the builder kept it.
     flags = PlanFlags(wants_novelty=True, wants_fresh=True)
     text = _prompt_text(
-        build_responder_prompt("algo novo", flags, _grounding(), [_candidate()], 5)
+        build_responder_prompt(
+            "algo novo", flags, _grounding(), [_candidate()], 5, novelty=True
+        )
     )
     assert "departures from the listener's" in text
     assert "variation inside the listener's" in text
@@ -322,13 +326,35 @@ async def test_respond_logs_parsed_payload_at_debug(fake_llm, caplog):
     assert "[responder] parsed payload:" in caplog.text
 
 
-async def test_no_candidates_mode_caps_picks_at_zero(fake_llm):
+async def test_no_candidates_mode_returns_the_message_and_caps_picks_at_zero(fake_llm):
     fake = fake_llm(['{"message": "nada encontrado", "picks": []}'])
-    payload = await responder.respond_no_candidates("só vaporwave amish", ["fact"])
-    assert payload["picks"] == []
+    message = await responder.respond_no_candidates("só vaporwave amish", ["fact"])
+    assert message == "nada encontrado"
     picks = fake.calls[0]["response_format"]["json_schema"]["schema"]["properties"]["picks"]
     assert picks["maxItems"] == 0
     assert "in need of broadening" not in fake.calls[0]["messages"][0].content
+
+
+async def test_an_empty_no_candidates_message_raises_the_typed_failure(fake_llm):
+    """The message is all this mode exists to produce: a payload that parses but
+    says nothing is no answer, and the §12 caller degrades to its deterministic
+    template exactly as it does when the provider never answered."""
+    fake_llm(['{"message": "   ", "picks": []}'])
+    with pytest.raises(responder.ResponderFailure):
+        await responder.respond_no_candidates("só vaporwave amish", ["fact"])
+
+
+async def test_a_blank_recommend_message_raises_the_typed_failure(fake_llm):
+    """§13's answer is both halves. Picks beside a blank message would ship a
+    backend-templated summary the model never wrote — so the payload is rejected
+    whole, and the caller's §13 backfill covers the picks the same way it covers
+    a provider that never answered."""
+    fake = fake_llm(['{"message": "   ", "picks": [{"id": 1, "justification": "ok"}]}'])
+    with pytest.raises(responder.ResponderFailure):
+        await responder.respond(
+            "quero rock", PlanFlags(), _grounding(), [_candidate()], 5
+        )
+    assert len(fake.calls) == 1  # off-contract, not unparseable: no retry
 
 
 async def test_no_candidates_mode_threads_the_technical_flag_to_the_prompt(fake_llm):

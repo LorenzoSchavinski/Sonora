@@ -3,7 +3,8 @@
 The seam only: which provider a role falls back to, when that configuration is
 an error, and how an activation reaches the §15 funnel. When each stage decides
 to reach for it lives with that stage's failure policy (test_planner.py,
-test_proposer.py, test_responder.py).
+test_proposer.py, test_responder.py) — except the profile role, which has no
+stage module of its own, so its one policy is pinned at the bottom of this file.
 """
 import asyncio
 
@@ -17,8 +18,10 @@ from app.llm.fallback_telemetry import (
     reset_fallback_counts,
 )
 from app.llm.roles import fallback_assignment, get_fallback_llm_for_role
+from app.models.profile import UserProfile
+from app.services import profile_service
 
-FALLBACK_ROLES = ("planner", "proposer", "responder")
+FALLBACK_ROLES = ("planner", "proposer", "profile", "responder")
 
 
 class _RecordingProvider:
@@ -108,12 +111,12 @@ def test_a_half_configured_pair_is_a_config_error(overrides, fallback_config):
         fallback_assignment("responder")
 
 
-def test_the_profile_role_has_no_fallback(fallback_config):
-    """Its call sites retry blindly, with no outage/bad-answer split to hang a
-    fallback attempt off — asking for one is a programming error, not a no-op."""
+def test_an_unknown_role_is_a_programming_error(fallback_config):
+    """OWNER-13 covers exactly the four v2 roles; anything else is a typo, not
+    a role that silently has no fallback."""
     fallback_config()
     with pytest.raises(ValueError, match="Unknown fallback role"):
-        fallback_assignment("profile")
+        fallback_assignment("selector")
 
 
 # --- activation counter ------------------------------------------------------
@@ -156,3 +159,50 @@ async def test_counts_do_not_carry_forward_between_turns_in_one_task():
 
     record_fallback("responder")
     assert fallback_counts() == {"llm_fallback_responder": 1}
+
+
+# --- the profile stage's use of it -------------------------------------------
+
+
+class _FailingLLM:
+    async def generate_json(self, _messages, temperature):
+        raise RuntimeError("provider down")
+
+
+class _RewritingLLM:
+    async def generate_json(self, _messages, temperature):
+        return {"profile_text": "now likes jazz", "display_text": "jazz"}
+
+
+async def test_the_profile_rewrite_reaches_its_fallback(db, monkeypatch):
+    """OWNER-13 covers the profile role too (spec §14). Without the attempt a
+    rewrite the secondary could have written is lost to the §3.2 apology, and
+    the activation the post-§15 bakeoff picks the model from is never counted."""
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: _FailingLLM())
+    monkeypatch.setattr(
+        profile_service, "get_fallback_llm_for_role", lambda _role: _RewritingLLM()
+    )
+    db.add(UserProfile(session_id="profile-fallback", profile_text="likes rock"))
+    await db.flush()
+
+    profile = await profile_service.update_from_feedback(
+        db, "profile-fallback", "curto jazz", "agora curto jazz"
+    )
+
+    assert profile.profile_text == "now likes jazz"
+    assert fallback_counts() == {"llm_fallback_profile": 1}
+
+
+async def test_an_unconfigured_profile_fallback_leaves_the_apology(db, monkeypatch):
+    """The shipped default: nothing changes for a role with no fallback set."""
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: _FailingLLM())
+    monkeypatch.setattr(
+        profile_service, "get_fallback_llm_for_role", lambda _role: None
+    )
+    db.add(UserProfile(session_id="profile-no-fallback", profile_text="likes rock"))
+    await db.flush()
+
+    assert await profile_service.update_from_feedback(
+        db, "profile-no-fallback", "curto jazz", "agora curto jazz"
+    ) is None
+    assert fallback_counts() == {}

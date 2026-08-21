@@ -21,6 +21,7 @@ from app.catalog.text_normalize import (
     track_key,
 )
 from app.services.proposer import ProposedTrack
+from app.services.request_telemetry import RequestRecord, substage
 
 logger = logging.getLogger(__name__)
 
@@ -218,16 +219,34 @@ def _match_key(match: _Match) -> tuple[int, int, int, int, str]:
     )
 
 
+async def _timed_search(
+    provider: str,
+    adapter: SearchAdapter,
+    query: str,
+    per_name_limit: int,
+    record: RequestRecord | None,
+) -> list[CandidateTrack]:
+    """One provider's search, billed to that provider. The stage timing alone
+    cannot say which of the four the fan-out was waiting on, which is what a
+    per-provider budget needs."""
+    with substage(record, "verification", provider):
+        return await adapter(query, per_name_limit)
+
+
 async def _search_proposal(
     proposal: ProposedTrack,
     adapters: Sequence[tuple[str, SearchAdapter]],
     per_name_limit: int,
     concurrency: asyncio.Semaphore,
+    record: RequestRecord | None,
 ) -> tuple[list[_Match], bool, bool]:
     query = f"{proposal.artist} {proposal.title}"
     async with concurrency:
         results = await asyncio.gather(
-            *(adapter(query, per_name_limit) for _, adapter in adapters),
+            *(
+                _timed_search(name, adapter, query, per_name_limit, record)
+                for name, adapter in adapters
+            ),
             return_exceptions=True,
         )
 
@@ -272,6 +291,7 @@ async def verify_proposals(
     proposals: Sequence[ProposedTrack],
     provider_order: Sequence[str],
     per_name_limit: int = 5,
+    record: RequestRecord | None = None,
 ) -> VerificationBatch:
     adapters = _ordered_adapters(provider_order)
     concurrency = asyncio.Semaphore(_VERIFY_CONCURRENCY)
@@ -280,7 +300,7 @@ async def verify_proposals(
     # _search_proposal is a bug in matching and must surface, not be counted.
     results = await asyncio.gather(
         *(
-            _search_proposal(proposal, adapters, per_name_limit, concurrency)
+            _search_proposal(proposal, adapters, per_name_limit, concurrency, record)
             for proposal in proposals
         )
     )

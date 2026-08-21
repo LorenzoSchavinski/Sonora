@@ -24,6 +24,13 @@ from app.llm.fallback_telemetry import record_fallback, reset_fallback_counts
 from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
 from app.services import profile_service
 from app.services.memory_service import MemoryService
+from app.services.request_telemetry import (
+    LLMStage,
+    RequestRecord,
+    llm_stage,
+    persisting,
+    served,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -238,13 +245,28 @@ def _active_flag_names(flags: PlanFlags) -> list[str]:
     return names
 
 
-def _log_decision(decision: PlanDecision) -> None:
-    logger.info(
-        "[planner] action=%s flags=%s", decision.action, _active_flag_names(decision.flags)
-    )
+def _report_decision(decision: PlanDecision, record: RequestRecord | None) -> None:
+    """Publish the action and which flags fired, to the log and to the §15
+    record. Names only on both sides — the record is measurement data, not a
+    copy of the request. Every return from `plan` passes through here, including
+    the deterministic fallbacks: §15 slices its rows by action, so a degraded
+    turn that reported none would be an unattributable row."""
+    names = _active_flag_names(decision.flags)
+    if record is not None:
+        record.planner_action = decision.action
+        record.planner_flags = names
+        # §15: both §3.1 fallbacks answer through a failure path — the outage
+        # apology and the canned clarification are templates, not planned turns
+        # — and their stage timings stop at a planner that never produced a
+        # usable plan. This is the one place every return from `plan` passes.
+        if decision.fallback_reason is not None:
+            record.degraded = True
+    logger.info("[planner] action=%s flags=%s", decision.action, names)
 
 
-async def _plan_via_fallback(messages: list[LLMMessage]) -> PlanDecision | None:
+async def _plan_via_fallback(
+    messages: list[LLMMessage], stage: LLMStage, record: RequestRecord | None
+) -> PlanDecision | None:
     """One attempt on the planner's configured fallback provider (OWNER-13),
     after the primary exhausted its retry on an outage. None means there is no
     fallback configured, or it failed too — either way the caller degrades to
@@ -261,24 +283,39 @@ async def _plan_via_fallback(messages: list[LLMMessage]) -> PlanDecision | None:
         if llm is None:
             return None
         record_fallback("planner")
+        stage.attempts += 1
+        stage.fallback = True
         logger.warning("planner falling back to its secondary provider")
         response = await llm.generate(
             messages, temperature=_TEMPERATURE, max_tokens=_MAX_TOKENS
         )
-        return parse_plan(response.content)
+        decision = parse_plan(response.content)
     except Exception as exc:
         # An unusable answer from the fallback counts as a failed fallback: what
         # broke this turn is still the primary's outage, and that is the failure
         # the caller reports.
         logger.warning("planner fallback provider failed: %s", exc)
         return None
+    # Acceptance: a parsed decision is the answer that drives the turn.
+    served(record, "planner", by_fallback=True)
+    return decision
 
 
-async def plan(session_id: str, user_message: str, db: AsyncSession) -> PlanDecision:
+async def plan(
+    session_id: str,
+    user_message: str,
+    db: AsyncSession,
+    record: RequestRecord | None = None,
+) -> PlanDecision:
     """Read context, persist the user message, extract intent. Never raises
     for LLM/provider/parse failures — those degrade to the §3.1 deterministic
     fallbacks. Db errors before the retry loop (context reads, the user-
     message commit) are not caught and still propagate, by design.
+
+    `record` is the §15 request record when the caller keeps one; the planner
+    publishes its action, its active flags and its retry/backoff/fallback
+    accounting onto it. The caller times this stage, since it is the one that
+    knows when the request started.
     """
     # The turn starts here — this is the call that persists the user message —
     # and so does its §15 fallback tally. It cannot start any later: the planner
@@ -290,14 +327,18 @@ async def plan(session_id: str, user_message: str, db: AsyncSession) -> PlanDeci
     # the request being planned never appears in its own context window.
     recent = await memory.get_recent_messages(session_id)
     profile = await profile_service.get_profile(db, session_id)
-    await memory.save_user_message(session_id, user_message)
-    # Committed on its own: a failure further down the pipeline must not roll
-    # the user's turn out of the conversation history. Safe to keep using
-    # `profile`/`recent` after this commit because SessionLocal is built with
-    # expire_on_commit=False (database.py:15) — objects stay readable without
-    # a re-fetch; with the default (expire_on_commit=True) touching their
-    # attributes post-commit would raise MissingGreenlet in async code.
-    await db.commit()
+    # §15 no_persist: this is the first write of the turn and the one that would
+    # land in the history the NEXT run reads as planner context, so a campaign
+    # run leaves it out.
+    if persisting(record):
+        await memory.save_user_message(session_id, user_message)
+        # Committed on its own: a failure further down the pipeline must not roll
+        # the user's turn out of the conversation history. Safe to keep using
+        # `profile`/`recent` after this commit because SessionLocal is built with
+        # expire_on_commit=False (database.py:15) — objects stay readable without
+        # a re-fetch; with the default (expire_on_commit=True) touching their
+        # attributes post-commit would raise MissingGreenlet in async code.
+        await db.commit()
 
     messages = build_planner_prompt(
         user_message,
@@ -312,8 +353,10 @@ async def plan(session_id: str, user_message: str, db: AsyncSession) -> PlanDeci
     # a provider already degraded) does not turn the turn back into a refusal,
     # and the primary is exhausted either way.
     saw_outage = False
+    stage = llm_stage(record, "planner")
     for attempt in (1, 2):
         try:
+            stage.attempts += 1
             # Provider acquisition is inside the guard: a misconfigured or
             # keyless role fails like an outage, not as an unhandled error.
             llm = get_llm_for_role("planner")
@@ -350,6 +393,7 @@ async def plan(session_id: str, user_message: str, db: AsyncSession) -> PlanDeci
                         "planner skipping retry: requested backoff exceeds the stage bound"
                     )
                     break
+                stage.backoff_seconds += delay
                 await asyncio.sleep(delay)
             continue
         try:
@@ -361,7 +405,8 @@ async def plan(session_id: str, user_message: str, db: AsyncSession) -> PlanDeci
             last_failure = "parse"
             logger.warning("planner attempt %d invalid output: %s", attempt, exc)
             continue
-        _log_decision(decision)
+        served(record, "planner")
+        _report_decision(decision, record)
         return decision
 
     if last_failure == "provider":
@@ -377,14 +422,17 @@ async def plan(session_id: str, user_message: str, db: AsyncSession) -> PlanDeci
         # followed by a 429 is a primary that ended the turn giving no answer at
         # all, so the fallback is licensed (test_planner.py pins both).
         if saw_outage:
-            decision = await _plan_via_fallback(messages)
+            decision = await _plan_via_fallback(messages, stage, record)
             if decision is not None:
-                _log_decision(decision)
+                _report_decision(decision, record)
                 return decision
         # Outage: honest apology, never a fake clarification question (spec §3.1).
-        return PlanDecision(action="chitchat", fallback_reason="provider_error")
-    return PlanDecision(
-        action="ask_followup",
-        followup_question=FALLBACK_FOLLOWUP_EN,
-        fallback_reason="invalid_output",
-    )
+        decision = PlanDecision(action="chitchat", fallback_reason="provider_error")
+    else:
+        decision = PlanDecision(
+            action="ask_followup",
+            followup_question=FALLBACK_FOLLOWUP_EN,
+            fallback_reason="invalid_output",
+        )
+    _report_decision(decision, record)
+    return decision
