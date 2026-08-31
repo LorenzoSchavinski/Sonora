@@ -1,21 +1,167 @@
+import asyncio
 import difflib
 import json
 import logging
+from dataclasses import dataclass
+from typing import Literal, Mapping
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.llm.prompts.profile_prompt import (
     build_profile_update_prompt_edit,
     build_profile_update_prompt_feedback,
 )
-from app.llm.base import LLMMessage
+from app.llm.prompts.taste_vocab import (
+    ALL_GENRES,
+    ALL_INSTRUMENTS,
+    canonical_taste_term,
+)
+from app.llm.base import LLMMessage, is_retryable, retry_delay_seconds
 from app.llm.fallback_telemetry import record_fallback
 from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
 from app.models.profile import UserProfile
-from app.services.request_telemetry import RequestRecord, persisting
+from app.services.request_telemetry import (
+    LLMStage,
+    RequestRecord,
+    llm_stage,
+    persisting,
+    served,
+)
 
 logger = logging.getLogger(__name__)
+
+# Flat wait before the one retry when the provider names no Retry-After.
+_RETRY_BACKOFF_SECONDS = 0.2
+
+# The empty diff: every changed line was blank/whitespace-only.
+_NO_CHANGES = "No changes detected."
+
+# Controlled vocabularies the profile prompts bind genres/instruments to,
+# casefolded for the save-time drift warning.
+_GENRES_VOCAB = frozenset(g.casefold() for g in ALL_GENRES)
+_INSTRUMENTS_VOCAB = frozenset(i.casefold() for i in ALL_INSTRUMENTS)
+
+ProfileEditStatus = Literal["provider", "raw_fallback", "updated", "unchanged"]
+
+
+@dataclass
+class ProfileEditOutcome:
+    status: ProfileEditStatus | None = None
+
+    @property
+    def degraded(self) -> bool:
+        return self.status == "raw_fallback"
+
+
+@dataclass(frozen=True)
+class ProfileUpdate:
+    """The conversational rewrite prepared for the response worker."""
+
+    expected_version: int
+    values: tuple[tuple[str, str], ...]
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "expected_version": self.expected_version,
+            "values": dict(self.values),
+        }
+
+
+class ProfileConflictError(Exception):
+    """A profile changed after this update read its version."""
+
+
+def _accepted_values(data: Mapping[str, object]) -> dict[str, object]:
+    values: dict[str, object] = {}
+    profile_text = data.get("profile_text")
+    if isinstance(profile_text, str) and profile_text.strip():
+        values["profile_text"] = profile_text
+    display_text = data.get("display_text")
+    if isinstance(display_text, str) and display_text.strip():
+        values["display_text"] = display_text
+    features = data.get("taste_features")
+    if isinstance(features, dict):
+        values["taste_features"] = json.dumps(_canonical_taste_features(features))
+    return values
+
+
+def _canonical_taste_features(features: dict) -> dict:
+    normalized = dict(features)
+    for field in ("genres", "instruments"):
+        if field not in normalized:
+            continue
+        terms = normalized[field]
+        if not isinstance(terms, list):
+            normalized[field] = []
+            continue
+        seen: set[str] = set()
+        canonical: list[str] = []
+        for term in terms:
+            if not isinstance(term, str):
+                continue
+            value = canonical_taste_term(term.strip())
+            if value and value not in seen:
+                seen.add(value)
+                canonical.append(value)
+        normalized[field] = canonical
+    return normalized
+
+
+def _normalize_profile_taste_features(profile: UserProfile) -> None:
+    try:
+        features = json.loads(profile.taste_features) if profile.taste_features else {}
+    except (TypeError, ValueError):
+        return
+    if not isinstance(features, dict):
+        return
+    normalized = _canonical_taste_features(features)
+    if normalized != features:
+        set_committed_value(profile, "taste_features", json.dumps(normalized))
+
+
+async def _compare_and_swap(
+    db: AsyncSession,
+    profile: UserProfile,
+    values: Mapping[str, object],
+) -> UserProfile:
+    expected_version = profile.profile_version
+    next_version = (expected_version or 0) + 1
+    result = await db.execute(
+        update(UserProfile)
+        .where(
+            UserProfile.session_id == profile.session_id,
+            UserProfile.profile_version == expected_version,
+        )
+        .values(**values, profile_version=next_version)
+    )
+    if result.rowcount != 1:
+        raise ProfileConflictError(
+            f"profile {profile.session_id!r} changed during update"
+        )
+    await db.refresh(profile)
+    _normalize_profile_taste_features(profile)
+    return profile
+
+
+async def _apply_update(
+    db: AsyncSession,
+    profile: UserProfile,
+    values: Mapping[str, object],
+    record: RequestRecord | None,
+    *,
+    commit: bool = True,
+) -> UserProfile:
+    if not values:
+        return profile
+    if not persisting(record):
+        return profile
+    profile = await _compare_and_swap(db, profile, values)
+    if commit:
+        await db.commit()
+        await db.refresh(profile)
+    return profile
 
 
 def _diff_display_text(old: str, new: str) -> str:
@@ -30,54 +176,94 @@ def _diff_display_text(old: str, new: str) -> str:
         parts.append("ADDED:\n" + "\n".join(f'+ "{l}"' for l in added))
     if removed:
         parts.append("REMOVED:\n" + "\n".join(f'- "{l}"' for l in removed))
-    return "\n\n".join(parts) if parts else "No changes detected."
+    return "\n\n".join(parts) if parts else _NO_CHANGES
 
 
 async def get_profile(db: AsyncSession, session_id: str) -> UserProfile | None:
     result = await db.execute(
         select(UserProfile).where(UserProfile.session_id == session_id)
     )
-    return result.scalar_one_or_none()
+    profile = result.scalar_one_or_none()
+    if profile is not None:
+        _normalize_profile_taste_features(profile)
+    return profile
+
+
+def _warn_off_vocabulary(session_id: str, features: dict) -> None:
+    """Warn when normalized profile vocabulary falls outside the controls."""
+    for field, vocab in (("genres", _GENRES_VOCAB), ("instruments", _INSTRUMENTS_VOCAB)):
+        terms = features.get(field)
+        if not isinstance(terms, list):
+            continue
+        off_vocab = [t for t in terms if not isinstance(t, str) or t.casefold() not in vocab]
+        if off_vocab:
+            logger.warning(f"Off-vocabulary {field} saved for session {session_id}: {off_vocab}")
 
 
 async def save_profile(
     db: AsyncSession,
     session_id: str,
-    data: dict,
+    data: Mapping[str, object],
 ) -> UserProfile:
-    """Insert or update profile for the session from an LLM-generated dict."""
+    """Insert or update the session's profile from an LLM-generated dict.
+    Commit is the caller's, so paired writes can share one transaction."""
     profile = await get_profile(db, session_id)
-    features = data.get("taste_features", {})
+    features = data.get("taste_features")
+    if isinstance(features, dict):
+        _warn_off_vocabulary(session_id, features)
+    values = _accepted_values(data)
     if profile is None:
-        profile = UserProfile(session_id=session_id)
+        profile = UserProfile(
+            session_id=session_id,
+            profile_text="",
+            display_text="",
+            taste_features="{}",
+            profile_version=1,
+        )
+        for name, value in values.items():
+            setattr(profile, name, value)
         db.add(profile)
-    profile.profile_text = data.get("profile_text", "")
-    profile.display_text = data.get("display_text", "")
-    profile.taste_features = (
-        json.dumps(features) if isinstance(features, dict) else (features or "{}")
-    )
-    profile.profile_version = (profile.profile_version or 0) + 1
-    await db.commit()
-    await db.refresh(profile)
-    return profile
+        return profile
+    return await _apply_update(db, profile, values, None, commit=False)
 
 
 async def update_from_edit(
     db: AsyncSession,
     session_id: str,
     edited_display: str,
+    record: RequestRecord | None = None,
+    *,
+    preferred_catalog: str | None = None,
+    outcome: ProfileEditOutcome | None = None,
 ) -> UserProfile | None:
-    """User edited display_text. Diff with old, ask LLM to reconcile profile_text + features.
-
-    LLM regenerates display_text fresh from updated profile_text.
-    Sonora doesn't consume it.
-    """
+    """Reconcile profile_text and features against the user's display_text edit,
+    with the LLM regenerating display_text from the updated profile_text."""
     profile = await get_profile(db, session_id)
     if profile is None:
         return None
 
     old_display = profile.display_text or ""
     edit_diff = _diff_display_text(old_display, edited_display)
+    if edit_diff == _NO_CHANGES and preferred_catalog is None:
+        # Whitespace-only edits diff to nothing, so the rewrite would only
+        # overwrite display_text and bump profile_version for zero change.
+        if outcome is not None:
+            outcome.status = "unchanged"
+        return profile
+
+    if edit_diff == _NO_CHANGES:
+        if preferred_catalog == profile.preferred_catalog:
+            if outcome is not None:
+                outcome.status = "unchanged"
+            return profile
+        if outcome is not None:
+            outcome.status = "updated"
+        return await _apply_update(
+            db,
+            profile,
+            {"preferred_catalog": preferred_catalog},
+            record,
+        )
 
     try:
         features_dict = json.loads(profile.taste_features) if profile.taste_features else {}
@@ -91,57 +277,75 @@ async def update_from_edit(
     )
 
     try:
-        # Provider acquisition is inside the guard: a misconfigured or
-        # keyless role raises (ValueError from get_llm_for_role), caught by
-        # the except below, which falls back to saving the user's raw edit.
-        data = await get_llm_for_role("profile").generate_json(messages, temperature=0.4)
+        llm = get_llm_for_role("profile")
+        data = await llm.generate_json(messages, temperature=0.4)
     except Exception as e:
         logger.warning(f"Update LLM failed: {e}")
-        # Fallback: keep the user's edit, leave profile_text + features unchanged.
-        profile.display_text = edited_display
-        await db.commit()
-        await db.refresh(profile)
-        return profile
+        # Keep the user's edit, leave profile_text and features unchanged.
+        if outcome is not None:
+            outcome.status = "raw_fallback"
+        values: dict[str, object] = {"display_text": edited_display}
+        if preferred_catalog is not None:
+            values["preferred_catalog"] = preferred_catalog
+        return await _apply_update(db, profile, values, record)
 
     raw_profile_text = data.get("profile_text")
     new_profile_text = raw_profile_text.strip() if isinstance(raw_profile_text, str) else ""
-    new_display_text = (data.get("display_text") or "").strip()
+    raw_display_text = data.get("display_text")
+    new_display_text = raw_display_text.strip() if isinstance(raw_display_text, str) else ""
     new_features = data.get("taste_features")
 
+    values: dict[str, object] = {}
     if new_profile_text:
-        profile.profile_text = new_profile_text
+        values["profile_text"] = new_profile_text
     if new_display_text:
-        profile.display_text = new_display_text  # LLM-regenerated, not the user's raw edit
+        values["display_text"] = new_display_text  # LLM-regenerated, not the user's raw edit
     else:
-        profile.display_text = edited_display
+        values["display_text"] = edited_display
     if isinstance(new_features, dict):
-        profile.taste_features = json.dumps(new_features)
+        values["taste_features"] = json.dumps(_canonical_taste_features(new_features))
+    if preferred_catalog is not None:
+        values["preferred_catalog"] = preferred_catalog
 
-    profile.profile_version = (profile.profile_version or 0) + 1
-    await db.commit()
-    await db.refresh(profile)
-    return profile
+    if outcome is not None:
+        outcome.status = "provider"
+    return await _apply_update(db, profile, values, record)
 
 
-async def _fallback_rewrite(messages: list[LLMMessage]) -> dict | None:
-    """One attempt on the profile role's configured fallback provider
-    (OWNER-13), after the primary has spent both of its own. None means no
-    fallback is configured — the shipped default — or that it failed too;
-    either way the caller degrades exactly as it did before the mechanism.
+async def update_preferred_catalog(
+    db: AsyncSession,
+    session_id: str,
+    preferred_catalog: str,
+    record: RequestRecord | None = None,
+    outcome: ProfileEditOutcome | None = None,
+) -> UserProfile | None:
+    profile = await get_profile(db, session_id)
+    if profile is None:
+        return None
+    if profile.preferred_catalog == preferred_catalog:
+        if outcome is not None:
+            outcome.status = "unchanged"
+        return profile
+    if outcome is not None:
+        outcome.status = "updated"
+    return await _apply_update(
+        db,
+        profile,
+        {"preferred_catalog": preferred_catalog},
+        record,
+    )
 
-    No outage/refusal split, unlike the three pipeline stages: this role's
-    retry loop is deliberately blind, so there is no classification to license
-    the attempt from, and inventing one would skip the fallback on precisely
-    the failures another provider is most likely to survive.
-    """
+
+async def _fallback_rewrite(messages: list[LLMMessage], stage: LLMStage) -> dict | None:
+    """One attempt on the profile role's configured fallback provider, after the
+    primary has spent both of its own."""
     try:
-        # Acquisition inside the guard, as at every other fallback site: a
-        # fallback naming a keyless provider fails like the outage it stands in
-        # for.
         llm = get_fallback_llm_for_role("profile")
         if llm is None:
             return None
         record_fallback("profile")
+        stage.attempts += 1
+        stage.fallback = True
         logger.warning("Profile rewrite falling back to its secondary provider")
         return await llm.generate_json(messages, temperature=0.4)
     except Exception as e:
@@ -155,73 +359,85 @@ async def update_from_feedback(
     feedback_summary: str,
     raw_message: str,
     record: RequestRecord | None = None,
-) -> UserProfile | None:
-    """Conversational profile update (spec §3.2): the planner routed a durable
-    taste statement here. Returns None on missing profile, or on LLM failure
-    after one retry and the role's optional fallback provider (OWNER-13) —
-    profile untouched either way; the caller emits the apology.
-
-    `record` is the §15 request record when the caller keeps one; under
-    no_persist the rewrite is still computed and timed but never committed.
-    """
-    profile = await get_profile(db, session_id)
-    if profile is None:
+) -> ProfileUpdate | None:
+    """Conversational profile update: the planner routed a durable taste
+    statement here. None means no rewrite landed and the profile is untouched."""
+    # Scalar columns, not the ORM entity: preparation must not let profile
+    # normalization or a deferred write change the caller's object.
+    result = await db.execute(
+        select(
+            UserProfile.profile_text,
+            UserProfile.taste_features,
+            UserProfile.profile_version,
+        ).where(UserProfile.session_id == session_id)
+    )
+    row = result.one_or_none()
+    if row is None:
         return None
+    profile_text, taste_features, expected_version = row
 
     try:
-        features_dict = json.loads(profile.taste_features) if profile.taste_features else {}
+        features_dict = json.loads(taste_features) if taste_features else {}
     except ValueError:
         features_dict = {}
+    if isinstance(features_dict, dict):
+        features_dict = _canonical_taste_features(features_dict)
     messages = build_profile_update_prompt_feedback(
-        profile.profile_text,
+        profile_text,
         features_dict,
         feedback_summary,
         raw_message,
     )
 
     data = None
+    from_fallback = False
+    stage = llm_stage(record, "profile")
     for attempt in (1, 2):
         try:
-            # Provider acquisition is inside the guard: a misconfigured or
-            # keyless role raises (ValueError from get_llm_for_role), caught
-            # by the except below; if both attempts fail, data stays None and
-            # the role's fallback provider gets the last word.
-            data = await get_llm_for_role("profile").generate_json(messages, temperature=0.4)
+            stage.attempts += 1
+            llm = get_llm_for_role("profile")
+            data = await llm.generate_json(messages, temperature=0.4)
             break
         except Exception as e:
             logger.warning(f"Feedback update LLM attempt {attempt} failed: {e}")
+            if attempt == 1 and is_retryable(e):
+                delay = retry_delay_seconds(e, default=_RETRY_BACKOFF_SECONDS)
+                # None means the provider asked for longer than the hang-guard
+                # cap, so skip the retry rather than sleep inside a request.
+                if delay is not None:
+                    stage.backoff_seconds += delay
+                    await asyncio.sleep(delay)
+                    continue
+            # A refusal answers the same way next time.
+            break
     if data is None:
-        data = await _fallback_rewrite(messages)
+        data = await _fallback_rewrite(messages, stage)
+        from_fallback = data is not None
     if not isinstance(data, dict):
         return None
 
     raw_profile_text = data.get("profile_text")
     new_profile_text = raw_profile_text.strip() if isinstance(raw_profile_text, str) else ""
     if not new_profile_text:
-        # An empty/no-op profile_text is not a successful update (spec
-        # §3.2) — without this guard an empty-dict-ish LLM response would
-        # still bump profile_version and claim "Atualizei seu perfil" with
-        # zero actual changes. Also covers a non-str profile_text (e.g. the
-        # LLM returning a list/int), which the isinstance gate above treats
-        # as missing.
+        # An empty profile_text is not a successful update: it would bump
+        # profile_version and claim a rewrite that changed nothing.
         return None
-    new_display_text = (data.get("display_text") or "").strip()
+    raw_display_text = data.get("display_text")
+    new_display_text = raw_display_text.strip() if isinstance(raw_display_text, str) else ""
     new_features = data.get("taste_features")
 
-    # new_profile_text is guaranteed truthy here (early return above), so
-    # the assignment is unconditional — no redundant `if new_profile_text:`.
-    profile.profile_text = new_profile_text
-    if new_display_text:
-        profile.display_text = new_display_text
-    if isinstance(new_features, dict):
-        profile.taste_features = json.dumps(new_features)
+    # Past both gates, so this rewrite is the one that lands.
+    served(record, "profile", by_fallback=from_fallback)
 
-    profile.profile_version = (profile.profile_version or 0) + 1
-    # §15 no_persist: the profile is the state a campaign measures against, so a
-    # run that rewrote it would change the input of every prompt after this one.
-    # The mutated object is left in the session and dies with it — nothing else
-    # on the request path commits under the switch either.
-    if persisting(record):
-        await db.commit()
-        await db.refresh(profile)
-    return profile
+    values: dict[str, object] = {"profile_text": new_profile_text}
+    if new_display_text:
+        values["display_text"] = new_display_text
+    if isinstance(new_features, dict):
+        values["taste_features"] = json.dumps(_canonical_taste_features(new_features))
+
+    # The response worker applies this sparse proposal later; preparation stays
+    # pure for normal and no_persist requests alike.
+    return ProfileUpdate(
+        expected_version=expected_version,
+        values=tuple(values.items()),
+    )

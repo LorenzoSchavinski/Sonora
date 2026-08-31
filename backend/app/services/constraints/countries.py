@@ -1,11 +1,7 @@
-"""Country strings → ISO-3166 alpha-2 (spec §5.7).
+"""Country strings → ISO-3166 alpha-2.
 
-Static table over the PT/EN planner vocabulary for common markets; valid
-alpha-2 codes pass through. Unmappable values are dropped by the builder,
-logged, never guessed.
-
-Also the enrichment boundary's name→code map (spec §9): MusicBrainz reports an
-artist country as an English NAME, and downstream compares codes only.
+Static PT/EN table over common markets; valid alpha-2 codes pass through and
+unmappable values are dropped, never guessed. Also the enrichment name→code map.
 """
 from app.catalog.text_normalize import normalize_dedup_key
 
@@ -87,7 +83,7 @@ _COUNTRY_TABLE = {
 
 
 # ISO-3166-1 alpha-2 assigned codes — the passthrough validator. A 2-letter
-# string outside this set ("ZZ") is unmappable and gets dropped (§5.7).
+# string outside this set ("ZZ") is unmappable and gets dropped.
 _ISO_ALPHA2 = frozenset(
     "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI "
     "BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN "
@@ -105,9 +101,7 @@ _ISO_ALPHA2 = frozenset(
 
 def to_alpha2(value: str) -> str | None:
     """Map a planner country string to an alpha-2 code, or None if unmappable.
-
-    Table first so "uk" resolves to GB, not a literal "UK" passthrough.
-    """
+    Table first so "uk" resolves to GB, not a literal "UK" passthrough."""
     key = normalize_dedup_key(value)
     if key in _COUNTRY_TABLE:
         return _COUNTRY_TABLE[key]

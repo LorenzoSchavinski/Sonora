@@ -1,20 +1,7 @@
 """One retry under the alternate spelling for name-keyed external lookups.
 
-MusicBrainz canonicalizes an artist to their native script while the planner's
-own string is usually the romanized form the user typed. Last.fm, Deezer and
-Discogs index those as DISTINCT entities — "ヨルシカ" and "Yorushika" are two
-pages, and typically only one of them carries the tags, bio or similar-artist
-list we came for — so a miss under the canonical name is worth exactly one
-attempt under the original query string.
-
-Policy, generalized from the `_fill_bio` fix: at most two attempts, the second
-only when the first came back empty AND the two spellings are proven OPPOSITE
-script representations of each other. The script gate is the same one the rest
-of the cross-script mechanism uses, and it is what keeps the retry on the case
-it was written for: two Latin spellings ("radiohead" vs "Radiohead") name the
-same page on every one of these services, so a second call there buys nothing
-but latency and rate limit. Every caller runs under a stage budget, so the
-retry can be cancelled mid-flight — best-effort context, not an error (§6.2).
+Last.fm, Deezer and Discogs index "ヨルシカ" and "Yorushika" as distinct pages, so
+an empty result earns one retry under the planner's string — across scripts only.
 """
 from collections.abc import Awaitable, Callable, Iterable
 from typing import TypeVar
@@ -29,9 +16,8 @@ R = TypeVar("R")
 async def first_hit(
     attempt: Callable[[V], Awaitable[R]], variants: Iterable[V]
 ) -> R | None:
-    """Call `attempt` once per variant, in order; the first non-empty result
-    wins. None when every variant came back empty, matching the "no data"
-    contract of the lookup clients themselves."""
+    """Call `attempt` per variant in order; the first non-empty result wins.
+    None when every variant came back empty, matching the lookup clients."""
     for variant in variants:
         result = await attempt(variant)
         if result:
@@ -40,21 +26,16 @@ async def first_hit(
 
 
 def artist_variants(artist: ResolvedArtist) -> list[str]:
-    """Names to try for an artist-keyed lookup: MB's canonical name first (it
-    names the right entity), then the planner's original string when that one
-    is the other script's spelling of it."""
+    """Names to try for an artist-keyed lookup: MB's canonical name first, then
+    the planner's original string when it is the other script's spelling."""
     if not opposite_scripts(artist.name, artist.query):
         return [artist.name]
     return [artist.name, artist.query]
 
 
 def song_variants(song: ResolvedSong) -> list[tuple[str, str]]:
-    """(title, artist) pairs for a track-keyed lookup, MB's canonicalization
-    first, then the planner's own strings when either half of the pair crossed
-    scripts under canonicalization. A pair without an artist is dropped — every
-    track-keyed client needs both halves — which is also what makes an empty
-    list mean "not lookupable".
-    """
+    """(title, artist) pairs for a track-keyed lookup, canonicalization first.
+    Artist-less pairs are dropped, so an empty list means the song is unlookupable."""
     canonical = (
         song.canonical_title or song.query_title,
         song.artist_name or song.query_artist,

@@ -1,8 +1,7 @@
-"""Candidate role vocabulary (spec §13): the single owner of every role string.
+"""Candidate role vocabulary: the single owner of every role string.
 
-The gates (§5.4–§5.8), the ranker (§11), the responder prompt and the output
-validation (§13) all import from here — no other module spells a role literal.
-Values are frozen: existing tests assert them verbatim.
+Gates, ranker, responder prompt and output validation all import from here —
+no other module spells a role literal.
 """
 from __future__ import annotations
 
@@ -19,12 +18,12 @@ _SEED_PREFIX = "seed_neighbor(seed="
 
 
 def country_match(code: str) -> str:
-    """§5.7 parameterized role, e.g. country_match(BR)."""
+    """Parameterized role, e.g. country_match(BR)."""
     return f"{_COUNTRY_PREFIX}{code})"
 
 
 def seed_neighbor(seed: str) -> str:
-    """§5.1/§5.2 parameterized role, e.g. seed_neighbor(seed=Daft Punk)."""
+    """Parameterized role, e.g. seed_neighbor(seed=Daft Punk)."""
     return f"{_SEED_PREFIX}{seed})"
 
 

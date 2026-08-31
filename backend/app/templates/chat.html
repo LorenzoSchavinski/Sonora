@@ -97,11 +97,10 @@
       artist.textContent = [item.artist, item.album].filter(Boolean).join(' — ');
       body.appendChild(artist);
 
-      const sources = [item.source, ...(item.alt_sources || [])].filter(Boolean);
-      if (sources.length) {
+      if (item.source) {
         const src = document.createElement('div');
         src.className = 'result-source';
-        src.textContent = sources.join(', ');
+        src.textContent = item.source;
         body.appendChild(src);
       }
 

@@ -19,7 +19,7 @@ class SeenTrack(Base):
     session_id: Mapped[str] = mapped_column(String(64))
     title: Mapped[str] = mapped_column(String(500))
     artist: Mapped[str] = mapped_column(String(500))
-    # normalize_dedup_key forms, computed at write time (spec §0 / §10).
+    # normalize_dedup_key forms, computed at write time.
     title_key: Mapped[str] = mapped_column(String(500))
     artist_key: Mapped[str] = mapped_column(String(500))
     source: Mapped[str] = mapped_column(String(30), default="playlist_import")

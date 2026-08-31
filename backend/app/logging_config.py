@@ -1,26 +1,22 @@
 """Root logging configuration.
 
-Without this, every `logger.info`/`logger.debug` call in the app falls
-through to `logging.lastResort` (WARNING, no formatting, easy to miss in a
-terminal). `configure_logging()` attaches a single formatted handler to the
-root logger so all app loggers (which propagate by default) become visible,
-without touching uvicorn's own logger configuration.
+Without it, app `logger.info`/`logger.debug` calls fall through to
+`logging.lastResort` (WARNING, unformatted) and are easy to miss.
 """
 import logging
 import os
 
 _LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 
-# The §15 per-request record (services/request_telemetry.py) writes one JSON
-# line here. A batch harness parses those lines, so they carry the message and
-# nothing else — no timestamp, no level, no logger name.
+# The per-request record writes one JSON line here; parsers need the message
+# alone, so this logger carries no timestamp, level or name.
 TELEMETRY_LOGGER = "sonora.telemetry"
 
 
 def configure_logging() -> None:
-    """Attach a formatted stream handler to the root logger at LOG_LEVEL
-    (env var, default INFO). Additive: does not touch uvicorn.access /
-    uvicorn.error, which configure themselves independently.
+    """Attach a formatted root handler at LOG_LEVEL (env var, default INFO).
+
+    Additive: uvicorn.access / uvicorn.error configure themselves.
     """
     level_name = os.environ.get("LOG_LEVEL", "INFO").upper()
     level = getattr(logging, level_name, logging.INFO)
@@ -28,8 +24,8 @@ def configure_logging() -> None:
 
     telemetry = logging.getLogger(TELEMETRY_LOGGER)
     if not telemetry.handlers:
-        # Guarded because a second call would double every JSON line, which
-        # silently doubles every count the harness aggregates.
+        # Guarded: a second call would double every JSON line, and so every
+        # count the harness aggregates.
         handler = logging.StreamHandler()
         handler.setFormatter(logging.Formatter("%(message)s"))
         telemetry.addHandler(handler)

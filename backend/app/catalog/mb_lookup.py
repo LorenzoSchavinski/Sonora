@@ -1,10 +1,5 @@
-"""MusicBrainz local Postgres lookup.
-
-Looks up (title, artist) pair against `app_search` schema in
-the self-hosted MB database. Returns curated genres, folksonomy tags, country,
-and credited instruments for the recording.
-
-Self-disables on init failure: playlist import still works without enrichment.
+"""MusicBrainz local Postgres lookup against the `app_search` schema: resolves
+artists and recordings, returns genres, tags, country and instruments.
 """
 from __future__ import annotations
 
@@ -16,33 +11,45 @@ from typing import Any
 
 import asyncpg
 
-from app.catalog.text_normalize import normalize_loose
+from app.catalog.alias_index import ArtistAliasIndex, TrackAliasIndex
+from app.catalog.text_normalize import (
+    alias_identity_enabled,
+    canonical_title,
+    mb_query_key,
+    normalize_dedup_key,
+    primary_credit,
+    track_key,
+)
 from app.config import get_settings
 
-# Strip "feat. X", "(feat. X)", "ft. X" type suffixes from titles
-_FEAT_RE = re.compile(
-    r"\s*[\(\[\-–—]?\s*(feat\.?|featuring|ft\.?|with)\s+[^\)\]]*[\)\]]?",
-    re.IGNORECASE,
+# Collaboration credits in titles: bracketed, or trailing without bare "with"
+# ("To Be With You"). Leading whitespace required, so no marker splits mid-word.
+_TITLE_CREDIT_RE = re.compile(
+    r"""(?: \s*[\(\[]\s*(?:feat\.?|featuring|ft\.?|with)\s+[^\)\]]*[\)\]]
+          | \s+(?:feat\.?|featuring|ft\.?)\s+.*$
+        )""",
+    re.IGNORECASE | re.VERBOSE,
 )
 
 
 def _clean_title(title: str) -> str:
-    """Strip feat/featuring suffix before MB lookup."""
-    return _FEAT_RE.sub("", title).strip(" -–—")
+    """Strip collaboration credits before MB lookup."""
+    cleaned = _TITLE_CREDIT_RE.sub("", title).strip(" -–—")
+    # A reducer that empties its input has failed; keep the raw title rather
+    # than hand the lookup an empty key.
+    return canonical_title(cleaned or title)
 
 
 def _primary_artist(artist: str) -> str:
-    """Take first artist when multi-credited (comma or feat)."""
-    artist = _FEAT_RE.sub("", artist).strip()
-    for sep in [",", " & ", " feat. ", " ft. ", " x "]:
-        if sep in artist:
-            return artist.split(sep)[0].strip()
-    return artist
+    """Take the lead artist from an explicit collaboration credit."""
+    reduced = primary_credit(artist).strip()
+    # Same never-empty contract as `_clean_title`.
+    return reduced or artist
 
 
 # Catalog providers join multi-artist credits with various separators
 _ARTIST_SPLIT_RE = re.compile(
-    r"\s*(?:,|;| & | feat\.? | ft\.? | featuring | with )\s*",
+    r"\s+(?:feat\.?|ft\.?|with)\s+",
     re.IGNORECASE,
 )
 
@@ -58,16 +65,8 @@ logger = logging.getLogger(__name__)
 
 
 class MusicBrainzUnavailable(Exception):
-    """MB never answered: the pool is down/disabled, or the query itself errored.
-
-    Strictly distinct from a lookup that ran and matched nothing (None / an
-    empty list). Only the canonicalization primitives — `resolve_artist`,
-    `resolve_recording`, `list_artist_recordings` — raise it, because their
-    callers turn a miss into a user-facing "we have no such artist/song" claim
-    and must not make that claim about a query that never ran. The enrichment
-    (`lookup_track`) and hint (`artist_tag_neighbors`, `artist_relationships`)
-    paths stay best-effort and keep degrading to None / [].
-    """
+    """MB never answered, as distinct from a lookup that matched nothing. Raised by
+    the canonicalization primitives only; enrichment paths stay best-effort."""
 
 
 # A pool-init failure only disables MB for this long: the backend is routinely
@@ -86,34 +85,9 @@ def _get_pool_lock() -> asyncio.Lock:
         _pool_lock = asyncio.Lock()
     return _pool_lock
 
-# genres come from `musicbrainz.genre` (controlled vocab);
-# tags are the folksonomy from `recording_tag` / `artist_tag`.
-# country + instruments come from `app_search` helper tables.
-#
-# Tag sourcing: many recordings (especially Japanese / niche metal) carry no
-# recording-level tags while the artist is richly tagged. `tag_src` unions
-# recording_tag and artist_tag association rows so a recording inherits its
-# artist's tags when its own row set is empty. array_agg(DISTINCT ...) collapses
-# overlap between the two sources. Country and instruments stay recording-bound.
-#
-# Determinism: a single (title, artist) pair can match many recordings
-# (live takes, comps, regional releases). GROUP BY includes rn.recording_id so
-# each candidate stays its own row, then ORDER BY applies the §9 canonical-row
-# rule before LIMIT 1: the most annotated row wins on the COMBINED genre + tag
-# count, recording_id breaks ties. A lexicographic (genres, tags) pair would
-# let one genre-named tag outrank ten plain tags, which inverts the rule.
-# Genres here are the subset of tags present in `musicbrainz.genre`, so a
-# genre-named tag counts on both sides — deliberate: it carries both signals,
-# and at equal tag totals the genre-bearing row should win. `annotation_count`
-# is a bare output alias (Postgres resolves those in ORDER BY) and so rides
-# along in `picked.*`; `_row_to_dict` reads by key, so it is inert downstream.
-#
-# Release year: computed in the outer SELECT, over the already-picked row.
-# Spec §9 pins canonical-row selection to metadata richness and never to the
-# earliest year, so the year must not reach the inner ORDER BY — running it
-# after LIMIT 1 makes that structurally impossible (and costs one lookup
-# instead of one per candidate row). Dates live in release_country plus
-# release_unknown_country; a release missing from both has no known date.
+# One (title, artist) pair matches many recordings, so the most annotated row wins
+# on the COMBINED genre + tag count, recording_id breaking ties. Release year is
+# computed after LIMIT 1 so it cannot reach the ORDER BY and reorder by date.
 _LOOKUP_QUERY = """
 WITH picked AS (
     SELECT
@@ -121,6 +95,7 @@ WITH picked AS (
         rn.mbid::text AS mbid,
         rn.name AS title,
         an.name AS artist,
+        an.mbid::text AS artist_id,
         array_agg(DISTINCT g.name) FILTER (WHERE g.name IS NOT NULL) AS genres,
         array_agg(DISTINCT t.name) FILTER (
             WHERE t.name IS NOT NULL
@@ -151,13 +126,16 @@ WITH picked AS (
     WHERE rn.normalized_loose = $1
       AND (
         an.normalized_loose = $2
-        OR EXISTS (
+        OR (
+          $3::boolean
+          AND EXISTS (
             SELECT 1 FROM app_search.artist_alias_norm aa
             WHERE aa.artist_id = rn.artist_id
               AND aa.normalized_loose = $2
+          )
         )
       )
-    GROUP BY rn.recording_id, rn.mbid, rn.name, an.name, ac.country_name
+    GROUP BY rn.recording_id, rn.mbid, rn.name, an.name, an.mbid, ac.country_name
     ORDER BY annotation_count DESC, rn.recording_id
     LIMIT 1
 )
@@ -180,15 +158,25 @@ FROM picked
 
 
 def pool_status() -> dict[str, Any]:
-    """Snapshot of the module-level pool state for /health — read-only, does
-    not itself trigger a connection attempt."""
-    if _disabled:
+    """Pool state for /health, without triggering a connection attempt. Reads
+    MUSICBRAINZ_ENABLED directly, before the first lookup sets `_disabled`."""
+    if _disabled or not get_settings().MUSICBRAINZ_ENABLED:
         return {"status": "disabled"}
     if _pool is not None:
         return {"status": "up", "size": _pool.get_size()}
     if _init_failed_at is not None:
         return {"status": "init_failed"}
     return {"status": "not_started"}
+
+
+async def close_pool() -> None:
+    """Close the shared MusicBrainz pool once, including repeated cleanup."""
+    global _pool
+    async with _get_pool_lock():
+        pool = _pool
+        _pool = None
+        if pool is not None:
+            await pool.close()
 
 
 async def _get_pool() -> asyncpg.Pool | None:
@@ -250,10 +238,8 @@ async def _try_all(pool: asyncpg.Pool, query: str, *params: Any) -> list[asyncpg
         return []
 
 
-# Raising counterparts of `_get_pool`/`_try`/`_try_all`, used only by the
-# canonicalization primitives. `_get_pool()` returning None covers every state
-# in which MB cannot answer — config opt-out, failed init, init cooldown — and
-# none of them says anything about the entity being looked up.
+# Raising counterparts of `_get_pool`/`_try`/`_try_all`, for the canonicalization
+# primitives: a None pool says nothing about the entity looked up.
 
 
 async def _require_pool() -> asyncpg.Pool:
@@ -280,7 +266,7 @@ async def _fetch_rows(pool: asyncpg.Pool, query: str, *params: Any) -> list[asyn
 
 
 def _row_to_dict(row: asyncpg.Record) -> dict[str, Any]:
-    return {
+    result = {
         "title": row["title"],
         "artist": row["artist"],
         "mbid": row["mbid"],
@@ -290,61 +276,56 @@ def _row_to_dict(row: asyncpg.Record) -> dict[str, Any]:
         "instruments": list(row["instruments"] or []),
         "release_year": row["release_year"],
     }
+    try:
+        result["artist_id"] = row["artist_id"]
+    except (KeyError, IndexError):
+        pass
+    return result
 
 
 async def lookup_track(title: str, artist: str) -> dict[str, Any] | None:
-    """Lookup (title, artist) in MB via loose-normalized exact match.
-
-    Returns {title, artist, mbid, genres, tags, country, instruments,
-    release_year} or None. Lists may be empty; country (a NAME, not a code)
-    and release_year may be None.
-    """
+    """Lookup (title, artist) via loose-normalized exact match, or None when nothing
+    matches. Country is a NAME, not a code. Raises when the pool cannot answer."""
     label_artist = artist or "?"
     label_title = title or "?"
     if not title or not artist:
-        print(f"[mb-lookup] miss: {label_artist} — {label_title}", flush=True)
+        logger.debug("miss: %s — %s", label_artist, label_title)
         return None
     pool = await _get_pool()
     if pool is None:
-        print(f"[mb-lookup] miss: {label_artist} — {label_title}", flush=True)
-        return None
+        raise MusicBrainzUnavailable("musicbrainz pool unavailable")
 
-    title_loose = normalize_loose(_clean_title(title))
+    title_loose = mb_query_key(_clean_title(title))
     if not title_loose:
-        print(f"[mb-lookup] miss: {label_artist} — {label_title}", flush=True)
+        logger.debug("miss: %s — %s", label_artist, label_title)
         return None
 
     candidates = _split_artists(artist) or [artist]
     for candidate in candidates:
-        artist_loose = normalize_loose(_primary_artist(candidate))
+        artist_loose = mb_query_key(_primary_artist(candidate))
         if not artist_loose:
             continue
-        row = await _try(pool, _LOOKUP_QUERY, title_loose, artist_loose)
+        row = await _fetch_row(
+            pool, _LOOKUP_QUERY, title_loose, artist_loose, alias_identity_enabled()
+        )
         if row:
             result = _row_to_dict(row)
             n_genres = len(result.get("genres") or [])
             n_tags = len(result.get("tags") or [])
             if n_genres == 0 and n_tags == 0:
-                print(f"[mb-lookup] miss: {label_artist} — {label_title}", flush=True)
+                logger.debug("miss: %s — %s", label_artist, label_title)
             else:
-                print(
-                    f"[mb-lookup] hit: {label_artist} — {label_title} (genres={n_genres}, tags={n_tags})",
-                    flush=True,
+                logger.debug(
+                    "hit: %s — %s (genres=%d, tags=%d)",
+                    label_artist, label_title, n_genres, n_tags,
                 )
             return result
-    print(f"[mb-lookup] miss: {label_artist} — {label_title}", flush=True)
+    logger.debug("miss: %s — %s", label_artist, label_title)
     return None
 
 
-# Artist-level primitives for the constraint builder (spec §5.1/§5.2/§6.2).
-# Canonical-row rule (spec §5.1/§5.2): the most annotated row wins on the
-# combined genre + tag count, id breaks ties, so repeated lookups of an
-# ambiguous name stay stable.
-#
-# Genres have two independent sources and both are needed: the curated
-# `l_*_genre` relationships, plus folksonomy tags whose name exists in
-# `musicbrainz.genre` (the split `_LOOKUP_QUERY` uses). Neither subsumes the
-# other — an entity can carry a curated genre with no matching tag row.
+# Artist-level primitives for the constraint builder. Genres need both sources,
+# since an entity can carry a curated genre with no matching tag row.
 
 
 def _merge_unique(*groups: list[str] | None) -> list[str]:
@@ -360,20 +341,9 @@ def _merge_unique(*groups: list[str] | None) -> list[str]:
     return out
 
 
-# Aliases participate in the match so "Beatles" resolves to "The Beatles".
-#
-# Ranking (spec §5.1/§9): the most-annotated row wins on the COMBINED
-# genre + tag count, artist_id breaks ties. One number, not a lexicographic
-# (genres, tags) pair — under a pair a row with one curated genre and no tags
-# would outrank a row with ten tags, which is the opposite of "most annotated".
-#
-# `annotation_count` is computed in the `scored` CTE and ordered in the outer
-# SELECT, not inline: Postgres only resolves a bare SELECT-list alias in
-# ORDER BY (the "output column name" rule), and an aggregate over the
-# candidate set cannot be reused by name inside its own SELECT list. Wrapping
-# the scoring in a CTE makes `annotation_count` a genuine output column of
-# `scored`, hence a real input column to the outer query, which resolves
-# correctly.
+# Most-annotated first on the COMBINED genre + tag count, artist_id breaking ties.
+# No LIMIT 1: the final pick lives in `_pick_artist_row`. `annotation_count` is
+# scored in a CTE because Postgres cannot ORDER BY an aggregate's own alias.
 _ARTIST_QUERY = """
 WITH candidates AS (
     SELECT artist_id, mbid, name, comment
@@ -384,6 +354,7 @@ WITH candidates AS (
     FROM app_search.artist_alias_norm aa
     JOIN app_search.artist_norm an ON an.artist_id = aa.artist_id
     WHERE aa.normalized_loose = $1
+      AND $2::boolean
 ),
 scored AS (
     SELECT
@@ -416,26 +387,75 @@ scored AS (
 SELECT artist_id, mbid, name, comment, country_code, curated_genres, tag_genres, tags
 FROM scored
 ORDER BY annotation_count DESC, artist_id
-LIMIT 1
+"""
+
+_ARTIST_IDENTITY_QUERY = """
+SELECT DISTINCT name
+FROM (
+    SELECT name
+    FROM app_search.artist_norm
+    WHERE normalized_loose = $1
+    UNION
+    SELECT an.name
+    FROM app_search.artist_alias_norm aa
+    JOIN app_search.artist_norm an ON an.artist_id = aa.artist_id
+    WHERE aa.normalized_loose = $1
+      AND $2::boolean
+) candidates
 """
 
 
-async def resolve_artist(name: str) -> dict[str, Any] | None:
-    """Canonicalize an artist name against MB.
+def _row_value(row: Any, key: str) -> Any:
+    return row[key] if not isinstance(row, dict) else row.get(key)
 
-    Returns {artist_id, mbid, name, genres, tags, country_code, comment}, or
-    None when MB simply has no such artist. `country_code` is ISO 3166-1
-    alpha-2 or None. Raises MusicBrainzUnavailable when the lookup never ran.
-    """
+
+async def _artist_identity_key(
+    pool: asyncpg.Pool, name: str, loose: str
+) -> str | None:
+    rows = await _fetch_rows(pool, _ARTIST_IDENTITY_QUERY, loose, alias_identity_enabled())
+    names = {
+        normalize_dedup_key(value)
+        for row in rows
+        if isinstance(value := _row_value(row, "name"), str) and value.strip()
+    }
+    if not names:
+        return None
+    index = ArtistAliasIndex(names, probes=[name])
+    key = index.canonical(name)
+    return key if key in index else None
+
+
+def _pick_artist_row(name: str, rows: list[Any]) -> Any | None:
+    """The canonical artist row for `name` among its loose-key homographs (LiSA /
+    LISA / Lisa). An exact spelling only ranks above the rest, never filters."""
+    for row in rows:
+        if _row_value(row, "name") == name:
+            return row
+    return rows[0] if rows else None
+
+
+async def resolve_artist(name: str) -> dict[str, Any] | None:
+    """Canonicalize an artist name against MB, or None when MB has no such artist.
+    `country_code` is ISO 3166-1 alpha-2. Raises when the lookup never ran."""
     if not name:
         return None
     pool = await _require_pool()
-    loose = normalize_loose(name)
+    loose = mb_query_key(name)
     if not loose:
         return None
-    row = await _fetch_row(pool, _ARTIST_QUERY, loose)
+    identity_key: str | None = None
+    if alias_identity_enabled():
+        identity_key = await _artist_identity_key(pool, name, loose)
+        if identity_key is None:
+            logger.debug("MB artist identity contested: %s", name)
+            return None
+    rows = await _fetch_rows(pool, _ARTIST_QUERY, loose, alias_identity_enabled())
+    row = _pick_artist_row(name, rows)
     if row is None:
         logger.debug("MB artist unresolved: %s", name)
+        return None
+    if identity_key is not None and normalize_dedup_key(row["name"]) != identity_key:
+        logger.debug("MB artist canonical row lost exact identity: %s", name)
         return None
     return {
         "artist_id": int(row["artist_id"]),
@@ -457,7 +477,7 @@ WITH seed_tags AS (
     SELECT at.tag
     FROM musicbrainz.artist_tag at
     WHERE at.artist = $1 AND at.count > 0
-    ORDER BY at.count DESC
+    ORDER BY at.count DESC, at.tag
     LIMIT $4
 )
 SELECT
@@ -481,11 +501,8 @@ async def artist_tag_neighbors(
     min_shared: int = 2,
     limit: int = 12,
 ) -> list[dict[str, Any]]:
-    """Artists sharing at least `min_shared` of the seed's top tags.
-
-    Pure stylistic similarity from the MB folksonomy — no co-listening signal.
-    Returns [{name, artist_id, overlap}], empty when MB is unavailable.
-    """
+    """Artists sharing at least `min_shared` of the seed's top tags: folksonomy
+    similarity, no co-listening signal. Empty when MB is unavailable."""
     pool = await _get_pool()
     if pool is None:
         return []
@@ -535,31 +552,16 @@ ORDER BY rn.recording_id ASC
 
 
 async def list_artist_recordings(artist_id: int) -> list[dict]:
-    """List canonical recordings for an artist in stable recording id order.
-
-    An empty list means the artist has no recordings in MB; a lookup that never
-    ran raises MusicBrainzUnavailable, because the §12 more_by dead-end cause
-    reports the empty list as "we found no recordings by this artist".
-    """
+    """Canonical recordings for an artist in stable recording id order; empty means
+    MB holds none. A lookup that never ran raises, since more_by reports the empty."""
     pool = await _require_pool()
     rows = await _fetch_rows(pool, _ARTIST_RECORDINGS_QUERY, artist_id)
-    return [
-        {
-            "recording_id": int(row["recording_id"]),
-            "mbid": row["mbid"],
-            "title": row["title"],
-            "artist_name": row["artist_name"],
-        }
-        for row in rows
-    ]
+    return [dict(row) for row in rows]
 
 
-# Artist is optional (title-only seeds); when given it matches the credited
-# artist name or any of its aliases, same pattern as `_LOOKUP_QUERY`.
-# Tags stay recording-bound here — artist tags would blur the song's own style.
-# Same CTE-wrapped combined-count ranking as `_ARTIST_QUERY`, same reasons:
-# most-annotated row wins on genres + tags together, recording_id breaks ties,
-# and the alias only resolves in ORDER BY once it is a real output column.
+# Artist is optional (title-only seeds); when given it matches the credited name
+# or any alias. Tags stay recording-bound — artist tags would blur the song's own
+# style. Same CTE-wrapped combined-count ranking as `_ARTIST_QUERY`.
 _RECORDING_QUERY = """
 WITH scored AS (
     SELECT
@@ -589,10 +591,13 @@ WITH scored AS (
       AND (
         $2::text IS NULL
         OR an.normalized_loose = $2
-        OR EXISTS (
+        OR (
+          $3::boolean
+          AND EXISTS (
             SELECT 1 FROM app_search.artist_alias_norm aa
             WHERE aa.artist_id = rn.artist_id
               AND aa.normalized_loose = $2
+          )
         )
       )
     GROUP BY rn.recording_id, rn.mbid, rn.name, an.name, rn.artist_id
@@ -603,25 +608,101 @@ ORDER BY annotation_count DESC, recording_id
 LIMIT 1
 """
 
+_RECORDING_IDENTITY_QUERY = """
+SELECT DISTINCT rn.name AS title, an.name AS artist_name
+FROM app_search.recording_norm rn
+JOIN app_search.artist_norm an ON an.artist_id = rn.artist_id
+WHERE rn.normalized_loose = $1
+  AND (
+    $2::text IS NULL
+    OR an.normalized_loose = $2
+    OR (
+      $3::boolean
+      AND EXISTS (
+        SELECT 1 FROM app_search.artist_alias_norm aa
+        WHERE aa.artist_id = rn.artist_id
+          AND aa.normalized_loose = $2
+      )
+    )
+  )
+"""
+
+
+def _recording_identity_key(
+    title: str, artist: str | None, rows: list[asyncpg.Record]
+) -> tuple[str, str] | str | None:
+    if artist:
+        candidates = {
+            track_key(row["artist_name"], row["title"])
+            for row in rows
+            if isinstance(row["artist_name"], str)
+            and row["artist_name"].strip()
+            and isinstance(row["title"], str)
+            and row["title"].strip()
+        }
+        if not candidates:
+            return None
+        requested = track_key(_primary_artist(artist), title)
+        index = TrackAliasIndex(candidates, probes=[requested])
+        key = index.canonical(requested)
+        return key if key in index else None
+
+    titles = {
+        normalize_dedup_key(canonical_title(row["title"]))
+        for row in rows
+        if isinstance(row["title"], str) and row["title"].strip()
+    }
+    if not titles:
+        return None
+    index = ArtistAliasIndex(titles, probes=[normalize_dedup_key(canonical_title(title))])
+    key = index.canonical(normalize_dedup_key(canonical_title(title)))
+    return key if key in index else None
+
 
 async def resolve_recording(title: str, artist: str | None = None) -> dict[str, Any] | None:
-    """Canonicalize a song seed against MB.
-
-    Returns {recording_id, mbid, title, artist_name, artist_id, genres, tags},
-    or None when MB simply has no such recording. Raises
-    MusicBrainzUnavailable when the lookup never ran.
-    """
+    """Canonicalize a song seed against MB, or None when MB has no such recording.
+    Raises MusicBrainzUnavailable when the lookup never ran."""
     if not title:
         return None
     pool = await _require_pool()
-    title_loose = normalize_loose(_clean_title(title))
+    title_loose = mb_query_key(_clean_title(title))
     if not title_loose:
         return None
-    artist_loose = normalize_loose(_primary_artist(artist)) if artist else None
-    row = await _fetch_row(pool, _RECORDING_QUERY, title_loose, artist_loose or None)
+    if artist:
+        # A reduction that empties the artist must not reach the query as NULL:
+        # _RECORDING_QUERY reads NULL as a title-only seed and drops the constraint.
+        artist_loose = mb_query_key(_primary_artist(artist)) or mb_query_key(artist)
+    else:
+        artist_loose = None
+    identity_key: tuple[str, str] | str | None = None
+    if alias_identity_enabled():
+        identity_rows = await _fetch_rows(
+            pool,
+            _RECORDING_IDENTITY_QUERY,
+            title_loose,
+            artist_loose,
+            alias_identity_enabled(),
+        )
+        identity_key = _recording_identity_key(title, artist, identity_rows)
+        if identity_key is None:
+            logger.debug("MB recording identity contested: %s — %s", artist or "?", title)
+            return None
+    row = await _fetch_row(
+        pool, _RECORDING_QUERY, title_loose, artist_loose, alias_identity_enabled()
+    )
     if row is None:
         logger.debug("MB recording unresolved: %s — %s", artist or "?", title)
         return None
+    if isinstance(identity_key, tuple):
+        selected_key = track_key(row["artist_name"], row["title"])
+        if selected_key != identity_key:
+            logger.debug("MB recording canonical row lost exact identity: %s", title)
+            return None
+    elif identity_key is not None:
+        selected_title = normalize_dedup_key(canonical_title(row["title"]))
+        if selected_title != identity_key:
+            logger.debug("MB title-only row lost exact identity: %s", title)
+            return None
     return {
         "recording_id": int(row["recording_id"]),
         "mbid": row["mbid"],

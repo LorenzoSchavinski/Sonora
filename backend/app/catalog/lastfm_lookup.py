@@ -1,10 +1,5 @@
-"""Last.fm client.
-
-Two contracts over one endpoint: `_require_call` classifies the outcome for the
-paths whose emptiness becomes a claim about the music, `_call` /
-`_call_and_parse` fold everything unusable into an empty answer for the
-best-effort ones. Tag lookup tries `track.getTopTags` first and falls back to
-`artist.getTopTags`.
+"""Last.fm client, two contracts over one endpoint: `_require_call` preserves typed
+failures, while `_call` / `_call_and_parse` fold the unusable into an empty answer.
 """
 from __future__ import annotations
 
@@ -22,16 +17,14 @@ logger = logging.getLogger(__name__)
 API_BASE = "https://ws.audioscrobbler.com/2.0/"
 _TIMEOUT = 3.0
 _TOP_TAG_LIMIT = 5
-# Last.fm's `count` field is a popularity weight (0-100). Filtering by a small
-# floor drops noise tags without losinglegitimate genre tags.
+# Last.fm's `count` is a popularity weight (0-100); a small floor drops noise
+# tags without losing legitimate genre tags.
 _MIN_TAG_COUNT = 5
 _BIO_MAX_CHARS = 400
 # Every bio summary ends with a `<a href="...">Read more on Last.fm</a>` link.
 _BIO_LINK_RE = re.compile(r"\s*<a\s+href=.*?</a>\.?\s*$", re.IGNORECASE | re.DOTALL)
-# Last.fm reports an artist or track it does not hold as HTTP 200 with this code
-# in the body — an answer ABOUT THE MUSIC, not a failure of the request. Every
-# other code is the request failing (10 = invalid key, which also arrives as a
-# 403; 29 = rate limit), as is any non-2xx status.
+# Last.fm reports an artist or track it does not hold as HTTP 200 with this code,
+# an answer ABOUT THE MUSIC. Every other code is the request failing.
 _ERROR_NOT_FOUND = 6
 
 _client: httpx.AsyncClient | None = None
@@ -40,38 +33,21 @@ _Parsed = TypeVar("_Parsed")
 
 
 class LastfmUnavailable(Exception):
-    """Last.fm never answered usably: a transport failure, a non-2xx status, a
-    payload that is not an object, a body whose shape violates the documented
-    envelope, or an API error other than "not found".
+    """Last.fm never answered usably: transport failure, non-2xx status, unreadable
+    payload, or an API error other than "not found"."""
 
-    Strictly distinct from a call that ran and found nothing — an artist or
-    track Last.fm does not hold comes back as `_ERROR_NOT_FOUND` on a healthy
-    200, which is an answer and reads downstream as an empty one. Only the paths
-    whose empty answer becomes a claim about the MUSIC raise this —
-    `track_top_tags` (the §5.2 seed rescue) and `artist_top_tracks` (the more_by
-    discography fallback) — because their callers turn emptiness into "we hold
-    no such song / no such artist" and must not say that about a call that never
-    ran. An unconfigured Last.fm raises it too, but never reaches those callers:
-    they gate on `is_enabled()` first, because a source nobody switched on has
-    not failed. Enrichment, artist tags and bios stay best-effort and keep
-    degrading to [] / None. Same split as MusicBrainzUnavailable in mb_lookup.
 
-    Raised from two places, for one reason: `_require_call` when the envelope
-    never arrived, and `_entries` when the envelope arrived with a member of the
-    wrong type. Both are payloads we cannot read an answer out of, and neither
-    is evidence that Last.fm holds nothing.
-    """
+class LastfmTransportError(LastfmUnavailable):
+    """Last.fm could not complete the request."""
+
+
+class LastfmMalformedPayload(LastfmUnavailable):
+    """Last.fm answered, but its payload violated the endpoint contract."""
 
 
 def is_enabled() -> bool:
-    """Whether Last.fm is configured at all (same house pattern as
-    discogs_lookup.is_enabled).
-
-    The callers whose empty answer becomes a claim check this and skip the
-    source entirely: an optional integration that was never switched on is not
-    an outage, and reporting it as one would put a technical apology and a
-    "try again" in front of a listener over a key that is never coming.
-    """
+    """Whether Last.fm is configured at all; callers whose empty answer becomes a
+    claim check it, since an integration nobody switched on is not an outage."""
     return bool(get_settings().LASTFM_API_KEY.strip())
 
 
@@ -83,51 +59,50 @@ def _get_client() -> httpx.AsyncClient:
 
 
 async def _require_call(method: str, **params) -> dict:
-    """Single GET against the Last.fm endpoint, for the paths that may not
-    confuse a miss with a failure.
-
-    Returns the parsed payload, empty for `_ERROR_NOT_FOUND` — Last.fm saying it
-    holds no such artist or track, which the parsers below read as no tags / no
-    tracks. Raises LastfmUnavailable for everything that is not an answer about
-    the music: no API key, a transport failure, a non-2xx status, a payload that
-    is not an object, and every other API error code.
-    """
+    """Single GET, for the paths that may not confuse a miss with a failure: empty
+    for `_ERROR_NOT_FOUND`, raising for anything not an answer about the music."""
     api_key = get_settings().LASTFM_API_KEY.strip()
     if not api_key:
-        # Deliberately unlogged: a deployment that never configured Last.fm
-        # would emit this per track. `is_enabled` is how callers stay off this
-        # path rather than absorbing it.
+        # Unlogged: a deployment without Last.fm would emit this per track.
         raise LastfmUnavailable(f"lastfm {method} has no api key")
     params.update({"method": method, "api_key": api_key, "format": "json"})
     try:
         r = await _get_client().get(API_BASE, params=params)
         r.raise_for_status()
+    except LastfmUnavailable:
+        raise
+    except Exception as exc:
+        # log the failure class + status, never the URL: the query string carries the api key
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        logger.warning(
+            "Last.fm %s failed: %s (status=%s)", method, type(exc).__name__, status
+        )
+        raise LastfmTransportError(f"lastfm {method} did not answer") from exc
+    try:
         data = r.json()
     except Exception as exc:
-        # log endpoint name not full URL: query string carries the api key
-        logger.warning("Last.fm %s failed: %s", method, exc)
-        raise LastfmUnavailable(f"lastfm {method} did not answer") from exc
+        logger.warning("Last.fm %s answered with invalid JSON", method)
+        raise LastfmMalformedPayload(f"lastfm {method} answered unreadably") from exc
     if not isinstance(data, dict):
         logger.warning(
             "Last.fm %s answered with a %s, not an object", method, type(data).__name__
         )
-        raise LastfmUnavailable(f"lastfm {method} answered unreadably")
+        raise LastfmMalformedPayload(f"lastfm {method} answered unreadably")
     if "error" not in data:
         return data
     error = data.get("error")
+    if not isinstance(error, int) or isinstance(error, bool):
+        raise LastfmMalformedPayload(f"lastfm {method} returned a malformed error")
     if error == _ERROR_NOT_FOUND:
-        print(f"[lastfm-lookup] not found for {method}: {data.get('message')}", flush=True)
+        logger.debug("not found for %s: %s", method, data.get("message"))
         return {}
-    print(f"[lastfm-lookup] api error for {method}: {error} {data.get('message')}", flush=True)
-    raise LastfmUnavailable(f"lastfm {method} returned error {error}")
+    logger.warning("api error for %s: %s %s", method, error, data.get("message"))
+    raise LastfmTransportError(f"lastfm {method} returned error {error}")
 
 
 async def _call(method: str, **params) -> dict | None:
-    """`_require_call` for the best-effort paths that read the payload
-    themselves, which have no use for the distinction: an outage and an answer
-    holding nothing are both None here, and whatever went wrong is already
-    logged where it happened. Paths that read it through `_entries` want
-    `_call_and_parse`, which folds the shape too."""
+    """`_require_call` for best-effort paths that read the payload themselves: an
+    outage and an answer holding nothing are both None."""
     try:
         return await _require_call(method, **params)
     except LastfmUnavailable:
@@ -137,15 +112,8 @@ async def _call(method: str, **params) -> dict | None:
 async def _call_and_parse(
     parse: Callable[[dict], _Parsed], method: str, **params
 ) -> _Parsed:
-    """`_call` for the best-effort paths whose PARSING can reject the payload
-    too.
-
-    `_entries` raises on a shape violation exactly as `_require_call` raises on
-    an unreadable envelope, so folding only the call would let the shape escape
-    to callers that promise to degrade quietly. Both halves come back as
-    whatever the parser makes of an empty payload — [] for both parsers here —
-    because nothing on these paths becomes a claim about the music.
-    """
+    """`_call` for the best-effort paths whose PARSING can also reject a payload;
+    both halves come back as whatever the parser makes of an empty payload."""
     try:
         return parse(await _require_call(method, **params))
     except LastfmUnavailable:
@@ -158,49 +126,52 @@ def _text(value: Any) -> str:
 
 
 def _entries(data: dict, container: str, key: str) -> list[dict]:
-    """The entry objects under `data[container][key]`, whatever shape came back.
-
-    Last.fm collapses a single result to a bare object, so one entry arrives
-    unwrapped. A missing container or a missing key is an answer holding
-    nothing — the shape is intact, there is simply no entry in it. A container
-    or a value of the WRONG TYPE is not an answer at all, and is classified like
-    the unreadable envelope in `_require_call`: logged and raised. Returning []
-    for it put "Last.fm holds no tracks for this artist" in front of the
-    listener on the strength of a body we could not read, which is the one thing
-    the claim paths may never say.
-
-    The best-effort callers never see the exception — `_call_and_parse` folds it
-    back into the empty answer they expect.
-    """
-    container_value = data.get(container)
-    if container_value is None:
+    """The entry objects under `data[container][key]`. A missing container or key is
+    an answer holding nothing; one of the WRONG TYPE is no answer at all and raises."""
+    if not isinstance(data, dict):
+        raise LastfmMalformedPayload("lastfm response was not an object")
+    if container not in data:
         return []
+    container_value = data[container]
     if not isinstance(container_value, dict):
         logger.warning("Last.fm %s was not an object: %r", container, container_value)
-        raise LastfmUnavailable(f"lastfm {container} answered unreadably")
-    items = container_value.get(key)
-    if items is None:
+        raise LastfmMalformedPayload(f"lastfm {container} answered unreadably")
+    if key not in container_value:
         return []
+    items = container_value.get(key)
     if isinstance(items, dict):  # a lone result comes back unwrapped
         items = [items]
     if not isinstance(items, list):
         logger.warning("Last.fm %s.%s was not a list: %r", container, key, items)
-        raise LastfmUnavailable(f"lastfm {container}.{key} answered unreadably")
-    return [item for item in items if isinstance(item, dict)]
+        raise LastfmMalformedPayload(f"lastfm {container}.{key} answered unreadably")
+    if any(not isinstance(item, dict) for item in items):
+        raise LastfmMalformedPayload(f"lastfm {container}.{key} contained a non-object")
+    return items
 
 
 def _parse_tags(data: dict) -> list[str]:
-    """Pull top tag names from a getTopTags response, count-filtered. The empty
-    payload — what `_require_call` returns for "no such artist / track", and what
-    `_call_and_parse` folds a failure into — has no tags in it."""
+    """Top tag names from a getTopTags response, count-filtered. The empty payload
+    ("no such artist", or a folded failure) has no tags in it."""
+    if not isinstance(data, dict):
+        raise LastfmMalformedPayload("lastfm response was not an object")
     if not data:
         return []
     out: list[str] = []
     for item in _entries(data, "toptags", "tag"):
+        if "name" not in item or not isinstance(item["name"], str):
+            raise LastfmMalformedPayload("lastfm tag name was invalid")
+        raw_count = item.get("count")
+        if (
+            "count" not in item
+            or raw_count is None
+            or isinstance(raw_count, bool)
+            or not isinstance(raw_count, (int, str))
+        ):
+            raise LastfmMalformedPayload("lastfm tag count was invalid")
         try:
-            count = int(item.get("count", 0) or 0)
+            count = int(raw_count)
         except (TypeError, ValueError):
-            count = 0
+            raise LastfmMalformedPayload("lastfm tag count was invalid")
         name = _text(item.get("name")).lower()
         if name and count >= _MIN_TAG_COUNT:
             out.append(name)
@@ -214,42 +185,28 @@ async def lookup_track(title: str, artist: str) -> dict[str, Any] | None:
     label_artist = artist or "?"
     label_title = title or "?"
     if not title or not artist:
-        print(f"[lastfm-lookup] miss: {label_artist} — {label_title}", flush=True)
+        logger.debug("miss: %s — %s", label_artist, label_title)
         return None
     if not is_enabled():
-        print(f"[lastfm-lookup] miss: {label_artist} — {label_title}", flush=True)
+        logger.debug("miss: %s — %s", label_artist, label_title)
         return None
-    tags = await _call_and_parse(
-        _parse_tags, "track.gettoptags", artist=artist, track=title, autocorrect=1
+    tags = _parse_tags(
+        await _require_call("track.gettoptags", artist=artist, track=title, autocorrect=1)
     )
     if not tags:
-        tags = await _call_and_parse(
-            _parse_tags, "artist.gettoptags", artist=artist, autocorrect=1
+        tags = _parse_tags(
+            await _require_call("artist.gettoptags", artist=artist, autocorrect=1)
         )
     if not tags:
-        print(f"[lastfm-lookup] miss: {label_artist} — {label_title}", flush=True)
+        logger.debug("miss: %s — %s", label_artist, label_title)
         return None
-    print(
-        f"[lastfm-lookup] hit: {label_artist} — {label_title} (tags={len(tags)})",
-        flush=True,
-    )
+    logger.debug("hit: %s — %s (tags=%d)", label_artist, label_title, len(tags))
     return {"title": title, "artist": artist, "tags": tags}
 
 
 async def track_top_tags(title: str, artist: str) -> list[str]:
-    """Top tags for a track, count-filtered and capped. Empty when Last.fm
-    answered and holds no tags for it — including its "no such track" answer
-    (`_ERROR_NOT_FOUND`); raises LastfmUnavailable when Last.fm never answered
-    readably, because the §5.2 seed rescue reads emptiness as "no such recording
-    anywhere".
-
-    Callers gate on `is_enabled()`: an unconfigured Last.fm raises here like any
-    other non-answer, and a source nobody switched on must not reach the
-    listener as an outage.
-
-    Track-only by design (spec §5.2): the caller combines these with MB
-    recording tags, so an artist-tag fallback here would blur the song.
-    """
+    """Top tags for a track, count-filtered and capped; raises when Last.fm never
+    answered readably. Track-only: an artist-tag fallback would blur the song."""
     if not title or not artist:
         return []
     return _parse_tags(
@@ -267,24 +224,8 @@ async def artist_top_tags(artist: str) -> list[str]:
 
 
 async def artist_top_tracks(artist: str, limit: int) -> list[tuple[str, str]]:
-    """The artist's most-scrobbled tracks as (credit, title) pairs. Empty when
-    Last.fm answered and holds nothing for the name — including its "no such
-    artist" answer (`_ERROR_NOT_FOUND`); raises LastfmUnavailable when Last.fm
-    never answered readably, because the more_by discography fallback reports an
-    empty window as a fact about the artist's catalog (§12).
-
-    Callers gate on `is_enabled()`: an unconfigured Last.fm raises here like any
-    other non-answer, and a source nobody switched on must not reach the
-    listener as an outage.
-
-    The credit is Last.fm's own spelling rather than the queried one: it is what
-    the catalog verifier will search with downstream, and `autocorrect` means
-    the two need not agree.
-
-    Ordered by play count, because that is the only order the endpoint has.
-    Callers turning this into recommendations must not let that order through
-    (see services/artist_discography.py).
-    """
+    """The artist's most-scrobbled tracks as (credit, title) pairs, in Last.fm's own
+    spelling. Ordered by play count, the only order the endpoint has."""
     if not artist or limit <= 0:
         return []
     data = await _require_call(
@@ -293,6 +234,21 @@ async def artist_top_tracks(artist: str, limit: int) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     for item in _entries(data, "toptracks", "track"):
         credit_of = item.get("artist")
+        if "artist" in item and credit_of is not None and not isinstance(credit_of, dict):
+            raise LastfmMalformedPayload("lastfm track credit was not an object")
+        if (
+            isinstance(credit_of, dict)
+            and "name" in credit_of
+            and credit_of["name"] is not None
+            and not isinstance(credit_of["name"], str)
+        ):
+            raise LastfmMalformedPayload("lastfm track credit name was invalid")
+        if (
+            "name" in item
+            and item["name"] is not None
+            and not isinstance(item["name"], str)
+        ):
+            raise LastfmMalformedPayload("lastfm track name was invalid")
         credit = _text(credit_of.get("name")) if isinstance(credit_of, dict) else ""
         title = _text(item.get("name"))
         if credit and title:
@@ -320,8 +276,27 @@ async def artist_bio(artist: str) -> str | None:
     if not artist:
         return None
     data = await _call("artist.getinfo", artist=artist, autocorrect=1)
-    bio = ((data or {}).get("artist") or {}).get("bio") or {}
-    text = _BIO_LINK_RE.sub("", bio.get("summary") or "").strip()
+    if not isinstance(data, dict):
+        return None
+    artist_data = (data or {}).get("artist")
+    if artist_data is None:
+        return None
+    if not isinstance(artist_data, dict):
+        logger.warning("Last.fm artist bio answered with a non-object artist")
+        return None
+    bio = artist_data.get("bio")
+    if bio is None:
+        return None
+    if not isinstance(bio, dict):
+        logger.warning("Last.fm artist bio answered with a non-object bio")
+        return None
+    summary = bio.get("summary")
+    if summary is None:
+        return None
+    if not isinstance(summary, str):
+        logger.warning("Last.fm artist bio summary was not text")
+        return None
+    text = _BIO_LINK_RE.sub("", summary).strip()
     if not text:
         logger.debug("Last.fm bio missing for %s", artist)
         return None

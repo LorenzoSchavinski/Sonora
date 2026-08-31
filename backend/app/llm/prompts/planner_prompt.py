@@ -1,11 +1,9 @@
+import re
+
 from app.llm.base import LLMMessage
 
-# v2 planner (spec §3): one LLM call routes the request — an action plus the
-# nine intent flags. Downstream stages (constraint builder, proposer, ranker)
-# consume the flags; the planner never picks tracks.
-#
-# Call with temperature 0.1 (spec §3): intent extraction must be
-# near-deterministic; creativity here only produces phantom flags.
+# One LLM call routes the request: an action plus the intent flags downstream
+# stages consume, at temperature 0.1. The planner never picks tracks.
 
 PLANNER_SYSTEM_PROMPT = """You are the planner of a music recommendation workflow.
 Read the user's message (with the recent conversation and profile summary) and
@@ -23,7 +21,7 @@ HARD RULES:
 
 ACTIONS:
 - "recommend": the user wants music. Fill flags from the rules below.
-- "ask_followup": ONLY for a genuinely contradictory or unresolvable request (e.g. asking for and excluding the same thing). Put one clarification question in followup_question, in the user's language.
+- "ask_followup": ONLY for an explicit contradiction or an intent that remains genuinely unresolvable after the backend contract. A named artist or song that the catalog cannot resolve is NOT an unresolvable request: keep action="recommend", preserve the bare reference in its flag, and let the later responder acknowledge it honestly. Put one clarification question in followup_question only when the intent itself cannot be acted on.
 - "update_profile": the user states a DURABLE taste change to remember ("pode salvar que eu odeio pagode", "I'm into jazz now, remember that"). Put what they expressed in feedback_summary, in the user's language. A one-off constraint for this request ("sem pagode hoje") is NOT a profile update — it is an exclude flag on a recommend action.
 - "chitchat": greeting, thanks, or off-topic talk with no music request.
 
@@ -83,22 +81,35 @@ SCHEMA (every field ALWAYS present, including flags on every action):
 }"""
 
 
+# The system rules reason in the <user_message>/<recent_conversation> tag
+# names, so listener-supplied text must not be able to forge them.
+_TAG_FORGERY = re.compile(r"</?[A-Za-z_][A-Za-z0-9_-]*>")
+
+
+def _defuse(text: str) -> str:
+    """Drop angle-bracket tags from listener text before it enters a delimited
+    block: a forged closing tag would recast injected text as structure."""
+    return _TAG_FORGERY.sub("", text)
+
+
 def build_planner_prompt(
     user_message: str,
     recent_messages: list[tuple[str, str]],
     profile_summary: str,
 ) -> list[LLMMessage]:
     """Planner messages. `recent_messages` is (role, content) pairs, oldest
-    first — the spec §3 context window so "more like that" can resolve."""
+    first — the context window that lets "more like that" resolve."""
     parts: list[str] = []
     if profile_summary.strip():
-        parts.append(f"<profile_summary>\n{profile_summary.strip()}\n</profile_summary>")
+        parts.append(
+            f"<profile_summary>\n{_defuse(profile_summary.strip())}\n</profile_summary>"
+        )
     transcript = "\n".join(
-        f"{role}: {content}" for role, content in recent_messages if content
+        f"{role}: {_defuse(content)}" for role, content in recent_messages if content
     )
     if transcript:
         parts.append(f"<recent_conversation>\n{transcript}\n</recent_conversation>")
-    parts.append(f"<user_message>\n{user_message}\n</user_message>")
+    parts.append(f"<user_message>\n{_defuse(user_message)}\n</user_message>")
     parts.append("Extract the action and flags. Respond with JSON matching the schema.")
     return [
         LLMMessage(role="system", content=PLANNER_SYSTEM_PROMPT),

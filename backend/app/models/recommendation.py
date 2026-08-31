@@ -20,7 +20,7 @@ class Recommendation(Base):
     source_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     title: Mapped[str] = mapped_column(String(500))
     artist: Mapped[str] = mapped_column(String(500))
-    # normalize_dedup_key forms, computed at write time (spec §0 / §10).
+    # normalize_dedup_key forms, computed at write time.
     title_key: Mapped[str] = mapped_column(String(500))
     artist_key: Mapped[str] = mapped_column(String(500))
     album: Mapped[str | None] = mapped_column(String(500), nullable=True)

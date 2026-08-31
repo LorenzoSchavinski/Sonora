@@ -1,10 +1,6 @@
-"""Intent-sensitive ranker (spec §11): closed-form scoring of gated candidates.
-
-score = W_GENRE·genre + W_RECENCY·recency + W_LOCALE·locale + W_CORE·core
-        − W_EXPOSURE·exposure + penalties
-
-Weights are absolute and never renormalized. Legacy `ranker.py` still serves
-the pre-v2 path; nothing is shared between them.
+"""Intent-sensitive closed-form scoring of gated candidates: genre, recency,
+locale and core terms minus exposure and penalties, under absolute weights
+that are never renormalized.
 """
 from __future__ import annotations
 
@@ -19,20 +15,20 @@ from app.services.constraints.model import RankerContext, RankerDirectives, Reso
 from app.services.fuzzy_genre import stem_jaccard, tokens_of
 from app.services.gates import genre_vector
 
-# §11 weights. [all TUNE]
+# [all TUNE]
 W_GENRE = 0.55
 W_RECENCY = 0.10
 W_LOCALE = 0.10
 W_CORE = 0.10
 W_EXPOSURE = 0.15
-# Ranked slice handed to the responder (§11, §12). [TUNE]
+# Ranked slice handed to the responder. [TUNE]
 K_POOL = 15
 
 # Recency ramp: full up to _RECENT_YEARS, zero from _OLD_YEARS on. [TUNE]
 _RECENT_YEARS = 5
 _OLD_YEARS = 30
-# Exposure normalizers: 10 recommendations of an artist, 25 of a genre, both
-# within the 90-day window, saturate the term. [TUNE]
+# Recommendation counts within the exposure window that saturate the term.
+# [TUNE]
 _ARTIST_EXPOSURE_SCALE = 10
 _GENRE_EXPOSURE_SCALE = 25
 _FRESH_BONUS = 0.10
@@ -54,23 +50,11 @@ def rank(
 ) -> list[CandidateTrack]:
     """Score, order and diversity-cap. Scores and bands are stamped on the
     candidates; the caller slices K_POOL off the returned list."""
-    # The profile lookups ride on the same population rule as the diversity
-    # index below, so the history snapshot is bound to this batch first: a
-    # romanization two credits share names neither of them, and neither takes
-    # the core bonus or the exposure penalty (see constraints/model.py).
+    # Bind the history snapshot to this batch so profile lookups use the same
+    # artist-identity rule as the diversity index below.
     context = context.for_batch(candidates)
-    # One index for the whole batch: it folds every spelling of an artist onto
-    # the first key seen, which both exempts the §5.3 focus artist when the
-    # catalog credits it romanized and keeps two spellings of the same artist
-    # on a single diversity counter instead of two.
-    #
-    # The whole artist population is registered before the first fold, exactly
-    # as the batch dedup does (see app/services/dedup.py): the index widens
-    # identity only when a romanization names one other key, so it has to see
-    # every spelling to know that. Registering as we counted would hide the
-    # crowd from it — a Latin spelling seen first would be the only key on file,
-    # and two unrelated native artists that merely read alike would each fold
-    # onto it, corrupting both the diversity counts and the focus exemption.
+    # One batch-wide index folds every artist spelling onto one key, registering
+    # the whole population first so look-alike natives still contest a widening.
     focus_key: str | None = (
         None if focus_artist is None else normalize_dedup_key(focus_artist.name)
     )
@@ -84,7 +68,7 @@ def rank(
         candidate.rank_score = score
         candidate.score_band = _band(score)
         scored.append((
-            # §11 total order: score desc, exposure asc, strict before top-up,
+            # Total order: score desc, exposure asc, strict before top-up,
             # dedup key asc — reproducible for identical inputs.
             -score,
             exposure,
@@ -99,18 +83,14 @@ def rank(
     per_artist: Counter[str] = Counter()
     for *_, candidate in scored:
         key = normalize_dedup_key(candidate.artist)
-        # Every key is indexed, so `canonical` would only hand back the key
-        # itself; the fold has to ask for the other-script spelling directly and
-        # join it when that spelling is one this pass already committed to — the
-        # focus artist, or an artist already on a counter. `peer` is None as soon
-        # as the romanization is shared by more than one other key, which is what
-        # keeps two natives reading alike on two counters.
+        # `canonical` would hand back the key itself, so ask for the other-script
+        # spelling and join it only when this pass already committed to it.
         peer = artist_keys.peer(key)
         artist_key = (
             peer if peer is not None and (peer == focus_key or peer in per_artist) else key
         )
-        # §11 diversity: overflow moves to the tail, never dropped; the
-        # more_by_artist focus is exempt (§5.3).
+        # Diversity overflow moves to the tail, never dropped; the
+        # more_by_artist focus is exempt.
         if artist_key != focus_key and per_artist[artist_key] >= _DIVERSITY_CAP:
             tail.append(candidate)
             continue
@@ -136,8 +116,8 @@ def _score(
     exposure = _exposure(candidate, vector, context)
     core = 1.0 if context.is_core_artist(candidate.artist) else 0.0
     locale = 1.0 if (candidate.country or "").upper() in directives.target_countries else 0.0
-    # §5.9: fresh doubles the exposure weight and rewards untouched corners of
-    # the profile; the builder already checked that exposure data exists.
+    # Fresh doubles the exposure weight and rewards untouched corners of the
+    # profile; the builder already checked that exposure data exists.
     exposure_weight = W_EXPOSURE * 2 if directives.fresh else W_EXPOSURE
 
     score = (
@@ -150,29 +130,27 @@ def _score(
     if directives.fresh and _unexposed_profile_match(vector, context):
         score += _FRESH_BONUS
     score -= _penalties(candidate, vector, directives)
-    # Collapses float-representation noise (~1e-16) only, so a mathematically-
-    # exact band threshold value bands correctly; genuine sub-nanoscale score
-    # differences are preserved for §11's exact thresholds.
+    # Collapses float noise (~1e-16) only, so a score mathematically equal to a
+    # band threshold bands correctly.
     return max(-1.0, min(1.0, round(score, 12))), exposure
 
 
-def _best_match(vector: list[str], targets: list[str]) -> tuple[str | None, float]:
-    """Strongest (genre, target) pair by stem-Jaccard — §11's pairwise max.
-
-    Pairwise rather than over the flattened vector: flattening dilutes an exact
-    hit toward 1/n, which would punish precisely the candidates the gates
-    marked `explicit_genre_match`.
-    """
+def _best_match(
+    vector: list[str], targets: list[str]
+) -> tuple[str | None, str | None, float]:
+    """Strongest (genre, target) pair by stem-Jaccard, pairwise rather than over
+    the flattened vector, which would dilute an exact hit toward 1/n."""
     vector_tokens = [tokens_of(genre) for genre in vector]
+    best_genre: str | None = None
     best_target: str | None = None
     best_score = 0.0
     for target in targets:
         target_tokens = tokens_of(target)
-        for genre_tokens in vector_tokens:
+        for genre, genre_tokens in zip(vector, vector_tokens):
             score = stem_jaccard(genre_tokens, target_tokens)
             if score > best_score:
-                best_target, best_score = target, score
-    return best_target, best_score
+                best_genre, best_target, best_score = genre, target, score
+    return best_genre, best_target, best_score
 
 
 def _genre_term(
@@ -182,20 +160,19 @@ def _genre_term(
     context: RankerContext,
 ) -> float:
     if not vector:
-        # §11 unknown-genre default, ahead of the novelty modifiers: an
-        # unverifiable track is no evidence of profile membership, so there is
-        # nothing for the inversion to invert (profile overlap is 0 regardless).
+        # Unknown-genre default, ahead of the novelty modifiers: profile
+        # overlap is 0 either way, so there is nothing to invert.
         if not context.genres_wanted_active:
             return 0.5
         if UNVERIFIED_GENRE not in candidate.roles:
             candidate.roles.append(UNVERIFIED_GENRE)
         return 0.0
 
-    _, profile_overlap = _best_match(vector, context.profile_genres)
-    _, target_score = _best_match(vector, directives.target_genres)
+    _, _, profile_overlap = _best_match(vector, context.profile_genres)
+    _, _, target_score = _best_match(vector, directives.target_genres)
     if not context.genres_wanted_active:
-        # §11: without explicit genre intent, novelty inverts the profile
-        # overlap outright — seed-derived targets do not survive the inversion.
+        # Without explicit genre intent, novelty inverts the profile overlap
+        # outright; seed-derived targets do not survive it.
         if directives.novelty:
             return -profile_overlap
         # Seed-derived targets score plainly; no targets at all falls back to
@@ -203,9 +180,9 @@ def _genre_term(
         return target_score if directives.target_genres else profile_overlap
 
     if directives.exclusive_genres:
-        # §5.6 exclusive: targets only, so novelty shows up in core/proposer.
+        # Exclusive: targets only, so novelty shows up in core/proposer.
         return target_score
-    # §5.6 non-exclusive blend, with the profile component negated by novelty.
+    # Non-exclusive blend, profile component negated by novelty.
     return 0.7 * target_score + (-0.3 if directives.novelty else 0.3) * profile_overlap
 
 
@@ -224,8 +201,7 @@ def _exposure(
     candidate: CandidateTrack, vector: list[str], context: RankerContext
 ) -> float:
     artist_recs = context.exposure_of(candidate.artist)
-    # Exposure keys are persisted lowercased genre strings and the vector is
-    # lowercased, so this is an exact match — no fuzzy widening of history.
+    # Exact match on both sides being lowercased: no fuzzy widening of history.
     genre_recs = max((context.genre_exposure.get(genre, 0) for genre in vector), default=0)
     return min(
         max(artist_recs / _ARTIST_EXPOSURE_SCALE, genre_recs / _GENRE_EXPOSURE_SCALE), 1.0
@@ -233,17 +209,19 @@ def _exposure(
 
 
 def _unexposed_profile_match(vector: list[str], context: RankerContext) -> bool:
-    """§11 fresh bonus: the candidate's best profile-genre match has no
-    exposure in the window."""
-    best_genre, score = _best_match(vector, context.profile_genres)
+    """Fresh bonus: the candidate's best profile-genre match has no exposure
+    in the window."""
+    best_genre, _, score = _best_match(vector, context.profile_genres)
+    # genre_exposure is keyed by what candidates were persisted as, not by the
+    # profile's vocabulary, so probe with the candidate-side genre.
     return score > 0.0 and context.genre_exposure.get(best_genre, 0) == 0
 
 
 def _penalties(
     candidate: CandidateTrack, vector: list[str], directives: RankerDirectives
 ) -> float:
-    """§11 negatives, applied after weighting: one per exclusive gate the
-    candidate could not be verified against, plus the unknown-genre nudge."""
+    """Negatives applied after weighting: one per exclusive gate the candidate
+    could not be verified against, plus the unknown-genre nudge."""
     total = 0.0
     if directives.exclusive_genres and UNVERIFIED_GENRE in candidate.roles:
         total += _UNKNOWN_EXCLUSIVE_PENALTY
