@@ -1,9 +1,6 @@
-"""Conversation, recommendation, seen-track, and feedback persistence.
-
-Every write flushes without committing — the caller owns the transaction,
-matching database.get_db's non-committing session. All artist/title keys are
-computed with track_key at write time and compared as-is at read time
-(spec §0 "normalized comparison", §10 dedup).
+"""Conversation, recommendation, seen-track, and feedback persistence. Every
+write flushes without committing — the caller owns the transaction. Artist and
+title keys go through track_key on both writes and reads.
 """
 import json
 import logging
@@ -22,9 +19,9 @@ from app.models.seen_track import SeenTrack
 logger = logging.getLogger(__name__)
 
 # Seen/recommended entries older than this leave the active blocklist.
-# Negatively-rated tracks never decay. [TUNE per spec §10]
+# Negatively-rated tracks never decay. [TUNE]
 DECAY_MONTHS = 6
-# Exposure counts only consider this trailing window. [TUNE per spec §0]
+# Exposure counts only consider this trailing window. [TUNE]
 EXPOSURE_WINDOW_DAYS = 90
 # The only verdicts Feedback.sentiment accepts; the blocklist keys off
 # "negative", so an unknown value would silently never reject anything.
@@ -36,18 +33,13 @@ def _utcnow() -> datetime:
 
 
 def _decay_cutoff() -> datetime:
-    # 30-day months: the decay window is a [TUNE] heuristic, calendar
-    # precision is not required.
+    # 30-day months: the window is a heuristic, calendar precision is moot.
     return _utcnow() - timedelta(days=DECAY_MONTHS * 30)
 
 
 def _clean_genres(genres) -> list[str]:
-    """Lowercased, stripped, order-preserving unique genre strings.
-
-    Genres arrive from provider metadata, so non-strings and casing variants
-    are possible; the column is read back by genre_exposure without joins.
-    A bare string is rejected rather than iterated into its characters.
-    """
+    """Lowercased, stripped, order-preserving unique genre strings. A bare
+    string is rejected rather than iterated into its characters."""
     if not isinstance(genres, (list, tuple)):
         return []
     cleaned: dict[str, None] = {}
@@ -55,6 +47,22 @@ def _clean_genres(genres) -> list[str]:
         if isinstance(genre, str) and (name := genre.strip().lower()):
             cleaned.setdefault(name)
     return list(cleaned)
+
+
+def _stored_track_key(
+    artist: str | None,
+    title: str | None,
+    artist_key: str | None,
+    title_key: str | None,
+) -> tuple[str, str]:
+    """Read old rows through the current identity contract: display fields win
+    because legacy key columns may hold raw spellings or version qualifiers."""
+    stored_artist = artist.strip() if isinstance(artist, str) else ""
+    stored_title = title.strip() if isinstance(title, str) else ""
+    return track_key(
+        stored_artist or (artist_key or ""),
+        stored_title or (title_key or ""),
+    )
 
 
 class MemoryService:
@@ -81,10 +89,7 @@ class MemoryService:
         return conversation
 
     async def get_recent_messages(self, session_id: str, limit: int = 4) -> list[Message]:
-        """Last `limit` messages of the active conversation, oldest first.
-
-        Default 4: the planner context window (spec §3).
-        """
+        """Last `limit` messages of the active conversation, oldest first."""
         conversation = await self._active_conversation(session_id)
         if conversation is None:
             return []
@@ -142,11 +147,8 @@ class MemoryService:
         return message, recs
 
     async def recent_recommendation_labels(self, session_id: str, limit: int = 50) -> list[str]:
-        """Newest-first "Artist — Title" labels for the query prompt.
-
-        Display form, not the normalized keys: this feeds an LLM prompt, while
-        filtering uses active_blocklist.
-        """
+        """Newest-first "Artist — Title" labels for the query prompt. Display
+        form, not normalized keys — filtering uses active_blocklist."""
         result = await self.db.execute(
             select(Recommendation.artist, Recommendation.title)
             .where(Recommendation.session_id == session_id)
@@ -157,28 +159,28 @@ class MemoryService:
 
     # -- blocklist / seen tracks -------------------------------------------
 
-    async def active_blocklist(self, session_id: str) -> set[tuple[str, str]]:
-        """Normalized (artist_key, title_key) pairs to filter against (spec §0).
-
-        (seen tracks ∪ past recommendations) younger than DECAY_MONTHS, plus
-        every negatively-rated recommendation regardless of age — rejected
-        keys are permanent (spec §10).
-        """
-        cutoff = _decay_cutoff()
+    async def persisted_seen_history(self, session_id: str) -> set[tuple[str, str]]:
+        """All persisted seen and recommendation keys, regardless of age.
+        ``active_blocklist`` decays because it only governs delivery filtering."""
         keys: set[tuple[str, str]] = set()
-
         for model in (SeenTrack, Recommendation):
             result = await self.db.execute(
-                select(model.artist_key, model.title_key).where(
-                    model.session_id == session_id, model.created_at >= cutoff
+                select(model.artist, model.title, model.artist_key, model.title_key).where(
+                    model.session_id == session_id
                 )
             )
-            keys.update((row[0], row[1]) for row in result.all())
+            keys.update(_stored_track_key(*row) for row in result.all())
+        return {key for key in keys if key[0] and key[1]}
 
-        # Feedback carries its own session: a verdict given in another session
-        # must not reach this one, even though the recommendation row does.
-        rejected = await self.db.execute(
-            select(Recommendation.artist_key, Recommendation.title_key)
+    async def rejected_history(self, session_id: str) -> set[tuple[str, str]]:
+        """All permanently rejected recommendation keys for this session."""
+        result = await self.db.execute(
+            select(
+                Recommendation.artist,
+                Recommendation.title,
+                Recommendation.artist_key,
+                Recommendation.title_key,
+            )
             .join(Feedback, Feedback.recommendation_id == Recommendation.id)
             .where(
                 Recommendation.session_id == session_id,
@@ -186,10 +188,27 @@ class MemoryService:
                 Feedback.sentiment == "negative",
             )
         )
-        keys.update((row[0], row[1]) for row in rejected.all())
+        keys = {_stored_track_key(*row) for row in result.all()}
+        return {key for key in keys if key[0] and key[1]}
 
-        # Empty-key guard: a missing artist or title makes the pair match every
-        # other track with the same gap, so it would block unrelated results.
+    async def active_blocklist(self, session_id: str) -> set[tuple[str, str]]:
+        """Normalized (artist_key, title_key) pairs to filter against: recent
+        seen and recommendations, plus every rejection regardless of age."""
+        cutoff = _decay_cutoff()
+        keys: set[tuple[str, str]] = set()
+
+        for model in (SeenTrack, Recommendation):
+            result = await self.db.execute(
+                select(model.artist, model.title, model.artist_key, model.title_key).where(
+                    model.session_id == session_id, model.created_at >= cutoff
+                )
+            )
+            keys.update(_stored_track_key(*row) for row in result.all())
+
+        keys.update(await self.rejected_history(session_id))
+
+        # A missing artist or title would match every other track with the same
+        # gap, blocking unrelated results.
         blocklist = {key for key in keys if key[0] and key[1]}
         logger.info("[memory] active_blocklist size=%d", len(blocklist))
         return blocklist
@@ -198,14 +217,7 @@ class MemoryService:
         self, session_id: str, tracks: list[dict], source: str = "playlist_import"
     ) -> int:
         """Insert seen tracks with normalized keys; returns how many were new.
-
-        In-batch duplicates collapse in Python first. Then a single pre-query
-        against the composite unique index filters out rows already stored
-        for this session, so the remainder can be batch-added without
-        per-row savepoints. The unique constraint remains the DB-level
-        backstop; a concurrent duplicate insert would surface as
-        IntegrityError to the caller (acceptable: sqlite serializes writers).
-        """
+        The unique constraint stays the backstop and raises to the caller."""
         batch: dict[tuple[str, str], dict] = {}
         for track in tracks:
             key = track_key(track.get("artist", ""), track.get("title", ""))
@@ -217,11 +229,11 @@ class MemoryService:
             return 0
 
         existing = await self.db.execute(
-            select(SeenTrack.artist_key, SeenTrack.title_key).where(
+            select(SeenTrack.artist, SeenTrack.title, SeenTrack.artist_key, SeenTrack.title_key).where(
                 SeenTrack.session_id == session_id
             )
         )
-        existing_keys = set(existing.all())
+        existing_keys = {_stored_track_key(*row) for row in existing.all()}
 
         added = 0
         for (artist_key, title_key), track in batch.items():
@@ -256,10 +268,7 @@ class MemoryService:
         return dict(Counter(key for (key,) in result.all() if key))
 
     async def genre_exposure(self, session_id: str) -> dict[str, int]:
-        """Recommendation count per genre over the exposure window.
-
-        Reads the denormalized genres JSON column — no joins.
-        """
+        """Recommendation count per genre over the exposure window."""
         cutoff = _utcnow() - timedelta(days=EXPOSURE_WINDOW_DAYS)
         result = await self.db.execute(
             select(Recommendation.genres).where(
@@ -269,8 +278,7 @@ class MemoryService:
         )
         counts: Counter[str] = Counter()
         for (genres_json,) in result.all():
-            # Rows written before the sanitizer (or by hand) may not hold a
-            # JSON list — exposure is a ranking hint, so a bad row is skipped.
+            # Exposure is only a ranking hint, so a malformed row is skipped.
             try:
                 genres = json.loads(genres_json or "[]")
             except ValueError:
@@ -288,12 +296,8 @@ class MemoryService:
         sentiment: str,
         comment: str | None = None,
     ) -> Feedback:
-        """Upsert on (recommendation_id, session_id): resubmission updates.
-
-        Sentiment is current state, not history: flipping negative → positive
-        deliberately un-rejects the track. The §10 permanence rule applies to
-        rejections that still stand, not to every rejection ever recorded.
-        """
+        """Upsert on (recommendation_id, session_id): resubmission updates, but
+        a negative verdict is immutable. Unwired — no endpoint calls this."""
         if sentiment not in SENTIMENTS:
             raise ValueError(f"sentiment must be one of {sorted(SENTIMENTS)}, got {sentiment!r}")
         result = await self.db.execute(
@@ -312,6 +316,9 @@ class MemoryService:
             )
             self.db.add(feedback)
         else:
+            if feedback.sentiment == "negative" and sentiment == "positive":
+                await self.db.flush()
+                return feedback
             feedback.sentiment = sentiment
             feedback.comment = comment
         await self.db.flush()

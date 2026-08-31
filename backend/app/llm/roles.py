@@ -1,3 +1,4 @@
+import logging
 from functools import lru_cache
 from typing import Callable, Literal
 
@@ -5,15 +6,37 @@ from app.config import Settings, get_settings
 from app.llm.base import LLMProvider
 from app.llm.gemini import GeminiProvider
 from app.llm.groq import GroqProvider
+from app.llm.vercel import VercelProvider
 
-# Every role may configure one fallback provider+model (OWNER-13), so this is
-# the whole v2 vocabulary — primary and fallback alike.
+logger = logging.getLogger(__name__)
+
+# One vocabulary for both primary and fallback assignments; every role may
+# configure a fallback provider+model.
 Role = Literal["planner", "proposer", "profile", "responder"]
 
 _PROVIDERS: dict[str, Callable[[str], LLMProvider]] = {
     "gemini": GeminiProvider,
     "groq": GroqProvider,
+    "vercel": VercelProvider,
 }
+
+# The credential each registered provider reads at construction. Beside the
+# registry so the startup check derives it instead of hand-maintaining a list.
+_PROVIDER_KEYS: dict[str, Callable[[Settings], str | None]] = {
+    "gemini": lambda s: s.GOOGLE_AI_STUDIO_API_KEY,
+    "groq": lambda s: s.GROQ_API_KEY,
+    "vercel": lambda s: s.AI_GATEWAY_API_KEY,
+}
+
+
+def provider_key_configured(provider_name: str) -> bool:
+    """Whether the credential a registered provider needs is set."""
+    if provider_name not in _PROVIDER_KEYS:
+        raise ValueError(
+            f"Unknown LLM provider {provider_name!r}; "
+            f"expected one of {sorted(_PROVIDER_KEYS)}"
+        )
+    return bool(_PROVIDER_KEYS[provider_name](get_settings()))
 
 
 def _assignment(settings: Settings, role: Role) -> tuple[str, str]:
@@ -33,14 +56,31 @@ def _assignment(settings: Settings, role: Role) -> tuple[str, str]:
 
 
 def role_assignment() -> dict[str, tuple[str, str]]:
-    """Resolved (provider, model) for every role, in declaration order.
-
-    The single resolution: /health reports it, the startup banner prints it and
-    the §15 request record stamps it on every measurement row, so a timing is
-    always attributable to the model that produced it.
-    """
+    """Resolved (provider, model) for every role, in declaration order. The single
+    resolution, so a timing is always attributable to the model behind it."""
     settings = get_settings()
     return {role: _assignment(settings, role) for role in Role.__args__}
+
+
+def validate_primary_assignment(role: Role) -> tuple[str, str]:
+    """Validate the configured primary provider and model for a role."""
+    provider_name, model = _assignment(get_settings(), role)
+    if not provider_name or not model:
+        raise ValueError(
+            f"Incomplete LLM primary assignment for role {role!r}: "
+            f"{role.upper()}_PROVIDER and {role.upper()}_MODEL must both be set"
+        )
+    if provider_name == "groq" and model == "llama-3.3-70b-versatile":
+        raise ValueError(
+            f"Retired LLM model {model!r} for provider {provider_name!r} "
+            f"configured for role {role!r}"
+        )
+    if provider_name not in _PROVIDERS:
+        raise ValueError(
+            f"Unknown LLM provider {provider_name!r} for role {role!r}; "
+            f"expected one of {sorted(_PROVIDERS)}"
+        )
+    return provider_name, model
 
 
 def _fallback_setting(settings: Settings, role: Role) -> tuple[str, str]:
@@ -62,32 +102,15 @@ def _fallback_setting(settings: Settings, role: Role) -> tuple[str, str]:
 
 @lru_cache(maxsize=4)
 def get_llm_for_role(role: Role) -> LLMProvider:
-    """Provider+model bound to a v2 pipeline role, per the benchmark assignment.
-
-    The primary binding: swapping a role to another model or provider is a
-    config change (<ROLE>_PROVIDER / <ROLE>_MODEL in .env). Failover to
-    <ROLE>_FALLBACK_* is a separate, opt-in call (get_fallback_llm_for_role) the
-    caller makes only once this one has failed — on an outage for the three
-    pipeline stages, after its blind retry for the profile role.
-    """
-    provider_name, model = _assignment(get_settings(), role)
-    factory = _PROVIDERS.get(provider_name)
-    if factory is None:
-        raise ValueError(
-            f"Unknown LLM provider {provider_name!r} for role {role!r}; "
-            f"expected one of {sorted(_PROVIDERS)}"
-        )
-    return factory(model)
+    """Provider+model bound to a pipeline role. Failover to <ROLE>_FALLBACK_* is a
+    separate opt-in call the caller makes only once this one has failed."""
+    provider_name, model = validate_primary_assignment(role)
+    return _PROVIDERS[provider_name](model)
 
 
 def fallback_assignment(role: Role) -> tuple[str, str] | None:
-    """The role's configured fallback provider+model, or None when unset.
-
-    Raises ValueError for a half-configured pair or a provider name that is not
-    registered: a fallback that could never be constructed is a config error,
-    and discovering it during an outage — the one moment it exists for — is
-    the worst possible time. Called at startup so it surfaces there instead.
-    """
+    """The role's configured fallback provider+model, or None when unset. Raises at
+    startup for a half-configured pair or an unregistered provider name."""
     provider_name, model = _fallback_setting(get_settings(), role)
     if not provider_name and not model:
         return None
@@ -107,17 +130,11 @@ def fallback_assignment(role: Role) -> tuple[str, str] | None:
 
 @lru_cache(maxsize=4)
 def get_fallback_llm_for_role(role: Role) -> LLMProvider | None:
-    """The role's fallback provider+model, or None when none is configured.
-
-    Constructed lazily rather than at startup: a fallback naming a provider
-    whose API key is absent should fail like the outage it is — callers acquire
-    it inside their guard, exactly as they do the primary — instead of taking
-    the process down over a path that may never run. An unknown provider *name*
-    is a different matter and is caught at startup by fallback_assignment; no
-    key is needed to tell that one is wrong.
-    """
+    """The role's fallback provider+model, or None when none is configured. Lazy, so
+    a missing API key fails inside the caller's guard, not at process start."""
     assignment = fallback_assignment(role)
     if assignment is None:
+        logger.info("No fallback LLM configured for role %r", role)
         return None
     provider_name, model = assignment
     return _PROVIDERS[provider_name](model)

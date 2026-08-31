@@ -6,8 +6,7 @@ import logging
 from dataclasses import dataclass, field
 
 from app.catalog.alias_index import TrackAliasIndex
-from app.config import get_settings
-from app.llm.base import LLMMessage, is_retryable, retry_delay_seconds
+from app.llm.base import LLMMessage, is_retryable, retry_delay_seconds, strip_code_fence
 from app.llm.prompts.proposer_prompt import build_proposer_prompt
 from app.llm.fallback_telemetry import record_fallback
 from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
@@ -23,11 +22,11 @@ from app.services.request_telemetry import (
 )
 
 logger = logging.getLogger(__name__)
-# Flat wait when the provider names no Retry-After of its own; the bounds that
-# cap a named one live in config (PROPOSER_RETRY_*).
+
+# Flat wait before the one retry when the provider names no Retry-After.
 _RETRY_BACKOFF_SECONDS = 0.2
-# Proposal generation: some spread, long list (doctrine parameter table). Named
-# because the fallback provider must be called on identical terms.
+# Proposal generation wants some spread over a long list. Named because the
+# fallback provider must be called on identical terms.
 _TEMPERATURE = 0.4
 _MAX_TOKENS = 4096
 _MAX_CLEANED_PROPOSALS = 30
@@ -37,8 +36,8 @@ _PROPOSAL_RESPONSE_FORMAT = {
         "name": "proposed_tracks",
         "strict": True,
         "schema": {
-            # Top-level object, not array: some OpenAI-compatible providers
-            # (Groq) reject a top-level array under strict json_schema mode.
+            # Object, not array: Groq rejects a top-level array under strict
+            # json_schema mode.
             "type": "object",
             "properties": {
                 "tracks": {
@@ -62,13 +61,8 @@ _PROPOSAL_RESPONSE_FORMAT = {
 
 
 class ProposerFailure(Exception):
-    """The proposer produced no usable proposal list after the §14 retry.
-
-    Distinct from a legitimately empty proposal (the model answered, nothing
-    survived cleaning): this is a technical failure — transport exhausted or
-    unparseable output — and the pipeline must report it as such instead of
-    reading `proposed == 0` as a shortage the listener caused.
-    """
+    """The proposer produced no usable proposal list after its one retry, as
+    distinct from a legitimately empty one."""
 
 
 @dataclass(frozen=True)
@@ -79,49 +73,27 @@ class ProposedTrack:
 
 @dataclass(frozen=True)
 class ProposalBatch:
-    """The cleaned proposals plus what cleaning removed to get there.
-
-    `tracks` being empty has two opposite meanings, and only the drop counts
-    separate them: the source offered nothing at all (`raw_count == 0`), or it
-    offered tracks and every one was blocklisted or malformed. Reporting the
-    second as the first tells the listener the model stayed silent when it did
-    not — or, on the more_by branch (artist_discography fills this same shape
-    from an artist's MB recordings), that the artist has no catalog when the
-    listener has simply heard all of it (§12 cause lines, §15 funnel).
-    """
+    """The cleaned proposals plus what cleaning removed to get there; only the
+    drop counts separate an empty source from one cleaned to nothing."""
     tracks: list[ProposedTrack]
     raw_count: int      # entries the source offered, before cleaning
-    blocklisted: int    # dropped by §7's unconditional no-repeat rule
+    blocklisted: int    # dropped by the unconditional no-repeat rule
     malformed: int      # dropped for shape: not an object, or a missing/blank field
-    # Which non-MB source listed a more_by artist MusicBrainz does not hold:
-    # "lastfm" | "deezer" (artist_discography's fallback). None for the LLM
-    # proposer and for a discography that came from MB. Carried here because it
-    # is the only evidence downstream has that a listing ran at all for an
-    # artist with no MB row id — without it the §12/§15 dead-end reporting says
-    # the catalog was never read (recommendation_service).
+    # Which non-MB source listed a more_by artist MusicBrainz does not hold;
+    # None for the LLM proposer and for an MB discography.
     fallback_source: str | None = None
-    # Every non-MB source that ANSWERED about a more_by artist, whether or not
-    # it held anything. Distinct from `fallback_source`, which names only the one
-    # that served tracks: without this, two catalogs answering "we hold nothing"
-    # are indistinguishable from two catalogs nobody asked, and §12 reports the
-    # artist's recordings as never listed after listing them twice
-    # (recommendation_service._focus_cause).
+    # Every non-MB source that ANSWERED about a more_by artist, whether or not it
+    # held anything, so an empty answer is distinguishable from no answer.
     listed_by: list[str] = field(default_factory=list)
-    # At least one of those sources never answered. Distinct from the source
-    # name because the two answer different questions: which catalog may the
-    # claim speak for, and is this emptiness a fact about the artist at all. An
-    # unreachable source makes it a fact about us, which §12 owes the listener
-    # as a technical cause rather than a dead end of their own making.
+    # At least one of those sources never answered, making the emptiness a fact
+    # about us rather than about the artist.
     fallback_unavailable: bool = False
 
 
 def _parse_tracks(content: object) -> list[object] | None:
     if not isinstance(content, str):
         return None
-    text = content.strip()
-    if text.startswith("```"):
-        lines = text.split("\n")
-        text = "\n".join(lines[1:-1]).strip()
+    text = strip_code_fence(content.strip())
     try:
         value = json.loads(text)
     except json.JSONDecodeError:
@@ -157,12 +129,8 @@ def _clean_tracks(
     if count <= 0:
         return ProposalBatch(tracks=[], raw_count=raw_count, blocklisted=0, malformed=0)
 
-    # The persisted blocklist keys stay exact; the membership test widens so a
-    # proposal spelled in the other script than the stored row is still caught.
-    # The whole proposal list is parsed and registered with the index before the
-    # first test, because that widening only holds when a romanization names one
-    # proposal (see alias_index): two proposals sharing one, matched against a
-    # single stored row, would cost the listener a track they have never seen.
+    # Blocklist keys stay exact; the membership test widens across scripts, and
+    # the whole list registers first so the widening needs a unique romanization.
     pairs = [_proposed_pair(raw_track) for raw_track in raw_tracks]
     blocklist = TrackAliasIndex(
         constraints.proposer.active_blocklist,
@@ -180,8 +148,7 @@ def _clean_tracks(
             blocklisted += 1
             continue
         tracks.append(ProposedTrack(artist=artist, title=title))
-        # Entries past the cap are neither dropped nor kept: the request only
-        # ever needed `count`, so they are not counted as a loss.
+        # Entries past the cap are not a loss: only `count` was ever needed.
         if len(tracks) >= count:
             break
     return ProposalBatch(
@@ -209,18 +176,11 @@ async def _propose_via_fallback(
     stage: LLMStage,
     record: RequestRecord | None,
 ) -> ProposalBatch | None:
-    """One attempt on the proposer's configured fallback provider (OWNER-13),
-    after the primary exhausted its retry on an outage. None means there is no
-    fallback configured, or it failed too — either way the caller raises the
-    same §14 ProposerFailure it would have raised without the mechanism.
-
-    Not tried on unparseable primary output: that is a prompt/model-contract
-    failure, and whether another model helps or hurts there is a question for
-    the bakeoff the §15 activation telemetry is meant to feed.
-    """
+    """One attempt on the proposer's configured fallback provider, after the primary
+    exhausted its retry on an outage. None means unconfigured or failed too."""
     try:
-        # Provider acquisition is inside the guard, as it is for the primary: a
-        # fallback naming a keyless provider fails like the outage it is.
+        # Acquisition inside the guard, as for the primary: a fallback naming a
+        # keyless provider fails like the outage it is.
         llm = get_fallback_llm_for_role("proposer")
         if llm is None:
             return None
@@ -239,12 +199,10 @@ async def _propose_via_fallback(
         return None
     raw_tracks = _parse_tracks(response.content)
     if raw_tracks is None:
-        # An unusable answer from the fallback counts as a failed fallback: what
-        # broke this turn is still the primary's outage, and that is the failure
-        # the caller reports.
+        # An unusable fallback answer is still a failed fallback: what broke
+        # the turn remains the primary's outage.
         logger.warning("[proposer] fallback response was not a parseable payload")
         return None
-    # Acceptance: a parsed batch is the answer verification runs against.
     served(record, "proposer", by_fallback=True)
     return _clean_tracks(raw_tracks, constraints)
 
@@ -252,83 +210,57 @@ async def _propose_via_fallback(
 async def propose_tracks(
     plan: PlanDecision, constraints: ConstraintSet, record: RequestRecord | None = None
 ) -> ProposalBatch:
-    """The cleaned proposal batch, possibly with no tracks when the model
-    answered with nothing usable. Raises ProposerFailure when it never answered
-    usably at all — the two cases mean opposite things downstream.
-
-    `record` is the §15 request record when the caller keeps one; this stage
-    publishes its retry/backoff/fallback accounting onto it."""
-    # §15 arm 2 is marked here rather than where the prompt is written, because
-    # this is the only frame that builds one: the more_by branch skips the
-    # proposer whole (§5.3), and its row must not claim an ablated prompt no
-    # model ever saw.
+    """The cleaned proposal batch, possibly with no tracks. Raises ProposerFailure
+    when the model never answered at all, which means the opposite downstream."""
+    # Marked here, the only frame that builds a prompt: the more_by branch skips
+    # the proposer, so its row must not claim an ablation no model ever saw.
     prompt = build_proposer_prompt(
         plan, constraints, naive_wording=apply_arm(record, PROPOSER_NAIVE_WORDING)
     )
     messages = [LLMMessage(role="user", content=prompt)]
 
-    # Whether *any* attempt failed retryable-class. Sticky on purpose: a retry
-    # that dies non-retryably (a 400 from a provider already degraded) does not
-    # turn the turn back into a refusal, and the primary is exhausted either way.
+    # Keep the failure class separate from the last attempt. A retryable failure
+    # licenses the fallback even when the retry itself is refused, as in planner.
     saw_outage = False
+    last_failure = ""
     stage = llm_stage(record, "proposer")
     for attempt in (1, 2):
         try:
             stage.attempts += 1
-            response = await get_llm_for_role("proposer").generate(
+            llm = get_llm_for_role("proposer")
+            response = await llm.generate(
                 messages,
                 temperature=_TEMPERATURE,
                 max_tokens=_MAX_TOKENS,
                 response_format=_PROPOSAL_RESPONSE_FORMAT,
             )
         except Exception as exc:
+            retryable = is_retryable(exc)
+            saw_outage = saw_outage or retryable
             logger.warning(
                 "proposer attempt %d provider failure: %s", attempt, exc
             )
-            # An outage, as opposed to a refusal: the only class of failure
-            # worth either another attempt or another provider.
-            retryable = is_retryable(exc)
-            saw_outage = saw_outage or retryable
-            if attempt == 1 and retryable:
-                settings = get_settings()
-                delay = retry_delay_seconds(
-                    exc,
-                    default=_RETRY_BACKOFF_SECONDS,
-                    max_delay=settings.PROPOSER_RETRY_MAX_DELAY_SECONDS,
-                    skip_above=settings.PROPOSER_RETRY_SKIP_ABOVE_SECONDS,
-                )
-                # None means the requested backoff overruns this stage's bound:
-                # fail now rather than spend the wall on a retry the provider
-                # would refuse anyway.
-                if delay is not None:
-                    stage.backoff_seconds += delay
-                    await asyncio.sleep(delay)
-                    continue
-            if saw_outage:
-                # The primary is out of attempts against what looks like an
-                # outage, so the same prompt may well be answerable elsewhere:
-                # one guarded attempt on the fallback provider, with no backoff
-                # of its own, before the §14 degradation below.
-                #
-                # The licensing rule, decided and shared by all three LLM
-                # stages: an outage-class failure licenses the fallback only
-                # while the primary never gave a usable answer. This stage is
-                # the strict reading of it — a parse failure on ANY attempt ends
-                # the chain, because an unparseable payload raises below,
-                # outside this handler, and never returns to the loop. So a 429
-                # followed by an unparseable retry never reaches this gate, and
-                # neither does the reverse order (unlike planner and responder,
-                # which do retry after a parse failure). The primary DID answer
-                # that time; it answered off-contract, which is a prompt/model
-                # question for the bakeoff, not a failover.
-                batch = await _propose_via_fallback(
-                    messages, constraints, stage, record
-                )
-                if batch is not None:
-                    _log_batch(batch)
-                    return batch
-            raise ProposerFailure("provider_error") from exc
+            last_failure = "provider"
+            if attempt == 1:
+                if not retryable:
+                    logger.warning(
+                        "proposer skipping retry: provider failure is not retryable"
+                    )
+                    break
+                delay = retry_delay_seconds(exc, default=_RETRY_BACKOFF_SECONDS)
+                if delay is None:
+                    # The provider asked for longer than the hang-guard cap, so
+                    # falling back beats sleeping through a user request.
+                    logger.warning(
+                        "proposer skipping retry: requested wait exceeds cap"
+                    )
+                    break
+                stage.backoff_seconds += delay
+                await asyncio.sleep(delay)
+            continue
 
+        # A provider answered, but off contract is not an outage: proposer
+        # failover is licensed only by provider failure.
         raw_tracks = _parse_tracks(response.content)
         if raw_tracks is None:
             logger.warning("[proposer] response was not a parseable {\"tracks\": [...]} payload")
@@ -338,8 +270,11 @@ async def propose_tracks(
         _log_batch(batch)
         return batch
 
-    # Unreachable today: every path through the loop body either returns, raises,
-    # or continues only on attempt 1. Kept so a future edit to the retry policy
-    # degrades honestly instead of falling out with None against the
-    # ProposalBatch return type.
+    if last_failure == "provider" and saw_outage:
+        # The primary is out of attempts against what looks like an outage, so
+        # the same prompt may be answerable elsewhere.
+        batch = await _propose_via_fallback(messages, constraints, stage, record)
+        if batch is not None:
+            _log_batch(batch)
+            return batch
     raise ProposerFailure("provider_error")

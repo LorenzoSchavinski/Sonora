@@ -1,93 +1,100 @@
-"""Per-request measurement record (spec §15).
-
-One record per request, created by the caller and threaded explicitly through
-the pipeline entry points. Not a ContextVar: `asyncio.create_task` copies the
-context, so a detached task would inherit stale request state, and the
-measurement harness never enters the HTTP route — the one caller whose numbers
-§15 collects would see nothing.
-
-The record holds primitives only; recommendation_service builds the per-track
-rows from its CandidateTracks. That keeps this module out of the pipeline's
-import graph, which the planner (itself an importer) would otherwise close into
-a cycle. `llm.roles` is the one exception and is not part of that graph: it
-resolves settings into a provider+model pair and nothing else.
-
-One emitted row (`payload`), the format a batch aggregator parses:
-
-    request_id        str
-    outcome           "ok" | "error" | "cancelled" | "no_profile" | "skipped"
-    degraded          bool, orthogonal to outcome — see RequestRecord.degraded
-    error             "Type: message" when outcome is "error", else null
-    total             float, seconds
-    timings           {stage: seconds}
-    substages         {stage: {name: {total, max, calls}}}   see SubTiming
-    llm               {role: {attempts, backoff_seconds, fallback,
-                              served_provider, served_model}}   see LLMStage
-    models            {role: {provider, model}}             CONFIGURED per role
-    funnel            {key: int}                             §15 count axis
-    planner_action    "recommend" | "ask_followup" | "update_profile" | "chitchat"
-    conflict_override "artist_conflict" | "genre_conflict" | null   §6.1
-    planner_flags     [flag name]
-    arms              {switch: bool}                         §15d, see RequestRecord.arms
-    delivered_sources {provider: count}                      DELIVERED, not verified
-    novelty_overlap   {overlapping, delivered} | null
-    tracks            [DeliveredTrack]                       recommend turns only
-
-Keys are only ever added, never renamed or repurposed: rows from different
-campaign days are aggregated together.
+"""Per-request measurement record, threaded explicitly rather than via a ContextVar
+that `asyncio.create_task` would copy into detached tasks. One emitted JSON row
+per request; payload keys are only added, never renamed, so rows aggregate.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-from collections import Counter
-from collections.abc import Iterator
+from collections import Counter, deque
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
-from time import perf_counter
+from time import monotonic
+from typing import Any, Mapping
 from uuid import uuid4
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.llm.fallback_telemetry import drain_counts, reset_fallback_counts
 from app.llm.roles import fallback_assignment, role_assignment
 from app.logging_config import TELEMETRY_LOGGER
 
 logger = logging.getLogger(__name__)
 _telemetry = logging.getLogger(TELEMETRY_LOGGER)
 
-# §15's comparator arms and the campaign switch. Named here because the record
-# is the only thing the sites they act on share: the proposer prompt, the hint
-# fan-out and every write on the request path are otherwise unrelated code.
-#
-# §15 arm 2, "ablated proposer prompt": there is no anti-popularity RULE to
-# delete — §7 makes the wording itself the choice, fixing the proposal rule as
-# "released, canonical, catalog-findable" (NEVER "recognizable"). So the arm is
-# a substitution of that one line (llm/prompts/proposer_prompt.py).
+TELEMETRY_SCHEMA_VERSION = 3
+PERSISTENCE_PAYLOAD_VERSION = 2
+_TELEMETRY_PAYLOAD_FIELDS = frozenset(
+    {
+        "schema_version",
+        "request_id",
+        "emission_id",
+        "outcome",
+        "degraded",
+        "error",
+        "total",
+        "timings",
+        "substages",
+        "llm",
+        "models",
+        "funnel",
+        "planner_action",
+        "conflict_override",
+        "planner_flags",
+        "arms",
+        "delivered_sources",
+        "profile_genre_overlap",
+        "candidate_pool",
+        "tracks",
+        "enrichment_cache",
+        "response_delivery",
+        "database_persistence",
+        "persistence_job_id",
+        "persistence_state",
+        "telemetry_state",
+    }
+)
+# Emission dedup: request path and outbox worker both emit the same request_id,
+# so it outlives any one RequestRecord, bounded by eviction of the oldest.
+_EMITTED_IDS_MAX = 10_000
+_emitted_request_ids: set[str] = set()
+_emitted_request_id_order: deque[str] = deque()
+
+
+def _remember_emitted(request_id: str) -> None:
+    _emitted_request_ids.add(request_id)
+    _emitted_request_id_order.append(request_id)
+    while len(_emitted_request_id_order) > _EMITTED_IDS_MAX:
+        _emitted_request_ids.discard(_emitted_request_id_order.popleft())
+
+
+# Comparator arms and the no-persist switch, named here because the record is
+# the only thing their sites share.
+# Swaps the proposal rule's wording line for a naive one.
 PROPOSER_NAIVE_WORDING = "proposer_naive_wording"
-# §15 arm 3: the external related-artist hints (§5.1, OWNER-1) are not gathered,
-# so the deviation is measured rather than assumed.
+# External related-artist hints are not gathered.
 HINTS_OFF = "hints_off"
-# Not a comparator arm: a run must not mutate the state it measures. Every write
-# on the request path is suppressed, reads are untouched — see `persisting`.
+# Not a comparator arm: suppresses every write on the request path so a run does
+# not mutate the state it measures. Reads are untouched — see `persisting`.
 NO_PERSIST = "no_persist"
 
 
 def requested(*names: str) -> dict[str, bool]:
-    """The `arms` field for a request that asks for `names`; see
-    RequestRecord.arms for what the False in it means."""
+    """The `arms` field for a request asking for `names`; see RequestRecord.arms
+    for what the False means."""
     return dict.fromkeys(names, False)
 
 
 @dataclass(frozen=True)
 class DeliveredTrack:
-    """One delivered pick. Captured at `_finish_v2`, the only frame where
-    provenance, roles, score_band, rank_score and the genre vector still
-    coexist — the response and persistence shapes one frame later drop all
-    five."""
+    """One delivered pick, captured at `_finish_v2` — the only frame where
+    provenance, roles, score_band, rank_score and genres still coexist."""
     artist: str
     title: str
     artist_key: str
     source: str
-    alt_sources: list[str]
     provenance: dict[str, str]
     roles: list[str]
     score_band: str | None
@@ -97,22 +104,38 @@ class DeliveredTrack:
     release_year: int | None
     has_preview: bool
     validation_backfill: bool
-    # The responder's own text for this pick. Carried here so the offline
-    # justification review (evidence given vs text produced) is a read over the
-    # emitted rows rather than a second collection pass.
+    # The responder's own text for this pick.
     justification: str
+    # Popularity and novelty evidence, so both metrics replay from the row alone.
+    # `artist_in_known_history` spans the whole persisted history, not the profile.
+    spotify_popularity: int | None
+    profile_genre_overlap: bool
+    artist_in_profile: bool
+    artist_in_known_history: bool
+    artist_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PoolTrack:
+    """One candidate the ranker ranked, delivered or not — the pool the MostPop
+    baseline ranks. `nb_fan` is only inline when a runtime path already held it.
+    """
+    artist: str
+    title: str
+    artist_key: str
+    source: str
+    rank_score: float
+    score_band: str | None
+    spotify_popularity: int | None
+    nb_fan: int | None
+    delivered: bool
+    artist_id: str | None = None
 
 
 @dataclass
 class SubTiming:
-    """One sub-stage's elapsed seconds, aggregated over a batch.
-
-    `total` is what the parent stage spent on it across the whole request;
-    `max` is the slowest single call, which is the number a per-call timeout
-    would have to clear. One row per call is deliberately not kept — a batch of
-    30 proposals times 4 providers would bury the record in samples nothing
-    reads back.
-    """
+    """One sub-stage's elapsed seconds, aggregated over a batch; `max` is the
+    slowest single call, the number a per-call timeout would have to clear."""
     total: float = 0.0
     max: float = 0.0
     calls: int = 0
@@ -125,23 +148,8 @@ class SubTiming:
 
 @dataclass
 class LLMStage:
-    """One LLM stage's retry accounting (planner / proposer / responder).
-
-    Without it a stage timing silently contains its own 429 backoff and, on the
-    OWNER-13 path, a whole second provider attempt — so the p95 a budget is set
-    from bakes in the retry that budget is supposed to contain. `attempts`
-    counts every provider call the stage made, the fallback provider's included;
-    `fallback` is what tells them apart.
-
-    `served_provider`/`served_model` name the pair that authored the answer the
-    pipeline ACCEPTED from this role — stamped at the acceptance point, and
-    overwritten by a later accepted answer when the role runs twice in one turn
-    (the responder does, when §13 repair drops every pick), so the last one is
-    what shipped. An acceptance later discarded whole withdraws its own stamp
-    (`discard_served`). Both null means nothing this role wrote reached the
-    listener: the turn degraded deterministically, whatever `fallback` says
-    about the attempt.
-    """
+    """One LLM stage's retry accounting (planner / proposer / responder), so a
+    stage timing is readable apart from its backoff and fallback attempts."""
     attempts: int = 0
     backoff_seconds: float = 0.0
     fallback: bool = False
@@ -151,167 +159,190 @@ class LLMStage:
 
 @dataclass(frozen=True)
 class RoleModel:
-    """The provider+model a role is CONFIGURED as. Who actually answered is
-    `llm[role].served_*` — only ever set for roles that ran, while this section
-    names every role's assignment, arm-identifying the whole row."""
+    """The provider+model a role is CONFIGURED as; who actually answered is
+    `llm[role].served_*`."""
     provider: str
     model: str
 
 
 def _resolved_models() -> dict[str, RoleModel]:
-    """Provider+model per role as llm/roles.py resolves them (the same path
-    /health reports). Captured per request: without it no timing row is
-    attributable to the model that produced it, and comparing models is the
-    point of collecting them."""
+    """Provider+model per role as llm/roles.py resolves them, captured per
+    request so every timing is attributable to the model that produced it."""
     return {
         role: RoleModel(provider, model)
         for role, (provider, model) in role_assignment().items()
     }
 
 
+def _emit_payload_once(payload: Mapping[str, Any], *, strict: bool) -> bool:
+    """Write one row unless this process already wrote this request_id.
+    A suppressed repeat counts as success except under ``strict``."""
+    request_id = payload.get("request_id")
+    if not isinstance(request_id, str):
+        return False
+    if request_id in _emitted_request_ids:
+        if strict:
+            logger.error(
+                "strict telemetry emission suppressed: request %s already emitted "
+                "in this process", request_id,
+            )
+            return False
+        return True
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        _telemetry.info("%s", encoded)
+    except Exception:
+        if strict:
+            raise
+        logger.exception("telemetry row lost for request %s", request_id)
+        return False
+    _remember_emitted(request_id)
+    return True
+
+
+def validate_durable_telemetry_payload(payload: object, request_id: str) -> None:
+    """Validate the current telemetry snapshot carried by a durable job."""
+    from app.services.persistence_outbox import MalformedPayloadError
+
+    if not isinstance(payload, Mapping):
+        raise MalformedPayloadError("persistence telemetry must be an object")
+    if set(payload) != _TELEMETRY_PAYLOAD_FIELDS:
+        raise MalformedPayloadError("persistence telemetry has invalid fields")
+    if payload["schema_version"] != TELEMETRY_SCHEMA_VERSION:
+        raise MalformedPayloadError("persistence telemetry schema version is invalid")
+    if payload["request_id"] != request_id:
+        raise MalformedPayloadError(
+            "persistence telemetry request_id does not match the job"
+        )
+
+
 @dataclass(frozen=True)
-class NoveltyOverlap:
-    """§5.8's numerator and denominator. The `novelty_overlap_warning` funnel
-    key collapses them to a 0/1 flag; §15's novelty metric needs the raw pair."""
+class ProfileGenreOverlap:
+    """The novelty metric's numerator and denominator; the
+    `novelty_overlap_warning` funnel key collapses them to a 0/1 flag."""
     overlapping: int
     delivered: int
 
 
 @dataclass
 class RequestRecord:
-    request_id: str = field(default_factory=lambda: uuid4().hex[:12])
-    started: float = field(default_factory=perf_counter)
-    # How the turn ended, set by `failed` for everything but a clean one. "ok"
-    # means the request completed — what it produced is `planner_action`'s to
-    # say. Anything else means the row is not a completed turn and an aggregator
-    # must drop it before averaging: a request that died mid-pipeline still
-    # emits, and its timings, funnel and per-track rows are all partial (the
-    # tracks are captured before the persist commit, so a failed commit leaves
-    # rows for tracks nobody was ever shown). "skipped" is the measurement
-    # harness's mark for a planner action it deliberately does not execute —
-    # the row is real up to the planner and missing every stage after it.
+    request_id: str = field(default_factory=lambda: uuid4().hex)
+    emission_id: str = field(default_factory=lambda: uuid4().hex)
+    schema_version: int = TELEMETRY_SCHEMA_VERSION
+    started: float | None = None
+    clock: Callable[[], float] = field(default=monotonic, repr=False, compare=False)
+    # How the turn ended, set by `failed` for everything but a clean one.
+    # Anything but "ok" carries partial timings; aggregators must drop the row.
     outcome: str = "ok"
-    # Whether the turn reached the listener through a failure path: a stage
-    # degraded to a deterministic fallback (the §3.1 planner templates, the
-    # OWNER-7 responder/chitchat/profile templates) or §12 answered
-    # empty-handed. ORTHOGONAL to `outcome`, which describes how the REQUEST
-    # ended — the outage-apology turn is "ok" AND degraded, and an aggregator
-    # that counts it as a served turn averages its near-zero timings into the
-    # p95.
-    #
-    # A plain flag because the cause is already named on the row, and a second
-    # copy could only disagree with it: `proposer_failed`, `responder_fallback`,
-    # `validation_dropped_all` and `ranked`/`delivered` in the funnel;
-    # `planner_action` for the planner and route templates, with the presence of
-    # a `responder` timing separating a failed chitchat reply from the planner
-    # outage that never called one.
+    # Whether the turn reached the listener through a failure path. Orthogonal to
+    # `outcome` — the outage-apology turn is "ok" AND degraded.
     degraded: bool = False
     error: str | None = None
     timings: dict[str, float] = field(default_factory=dict)
-    # Sub-timings, namespaced under the top-level stage that owns them, so an
-    # aggregator can tell what the verification stage cost from what spotify
-    # cost inside it.
+    # Namespaced under the top-level stage that owns them.
     substages: dict[str, dict[str, SubTiming]] = field(default_factory=dict)
     llm: dict[str, LLMStage] = field(default_factory=dict)
     models: dict[str, RoleModel] = field(default_factory=_resolved_models)
-    # The §15 funnel's home. Its contract is unchanged — int counters only,
-    # passed around as a plain dict by the §12 cause helpers.
+    # Int counters only, passed as a plain dict by the shortage-cause helpers.
     funnel: dict[str, int] = field(default_factory=dict)
-    # Every planner action produces a row, so the aggregator needs to slice by
-    # it: the contradictory-intent cohort is answered by a clarifying question
-    # and never reaches the recommend path at all.
     planner_action: str | None = None
-    # §6.1's conflict reason, set when the constraint builder overrode a
-    # `recommend` plan with a clarifying question. `planner_action` then carries
-    # the authoritative outcome ("ask_followup"), and this is what tells that
-    # override apart from an ask_followup the planner itself emitted.
+    # Set when the constraint builder overrode a `recommend` plan with a
+    # question, telling it apart from one the planner itself emitted.
     conflict_override: str | None = None
     planner_flags: list[str] = field(default_factory=list)
-    # §15d switches: the comparator arms and the no-persist campaign switch.
-    # Per-request rather than per-process: `get_settings` is lru_cached, so a
-    # settings-level switch cannot be flipped between two runs inside one
-    # harness process, and every emitted row self-describes what produced it.
-    #
-    # Three states, and the difference between the last two is the whole point:
-    # a key is ABSENT when the arm was not asked for, False when it was asked
-    # for and the site it switches never ran (a more_by turn skips the proposer
-    # entirely, a request with no resolved seed gathers no hints either way),
-    # True when it applied. An aggregator groups rows by arm, so a row claiming
-    # an ablation that a full-pipeline row would have matched exactly silently
-    # poisons the comparison — hence `apply_arm`, called AT the site.
+    # Three states: absent when the arm was not asked for, False when it was and
+    # the site it switches never ran, True when it applied — see `apply_arm`.
     arms: dict[str, bool] = field(default_factory=dict)
     tracks: list[DeliveredTrack] = field(default_factory=list)
-    novelty_overlap: NoveltyOverlap | None = None
+    candidate_pool: list[PoolTrack] = field(default_factory=list)
+    # The v2 response path opts into outbox deferral; direct enrichment callers
+    # keep the immediate cache write.
+    defer_enrichment_cache: bool = False
+    enrichment_cache: list[dict[str, Any]] = field(default_factory=list)
+    profile_genre_overlap: ProfileGenreOverlap | None = None
+    response_delivery: dict[str, Any] = field(
+        default_factory=lambda: {
+            "status": "not_delivered",
+            "delivered_tracks": [],
+            "delivered_count": 0,
+        }
+    )
+    database_persistence: dict[str, Any] = field(
+        default_factory=lambda: {
+            "mode": "persist",
+            "status": "not_started",
+            "error": None,
+        }
+    )
+    persistence_job_id: int | None = None
+    persistence_state: str = "not_started"
+    telemetry_state: str = "pending"
+    _frozen_payload: dict[str, Any] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _finalized: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Start a fresh task-local telemetry scope for every request record."""
+        if self.started is None:
+            self.started = self.clock()
+        if NO_PERSIST in self.arms:
+            self.arms[NO_PERSIST] = True
+        reset_fallback_counts()
 
     @property
     def total(self) -> float:
-        return perf_counter() - self.started
+        return self.clock() - self.started
+
+    def drain_llm_counts(self) -> dict[str, int]:
+        """Fold and clear fallback and truncation counts exactly once."""
+        counts = drain_counts()
+        self.funnel.update(counts)
+        return counts
 
     @property
     def delivered_sources(self) -> dict[str, int]:
-        """Provider distribution of the DELIVERED tracks. Not the response's
-        `source_counts`, which is the post-verification population."""
+        """Provider distribution of the DELIVERED tracks, unlike the response's
+        `source_counts` over the post-verification population."""
         return dict(Counter(track.source for track in self.tracks))
 
     @contextmanager
     def stage(self, name: str) -> Iterator[None]:
-        """Record `name`'s elapsed seconds. Timing only — it never cancels and
-        never raises on overrun; §14 adds the deadline to this same wrapper.
-
-        Accumulates rather than overwrites: a stage can run twice in one turn
-        (the responder answers again in no-candidates mode when §13 repair
-        drops every pick), and what a budget is spent against is the sum.
-        """
-        start = perf_counter()
+        """Record `name`'s elapsed seconds; timing only, never cancels.
+        Accumulates, since a stage can run twice in one turn."""
+        start = self.clock()
         try:
             yield
         finally:
-            self.timings[name] = self.timings.get(name, 0.0) + perf_counter() - start
+            self.timings[name] = self.timings.get(name, 0.0) + self.clock() - start
 
     @contextmanager
     def substage(self, stage: str, name: str) -> Iterator[None]:
-        """Record one call's elapsed seconds under `stage`. Same timing-only
-        contract as `stage`; the aggregation is `SubTiming`'s."""
-        start = perf_counter()
+        """Record one call's elapsed seconds under `stage`, aggregated by
+        `SubTiming`."""
+        start = self.clock()
         try:
             yield
         finally:
             section = self.substages.setdefault(stage, {})
-            section.setdefault(name, SubTiming()).add(perf_counter() - start)
+            section.setdefault(name, SubTiming()).add(self.clock() - start)
 
     def apply_arm(self, name: str) -> bool:
         """Whether `name` is switched on here, marking it as having applied.
-
-        Called at the site the arm changes and past whatever makes that site
-        reachable, so what the row reports is what the request actually ran
-        rather than what it was asked for (see `arms`).
-        """
+        Call at the site the arm changes, past whatever makes it reachable."""
         if name not in self.arms:
             return False
         self.arms[name] = True
         return True
 
     def llm_stage(self, role: str) -> LLMStage:
-        """The role's retry accounting, created on first use. Mutated in place
-        by the retry loop, which has too many exits to report at each one."""
+        """The role's retry accounting, created on first use and mutated in
+        place."""
         return self.llm.setdefault(role, LLMStage())
 
     def served(self, role: str, *, by_fallback: bool = False) -> None:
-        """Attribute `role`'s accepted answer to the provider+model that wrote
-        it, onto `llm[role]`. Without the stamp a row names the primary as the
-        author of an answer the secondary wrote, which silently misattributes
-        samples in the model comparison they are collected for.
-
-        Called where the answer is ACCEPTED as usable, never where it merely
-        parses: a payload the pipeline goes on to reject (either responder mode
-        on a blank §13 message) must credit no one.
-
-        The fallback pair is resolved here rather than handed in: the failover
-        sites hold a provider object, not the pair behind it. A role whose
-        fallback pair is not configured leaves the stage unstamped — this runs
-        inside the failover's own machinery and must not be able to decide
-        whether the failover works.
-        """
+        """Attribute `role`'s accepted answer to the provider+model that wrote it.
+        Call where the answer is ACCEPTED as usable, not where it merely parses."""
         if by_fallback:
             assignment = fallback_assignment(role)
             if assignment is None:
@@ -325,33 +356,77 @@ class RequestRecord:
         stage.served_model = model
 
     def discard_served(self, role: str) -> None:
-        """Withdraw `role`'s credit: the answer it named was accepted and then
-        thrown away whole (§13 repair dropping every pick), so nothing it wrote
-        reached the listener. A later accepted answer re-stamps; none leaves the
-        pair null, which is what a deterministically-degraded turn must read as.
-        """
+        """Withdraw `role`'s credit: its accepted answer was thrown away whole,
+        so a null pair reads as nothing it wrote reaching the listener."""
         stage = self.llm_stage(role)
         stage.served_provider = None
         stage.served_model = None
 
     def failed(self, exc: BaseException) -> None:
-        """How the turn ended when it did not end cleanly.
-
-        `BaseException`, because `asyncio.CancelledError` is not an `Exception`:
-        a handler that misses it leaves the default "ok" on a request nobody was
-        served. Cancellation is its own outcome and carries no `error` — nothing
-        failed, the request went away — and an aggregator counts the two apart.
-        """
+        """How the turn ended when it did not end cleanly. `BaseException`
+        because `asyncio.CancelledError` is not an `Exception`."""
         if isinstance(exc, asyncio.CancelledError):
             self.outcome = "cancelled"
             return
         self.outcome = "error"
         self.error = f"{type(exc).__name__}: {exc}"
 
-    def payload(self) -> dict:
-        """The batch harness's row for this request."""
+    def set_response_delivery(
+        self, delivered_tracks: list[Mapping[str, Any]]
+    ) -> None:
+        self.response_delivery = {
+            "status": "delivered",
+            "delivered_tracks": [dict(track) for track in delivered_tracks],
+            "delivered_count": len(delivered_tracks),
+        }
+
+    def fail_persistence_enqueue(self, *, cancelled: bool = False) -> None:
+        """Record a durable enqueue failure without exposing its cause. Emits
+        immediately, so the route's later ``failed(exc)`` never reaches the row."""
+        self.database_persistence = {
+            "mode": "persist",
+            "status": "enqueue_failed",
+            "error": "durable persistence enqueue failed",
+        }
+        self.persistence_state = "enqueue_failed"
+        if cancelled:
+            self.outcome = "cancelled"
+            self.error = None
+        else:
+            self.outcome = "error"
+            self.error = "durable persistence enqueue failed"
+        self.telemetry_state = "pending"
+        self._update_frozen_lifecycle()
+        self._finalized = True
+        self.emit()
+
+    def collect_enrichment_cache(
+        self, artist_key: str, title_key: str, payload: Mapping[str, Any]
+    ) -> None:
+        entry = {
+            "artist_key": artist_key,
+            "title_key": title_key,
+            "payload": dict(payload),
+        }
+        self.enrichment_cache = [
+            cached
+            for cached in self.enrichment_cache
+            if (cached.get("artist_key"), cached.get("title_key"))
+            != (artist_key, title_key)
+        ]
+        self.enrichment_cache.append(entry)
+
+    def _payload_dict(self) -> dict[str, Any]:
+        def track_payload(track: DeliveredTrack | PoolTrack) -> dict[str, Any]:
+            payload = asdict(track)
+            if payload["artist_id"] is None:
+                del payload["artist_id"]
+            return payload
+
         return {
+            "schema_version": self.schema_version,
             "request_id": self.request_id,
+            "emission_id": self.emission_id,
             "outcome": self.outcome,
             "degraded": self.degraded,
             "error": self.error,
@@ -385,46 +460,249 @@ class RequestRecord:
             "planner_flags": self.planner_flags,
             "arms": self.arms,
             "delivered_sources": self.delivered_sources,
-            "novelty_overlap": (
-                asdict(self.novelty_overlap) if self.novelty_overlap else None
+            "profile_genre_overlap": (
+                asdict(self.profile_genre_overlap) if self.profile_genre_overlap else None
             ),
-            "tracks": [asdict(track) for track in self.tracks],
+            "candidate_pool": [track_payload(track) for track in self.candidate_pool],
+            "tracks": [track_payload(track) for track in self.tracks],
+            "enrichment_cache": self.enrichment_cache,
+            "response_delivery": self.response_delivery,
+            "database_persistence": self.database_persistence,
+            "persistence_job_id": self.persistence_job_id,
+            "persistence_state": self.persistence_state,
+            "telemetry_state": self.telemetry_state,
         }
 
-    def emit(self) -> None:
-        """One JSON line per request. Data, not a log message: the line carries
-        no timestamp, level or prefix (see logging_config.TELEMETRY_LOGGER).
+    def freeze(self) -> dict[str, Any]:
+        """Freeze the finalized response evidence and timings once."""
+        if self._frozen_payload is None:
+            self._frozen_payload = json.loads(
+                json.dumps(self._payload_dict(), ensure_ascii=False, allow_nan=False)
+            )
+        return self._frozen_payload
 
-        Called by whoever created the record, once, covering every exit from
-        the route — including the actions that never reach the pipeline.
+    def _update_frozen_lifecycle(self) -> None:
+        if self._frozen_payload is None:
+            return
+        self._frozen_payload.update(
+            {
+                "outcome": self.outcome,
+                "degraded": self.degraded,
+                "error": self.error,
+                "response_delivery": json.loads(
+                    json.dumps(self.response_delivery, ensure_ascii=False, allow_nan=False)
+                ),
+                "database_persistence": json.loads(
+                    json.dumps(self.database_persistence, ensure_ascii=False, allow_nan=False)
+                ),
+                "persistence_job_id": self.persistence_job_id,
+                "persistence_state": self.persistence_state,
+                "telemetry_state": self.telemetry_state,
+            }
+        )
 
-        The one guarded call on the request path, and guarded for a reason
-        rather than out of caution: every caller emits from a `finally`, so an
-        unserialisable payload or a broken handler would replace the request's
-        result or mask the exception on its way out. Measurement must not be
-        able to change what it measures — a lost row is the cheaper failure.
-        """
+    async def finalize(
+        self,
+        *,
+        session_id: str | None = None,
+        db: AsyncSession | None = None,
+        persistence_payload: Mapping[str, Any] | None = None,
+        outbox=None,
+    ):
+        """Finalize response evidence and enqueue its durable persistence job.
+        Only the enqueue: the worker emits the authoritative row afterwards."""
+        from app.services.persistence_outbox import (
+            PersistenceEnqueueError,
+            get_bound_outbox,
+            get_configured_outbox,
+        )
+
+        if self._finalized:
+            return None
+
+        if NO_PERSIST in self.arms:
+            self.arms[NO_PERSIST] = True
+            self.database_persistence = {
+                "mode": "no_persist",
+                "status": "skipped",
+                "error": None,
+            }
+            self.persistence_state = "skipped"
+            self.telemetry_state = "pending"
+            self.freeze()
+            self._update_frozen_lifecycle()
+            self._finalized = True
+            self.emit(strict=True)
+            return None
+
+        if session_id is None or persistence_payload is None:
+            raise ValueError("persist finalization needs a session and payload")
+
+        self.database_persistence = {
+            "mode": "persist",
+            "status": "pending",
+            "error": None,
+        }
+        self.persistence_state = "pending"
+        frozen = self.freeze()
+        durable_payload = {
+            **dict(persistence_payload),
+            "schema_version": PERSISTENCE_PAYLOAD_VERSION,
+            "request_id": self.request_id,
+            "emission_id": self.emission_id,
+            "session_id": session_id,
+            "enrichment_cache": frozen["enrichment_cache"] or list(
+                persistence_payload.get("enrichment_cache", [])
+            ),
+            "response_delivery": frozen["response_delivery"],
+            "evidence": {
+                "tracks": frozen["tracks"],
+                "candidate_pool": frozen["candidate_pool"],
+            },
+            "telemetry": frozen,
+        }
         try:
-            _telemetry.info("%s", json.dumps(self.payload(), ensure_ascii=False))
+            if db is None:
+                raise PersistenceEnqueueError("durable persistence enqueue needs a session")
+            if outbox is None:
+                outbox = get_bound_outbox(db) or get_configured_outbox()
+            await outbox.start()
+            result = await outbox.enqueue_and_commit(
+                db,
+                self.request_id,
+                session_id,
+                durable_payload,
+                payload_schema_version=PERSISTENCE_PAYLOAD_VERSION,
+            )
+        except BaseException as enqueue_error:
+            # BaseException, not Exception: emit() short-circuits on a "pending"
+            # persistence_state, so a cancelled request would emit no row at all.
+            if db is not None:
+                try:
+                    await db.rollback()
+                except Exception as rollback_error:
+                    logger.warning(
+                        "persistence enqueue rollback failed: %s",
+                        type(rollback_error).__name__,
+                    )
+            cancelled = isinstance(enqueue_error, asyncio.CancelledError)
+            # Ambiguous commit: a cancellation or driver timeout can fire after
+            # the INSERT committed, so read back before declaring failure.
+            persisted = None
+            if outbox is not None:
+                try:
+                    persisted = await outbox.get_job(self.request_id)
+                except Exception as readback_error:
+                    logger.warning(
+                        "persistence enqueue readback failed for %s: %s",
+                        self.request_id, type(readback_error).__name__,
+                    )
+            if persisted is not None:
+                logger.warning(
+                    "persistence enqueue raised after persisting request %s (%s); "
+                    "treating as enqueued", self.request_id, type(enqueue_error).__name__,
+                )
+                self.persistence_job_id = persisted.id
+                self._update_frozen_lifecycle()
+                self._finalized = True
+                outbox.notify()
+                if cancelled:
+                    raise
+                return persisted
+            self.fail_persistence_enqueue(cancelled=cancelled)
+            if (
+                cancelled
+                or isinstance(enqueue_error, PersistenceEnqueueError)
+                or not isinstance(enqueue_error, Exception)
+            ):
+                raise
+            raise PersistenceEnqueueError(
+                "durable persistence enqueue failed"
+            ) from enqueue_error
+
+        self.persistence_job_id = result.id
+        self._update_frozen_lifecycle()
+        self._finalized = True
+        outbox.notify()
+        return result.job
+
+    def payload(self) -> dict:
+        """The batch harness's row for this request."""
+        return self._frozen_payload or self._payload_dict()
+
+    def emit(self, *, strict: bool = False) -> bool:
+        """One JSON line per request; data, not a log message. Guarded because
+        callers emit from a `finally`, unless `strict` asks it to raise."""
+        try:
+            if self.persistence_state == "pending":
+                return False
+            self.telemetry_state = "emitted"
+            self._update_frozen_lifecycle()
+            emitted = _emit_payload_once(self.payload(), strict=strict)
+            if not emitted:
+                self.telemetry_state = "failed"
+                self._update_frozen_lifecycle()
+            return emitted
         except Exception:
+            self.telemetry_state = "failed"
+            self._update_frozen_lifecycle()
+            if strict:
+                raise
             logger.exception("telemetry row lost for request %s", self.request_id)
+            return False
+        finally:
+            reset_fallback_counts()
 
 
 def substage(
     record: RequestRecord | None, stage: str, name: str
 ) -> AbstractContextManager[None]:
-    """`RequestRecord.substage`, tolerant of a caller that keeps no record.
-
-    Every stage owning sub-timings is reachable without one (tests call them
-    directly), and a null context here is what keeps `if record is not None`
-    out of the fan-out loops."""
+    """`RequestRecord.substage`, tolerant of a caller that keeps no record, so
+    the fan-out loops stay free of `if record is not None`."""
     return record.substage(stage, name) if record is not None else nullcontext()
+
+
+async def emit_persistence_job(job) -> None:
+    """Emit the immutable telemetry snapshot carried by a durable job. Raises
+    when the process-local dedup suppressed the row, so it stays owed."""
+    from app.services.persistence_outbox import (
+        MalformedPayloadError,
+        PermanentTelemetryError,
+    )
+
+    raw = job.payload.get("telemetry") if isinstance(job.payload, Mapping) else None
+    if not isinstance(raw, Mapping):
+        raise MalformedPayloadError("persistence job has no telemetry snapshot")
+    validate_durable_telemetry_payload(raw, job.request_id)
+    payload = json.loads(json.dumps(raw, ensure_ascii=False, allow_nan=False))
+    persistence_succeeded = job.state == "succeeded"
+    persistence_status = "committed" if persistence_succeeded else "failed"
+    payload.update(
+        {
+            "persistence_job_id": job.id,
+            "persistence_state": job.state,
+            "telemetry_state": "emitted",
+            "database_persistence": {
+                "mode": "persist",
+                "status": persistence_status,
+                "error": None if persistence_succeeded else "durable persistence failed",
+            },
+        }
+    )
+    if not _emit_payload_once(payload, strict=True):
+        raise PermanentTelemetryError(
+            f"telemetry row for request {job.request_id!r} was already emitted "
+            "in this process"
+        )
 
 
 def llm_stage(record: RequestRecord | None, role: str) -> LLMStage:
     """`RequestRecord.llm_stage`, same tolerance: a detached accounting object
-    when there is no record, so the retry loops never branch on it."""
-    return record.llm_stage(role) if record is not None else LLMStage()
+    when there is no record, whose task-local counters reset here."""
+    if record is None:
+        reset_fallback_counts()
+        return LLMStage()
+    return record.llm_stage(role)
 
 
 def served(record: RequestRecord | None, role: str, *, by_fallback: bool = False) -> None:
@@ -435,17 +713,12 @@ def served(record: RequestRecord | None, role: str, *, by_fallback: bool = False
 
 
 def apply_arm(record: RequestRecord | None, name: str) -> bool:
-    """`RequestRecord.apply_arm`, same tolerance: no record is no arm, which is
-    what keeps production and every direct caller on the default path."""
+    """`RequestRecord.apply_arm`, same tolerance: no record is no arm, so every
+    direct caller stays on the default path."""
     return record is not None and record.apply_arm(name)
 
 
 def persisting(record: RequestRecord | None) -> bool:
     """Whether this request may write, i.e. NO_PERSIST is not switched on.
-
-    Guards every write on the request path: a measurement run must not mutate
-    the state it measures, or repeated runs read a growing blocklist and
-    "variance across repetitions" becomes state drift. Reads are untouched — a
-    campaign run still needs the real profile and the real blocklist as input.
-    """
+    Guards every write on the request path; reads are untouched."""
     return not apply_arm(record, NO_PERSIST)

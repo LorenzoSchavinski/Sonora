@@ -13,10 +13,8 @@ logger = logging.getLogger(__name__)
 API_BASE = "https://api.deezer.com"
 _TIMEOUT = 8.0
 _THROTTLE_SECONDS = 0.2
-# Artist-search results weighed against each other before one is picked
-# (see _resolve_artist_id). Deep enough to reach past the decoy accounts that
-# crowd the head of a common-name search; that the winner bears the queried name
-# at all is the name check's job, not this bound's.
+# Artist-search results weighed against each other in `_resolve_artist_id`.
+# Deep enough to reach past the decoys crowding a common-name search.
 _SEARCH_CANDIDATES = 5
 
 _client: httpx.AsyncClient | None = None
@@ -24,35 +22,21 @@ _quota_hit = False
 
 
 class DeezerUnavailable(Exception):
-    """Deezer never answered: a transport failure, an API error payload, or the
-    quota.
+    """Deezer never answered: transport failure, API error payload, or quota, as
+    distinct from a search that ran and matched nothing."""
 
-    Strictly distinct from a search that ran and matched nothing. Only
-    `_resolve_artist_id` and `artist_top_tracks` raise it — the more_by
-    discography fallback turns their emptiness into a claim about the artist's
-    catalog. Enrichment (`lookup_track`) and the hint path (`related_artists`)
-    stay best-effort and keep degrading to None / []. Same split as
-    MusicBrainzUnavailable in mb_lookup.
-    """
+
+class DeezerTransportError(DeezerUnavailable):
+    """Deezer could not complete the request."""
+
+
+class DeezerMalformedPayload(DeezerUnavailable):
+    """Deezer answered, but its payload violated the endpoint contract."""
 
 
 class DeezerIdentityUnconfirmed(Exception):
-    """`/search/artist` answered with results, and none of them bears the name
-    we asked for.
-
-    A third outcome, distinct from both of the others. Deezer was reached, so
-    this is not DeezerUnavailable; and it never reported an artist it holds
-    nothing for, so it is not an empty answer either. The search is fuzzy: for
-    an obscure name every result can be a famous near-match, and all that
-    establishes is that we could not identify the artist — never that their
-    catalog is empty.
-
-    Raised rather than folded into None because the more_by discography fallback
-    turns an empty listing into "this catalog holds nothing for that artist".
-    Behind an unconfirmed identity that claim is about somebody else, so the
-    fallback skips the source instead of counting it as one that answered
-    (services/artist_discography.py).
-    """
+    """`/search/artist` answered and no result bears the name we asked for — a third
+    outcome, so callers skip the source instead of claiming an empty catalog."""
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -74,24 +58,31 @@ async def _get_json(
     try:
         response = await _get_client().get(f"{API_BASE}{path}", params=params)
         response.raise_for_status()
+    except Exception as exc:
+        logger.warning("Deezer API request failed for %s: %s", path, exc)
+        raise DeezerTransportError(f"deezer {path} did not answer") from exc
+    try:
         data = response.json()
     except Exception as exc:
-        print(f"[deezer-lookup] http error for {path}: {type(exc).__name__}: {exc}", flush=True)
-        logger.warning("Deezer API request failed for %s: %s", path, exc)
-        return None
-    if not isinstance(data, dict) or data.get("error"):
-        error_payload = data.get("error") if isinstance(data, dict) else data
-        if isinstance(error_payload, dict) and error_payload.get("code") == 4:
+        logger.warning("Deezer API returned invalid JSON for %s", path)
+        raise DeezerMalformedPayload(f"deezer {path} answered unreadably") from exc
+    if not isinstance(data, dict):
+        logger.warning("Deezer API returned a %s for %s, not an object", type(data).__name__, path)
+        raise DeezerMalformedPayload(f"deezer {path} answered unreadably")
+    error_payload = data.get("error")
+    if "error" in data and error_payload is not None:
+        if not isinstance(error_payload, dict):
+            raise DeezerMalformedPayload(f"deezer {path} returned a malformed error")
+        if error_payload.get("code") == 4:
             global _quota_hit
             if not _quota_hit:
-                print(
-                    f"[deezer-lookup] quota exceeded (code 4) for {path} — suppressing further quota warnings this session",
-                    flush=True,
+                logger.info(
+                    "quota exceeded (code 4) for %s — suppressing further quota warnings this session",
+                    path,
                 )
                 _quota_hit = True
-            return None
-        print(f"[deezer-lookup] api error for {path}: {error_payload}", flush=True)
-        return None
+        logger.warning("api error for %s: %s", path, error_payload)
+        raise DeezerTransportError(f"deezer {path} returned an API error")
     return data
 
 
@@ -100,12 +91,13 @@ async def _require_json(
     *,
     params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """`_get_json` for the paths that may not confuse the two. Same request,
-    opposite contract: the None `_get_json` folds every failure into raises here
-    instead of reading downstream as an answer of "nothing"."""
+    """`_get_json` for the paths that may not confuse a miss with a failure: what it
+    folds into None raises here instead."""
     data = await _get_json(path, params=params)
     if data is None:
-        raise DeezerUnavailable(f"deezer {path} did not answer")
+        raise DeezerTransportError(f"deezer {path} did not answer")
+    if not isinstance(data, dict):
+        raise DeezerMalformedPayload(f"deezer {path} answered unreadably")
     return data
 
 
@@ -114,32 +106,68 @@ def _search_query(title: str, artist: str) -> str:
 
 
 def _first_search_result(data: dict[str, Any] | None) -> dict[str, Any] | None:
-    items = (data or {}).get("data") or []
+    if data is None:
+        raise DeezerTransportError("deezer search did not answer")
+    if not isinstance(data, dict):
+        raise DeezerMalformedPayload("deezer search was not an object")
+    if "data" not in data:
+        raise DeezerMalformedPayload("deezer search omitted data")
+    items = data["data"]
+    if not isinstance(items, list):
+        raise DeezerMalformedPayload("deezer search data was not a list")
     if not items:
         return None
-    item = items[0]
-    return item if isinstance(item, dict) else None
+    if any(not isinstance(item, dict) for item in items):
+        raise DeezerMalformedPayload("deezer search data contained a non-object")
+    return items[0]
 
 
 def _deezer_id(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
+def _fan_count(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
 def _album_id(track: dict[str, Any]) -> int | None:
-    album = track.get("album") or {}
-    album_id = album.get("id") if isinstance(album, dict) else None
-    return _deezer_id(album_id)
+    if "album" not in track or track["album"] is None:
+        return None
+    album = track["album"]
+    if not isinstance(album, dict):
+        raise DeezerMalformedPayload("deezer track album was not an object")
+    if "id" not in album or album["id"] is None:
+        return None
+    album_id = _deezer_id(album["id"])
+    if album_id is None:
+        raise DeezerMalformedPayload("deezer track album id was invalid")
+    return album_id
 
 
 def _genres(album: dict[str, Any] | None) -> list[str]:
-    genre_data = (album or {}).get("genres") or {}
-    data = genre_data.get("data") if isinstance(genre_data, dict) else []
-    items = data if isinstance(data, list) else []
+    if album is None:
+        return []
+    if not isinstance(album, dict):
+        raise DeezerMalformedPayload("deezer album was not an object")
+    genre_data = album.get("genres")
+    if genre_data is None:
+        return []
+    if not isinstance(genre_data, dict):
+        raise DeezerMalformedPayload("deezer album genres was not an object")
+    data = genre_data.get("data")
+    if data is None:
+        return []
+    if not isinstance(data, list):
+        raise DeezerMalformedPayload("deezer album genre data was not a list")
+    if any(not isinstance(item, dict) for item in data):
+        raise DeezerMalformedPayload("deezer album genres contained a non-object")
+    items = data
     genres: list[str] = []
     for item in items:
-        if not isinstance(item, dict):
-            continue
-        name = (item.get("name") or "").strip()
+        name_value = item.get("name")
+        if name_value is not None and not isinstance(name_value, str):
+            raise DeezerMalformedPayload("deezer album genre name was invalid")
+        name = (name_value or "").strip()
         if name:
             genres.append(name)
     return genres
@@ -149,7 +177,6 @@ def _pick(track: dict[str, Any], genres: list[str]) -> dict[str, Any]:
     out: dict[str, Any] = {"genres": genres}
     for source, target in [
         ("bpm", "bpm"),
-        ("isrc", "isrc"),
         ("release_date", "release_date"),
         ("preview", "preview_url"),
     ]:
@@ -161,7 +188,7 @@ def _pick(track: dict[str, Any], genres: list[str]) -> dict[str, Any]:
 
 async def _lookup_via_album_id(album_id: str) -> dict[str, Any] | None:
     """Fast path used when the caller already knows the deezer album id."""
-    album = await _get_json(f"/album/{album_id}")
+    album = await _require_json(f"/album/{album_id}")
     if not album:
         return None
     genres = _genres(album)
@@ -180,12 +207,9 @@ async def lookup_track(
     result = await _lookup_track_inner(title, artist, album_id)
     n_genres = len((result or {}).get("genres") or [])
     if result is None or n_genres == 0:
-        print(f"[deezer-lookup] miss: {label_artist} — {label_title}", flush=True)
+        logger.debug("miss: %s — %s", label_artist, label_title)
     else:
-        print(
-            f"[deezer-lookup] hit: {label_artist} — {label_title} (genres={n_genres})",
-            flush=True,
-        )
+        logger.debug("hit: %s — %s (genres=%d)", label_artist, label_title, n_genres)
     return result
 
 
@@ -200,7 +224,7 @@ async def _lookup_track_inner(
     if album_id:
         return await _lookup_via_album_id(album_id)
 
-    search = await _get_json(
+    search = await _require_json(
         "/search/track",
         params={"q": _search_query(title, artist), "limit": 1},
     )
@@ -211,37 +235,31 @@ async def _lookup_track_inner(
 
     track_id = _deezer_id(track.get("id"))
     if track_id is None:
-        logger.debug("Deezer search result had no usable track id: %s - %s", artist, title)
-        return None
+        raise DeezerMalformedPayload("deezer search track id was invalid")
 
-    payload = await _get_json(f"/track/{track_id}")
-    if not payload:
-        return None
+    payload = await _require_json(f"/track/{track_id}")
+    if "id" not in payload or _deezer_id(payload["id"]) is None:
+        raise DeezerMalformedPayload("deezer track id was invalid")
     track = payload
 
     album = None
     album_id = _album_id(track)
     if album_id is not None:
-        album = await _get_json(f"/album/{album_id}")
+        album = await _require_json(f"/album/{album_id}")
 
     return _pick(track, _genres(album))
 
 
 def _text_name(candidate: dict[str, Any]) -> str:
-    """A search result's name for a log line, never empty so a rejection list
-    still shows how many results there were."""
+    """A result's name for a log line, never empty so a rejection list still
+    shows how many results there were."""
     name = candidate.get("name")
     return name.strip() if isinstance(name, str) and name.strip() else "?"
 
 
 def _names_the_artist(candidate: dict[str, Any], artist: str) -> bool:
-    """Whether a search result is the artist we asked for, by name.
-
-    §0 identity: the dedup key first, then the romanizing loose key only once
-    `opposite_scripts` proves the pair is a native-vs-Latin spelling of one name
-    (text_normalize) — the same script-gated rule every other comparison in the
-    codebase uses, so nothing here is tuned to a particular language.
-    """
+    """Whether a search result is the artist we asked for, by name: dedup key first,
+    then the loose key only once `opposite_scripts` gates it."""
     name = candidate.get("name")
     if not isinstance(name, str) or not name.strip():
         return False
@@ -250,33 +268,24 @@ def _names_the_artist(candidate: dict[str, Any], artist: str) -> bool:
     return opposite_scripts(name, artist) and loose_equal(name, artist)
 
 
-async def _resolve_artist_id(artist: str) -> int | None:
-    """The Deezer artist id for `artist`: the most-followed search result that
-    actually bears the name.
-
-    Three outcomes, because the callers owe the listener three different things.
-    None when the search ran and returned nothing at all — Deezer looked and has
-    no such artist. DeezerUnavailable when the search never ran. And
-    DeezerIdentityUnconfirmed when it returned results none of which bear the
-    name: the search happened, but it settled nothing about this artist.
-
-    Two independent tests decide the winner, and both are needed. `/search/artist`
-    is not ordered by popularity: for common names the first result is routinely
-    a near-zero-follower tribute or decoy account while the real artist sits a
-    few slots down with orders of magnitude more fans (found by the
-    discography-fallback pilot, on names as ordinary as "Drake"), so `nb_fan` is
-    what tells those apart. But the search is also fuzzy, and for an obscure
-    artist every result can be a famous near-match — there `nb_fan` alone picks a
-    stranger and attributes a whole "more by X" turn to them, so a result that
-    does not name the artist is not a candidate at all. Genuinely same-named
-    artists still fall to the follower count, which remains the only signal the
-    endpoint offers for them; that pick is logged, because it is the one place a
-    wrong attribution can still happen silently.
-    """
+async def _resolve_artist_id(artist: str) -> tuple[int | None, int | None]:
+    """The Deezer artist id for `artist`, plus the winner's follower count. Results
+    must name the artist to be candidates; among those, `nb_fan` decides."""
     search = await _require_json(
         "/search/artist", params={"q": artist, "limit": _SEARCH_CANDIDATES}
     )
-    results = [item for item in search.get("data") or [] if isinstance(item, dict)]
+    if "data" not in search or not isinstance(search["data"], list):
+        raise DeezerMalformedPayload("deezer artist search data was not a list")
+    results = search["data"]
+    for item in results:
+        if not isinstance(item, dict):
+            raise DeezerMalformedPayload("deezer artist search contained a non-object")
+        if "id" not in item or _deezer_id(item["id"]) is None:
+            raise DeezerMalformedPayload("deezer artist search id was invalid")
+        if "name" in item and not isinstance(item["name"], str):
+            raise DeezerMalformedPayload("deezer artist search name was invalid")
+        if "nb_fan" in item and item["nb_fan"] is not None and _fan_count(item["nb_fan"]) is None:
+            raise DeezerMalformedPayload("deezer artist search fan count was invalid")
     candidates = [item for item in results if _names_the_artist(item, artist)]
     if not candidates:
         if results:
@@ -290,7 +299,7 @@ async def _resolve_artist_id(artist: str) -> int | None:
                 f"deezer named no artist {artist!r}; rejected: {', '.join(rejected)}"
             )
         logger.debug("Deezer search returned no artist for: %s", artist)
-        return None
+        return None, None
     if len(candidates) > 1:
         logger.info(
             "Deezer returned %d artists named %r; taking the most followed of %s",
@@ -300,70 +309,76 @@ async def _resolve_artist_id(artist: str) -> int | None:
                 f"{_text_name(item)}({item.get('nb_fan') or 0})" for item in candidates
             ),
         )
-    best = max(candidates, key=lambda item: item.get("nb_fan") or 0)
-    winner_id = _deezer_id(best.get("id"))
-    if winner_id is None:
-        # A named winner with no usable id degrades this lookup to None just
-        # like a genuine "no such artist", so the two are indistinguishable to
-        # the caller without this line.
-        logger.debug(
-            "Deezer named winner %r for %r has no usable id: %r",
-            _text_name(best), artist, best.get("id"),
-        )
-    return winner_id
+    best = max(candidates, key=lambda item: _fan_count(item.get("nb_fan")) or 0)
+    return best["id"], _fan_count(best.get("nb_fan"))
+
+
+async def artist_fan_count(artist: str) -> int | None:
+    """The follower count of the artist `artist` resolves to, None when Deezer holds
+    no such artist. `_resolve_artist_id`'s typed outcomes propagate."""
+    _, nb_fan = await _resolve_artist_id(artist)
+    return nb_fan
 
 
 async def related_artists(artist: str, limit: int = 10) -> list[str]:
-    """Deezer's related-artist names for `artist`. Empty on miss or failure.
-
-    Hints are low-trust context that never becomes a claim about the music
-    (§6.2), so both resolution failures the discography fallback has to see — the
-    outage and the unconfirmed identity — are absorbed here rather than
-    propagated.
-    """
+    """Deezer's related-artist names for `artist`, empty on miss or failure: hints
+    never become a claim, so the outage is absorbed here."""
     if not artist:
         return []
     try:
-        artist_id = await _resolve_artist_id(artist)
+        artist_id, _nb_fan = await _resolve_artist_id(artist)
     except (DeezerUnavailable, DeezerIdentityUnconfirmed) as exc:
         logger.warning("Deezer artist resolution failed for %r: %s", artist, exc)
         return []
     if artist_id is None:
         return []
 
-    related = await _get_json(f"/artist/{artist_id}/related", params={"limit": limit})
+    try:
+        related = await _require_json(f"/artist/{artist_id}/related", params={"limit": limit})
+    except DeezerUnavailable as exc:
+        logger.warning("Deezer related artists failed for %r: %s", artist, exc)
+        return []
+    if "data" not in related or not isinstance(related["data"], list):
+        logger.warning("Deezer related artists returned malformed data for %r", artist)
+        return []
+    if any(not isinstance(item, dict) for item in related["data"]):
+        logger.warning("Deezer related artists returned a malformed item for %r", artist)
+        return []
     names: list[str] = []
-    for item in (related or {}).get("data") or []:
-        name = (item.get("name") or "").strip() if isinstance(item, dict) else ""
+    for item in related["data"]:
+        name_value = item.get("name")
+        if name_value is not None and not isinstance(name_value, str):
+            logger.warning("Deezer related artist name was malformed for %r", artist)
+            continue
+        name = (name_value or "").strip()
         if name:
             names.append(name)
     return names[:limit]
 
 
 async def artist_top_tracks(artist: str, limit: int) -> list[tuple[str, str]]:
-    """The artist's most-played tracks as (credit, title) pairs. Empty on an
-    artist Deezer does not hold; raises DeezerUnavailable when Deezer never
-    answered, and DeezerIdentityUnconfirmed when its search answered about
-    nobody we could identify as this artist — the more_by discography fallback
-    reports an empty window as a fact about the artist's catalog (§12), and
-    neither of those two is one.
-
-    Ordered by play count — the only order the endpoint has. Callers turning
-    this into recommendations must not let that order through (see
-    services/artist_discography.py).
-    """
+    """The artist's most-played tracks as (credit, title) pairs, empty for an artist
+    Deezer does not hold. Ordered by play count, the only order the endpoint has."""
     if not artist or limit <= 0:
         return []
-    artist_id = await _resolve_artist_id(artist)
+    artist_id, _nb_fan = await _resolve_artist_id(artist)
     if artist_id is None:
         return []
 
     top = await _require_json(f"/artist/{artist_id}/top", params={"limit": limit})
+    if "data" not in top or not isinstance(top["data"], list):
+        raise DeezerMalformedPayload("deezer artist top data was not a list")
+    if any(not isinstance(item, dict) for item in top["data"]):
+        raise DeezerMalformedPayload("deezer artist top contained a non-object")
     pairs: list[tuple[str, str]] = []
-    for item in top.get("data") or []:
-        if not isinstance(item, dict):
-            continue
+    for item in top["data"]:
         credit_of = item.get("artist")
+        if "artist" in item and credit_of is not None and not isinstance(credit_of, dict):
+            raise DeezerMalformedPayload("deezer artist top credit was not an object")
+        if isinstance(credit_of, dict) and "name" in credit_of and not isinstance(credit_of["name"], str):
+            raise DeezerMalformedPayload("deezer artist top credit name was invalid")
+        if "title" in item and not isinstance(item["title"], str):
+            raise DeezerMalformedPayload("deezer artist top title was invalid")
         credit = (credit_of.get("name") or "").strip() if isinstance(credit_of, dict) else ""
         title = (item.get("title") or "").strip()
         if credit and title:

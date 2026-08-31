@@ -1,11 +1,6 @@
-"""Responder prompt (spec §13, OWNER-7/8): renders the reply-writing LLM call.
-
-Two modes: recommend (ranked candidates in, picks out) and no-candidates
-(OWNER-8 — binding constraint facts in, honest explanation plus one refinement
-question out, picks empty). Prompts are English (doctrine rule 4); the OUTPUT
-mirrors the user's language via an explicit rule. Inputs are plain parameters
-and dataclasses shaped by the caller — this module renders, it never reads
-pipeline internals it does not need. Design doc: docs/v2_spec.md §13.
+"""Renders the reply-writing LLM call, in recommend mode (ranked candidates in,
+picks out) or no-candidates mode (constraint facts in, empty picks out).
+Prompts are English; a rule makes the output mirror the listener's language.
 """
 from __future__ import annotations
 
@@ -27,8 +22,8 @@ _MAX_GENRES_SHOWN = 6
 
 @dataclass(frozen=True)
 class ShortageFacts:
-    """§12 shortage the prompt must force into the reply (OWNER-8): `found` is
-    the ranked count, `facts` are English cause lines built by the caller."""
+    """A shortage the prompt must force into the reply: `found` is the ranked
+    count, `facts` are English cause lines built by the caller."""
     found: int
     facts: list[str] = field(default_factory=list)
 
@@ -78,10 +73,8 @@ def _system_recommend(k_deliver: int) -> str:
 
 
 def _system_no_candidates(technical_failure: bool) -> str:
-    """Two sub-modes of the empty reply. The normal one asks the listener to
-    refine; the technical one must not, because the request was never actually
-    answered — telling the listener to broaden a search our own pipeline
-    failed to run would blame them for our outage."""
+    """Two sub-modes of the empty reply: the normal one asks the listener to refine,
+    the technical one must not, since nothing was ever searched."""
     if technical_failure:
         intent = (
             "You are the responder of a music recommendation workflow. This turn the "
@@ -132,11 +125,8 @@ def _system_no_candidates(technical_failure: bool) -> str:
 
 
 def _background_line(artist: ResolvedArtist) -> list[str]:
-    """Unverified Discogs/Last.fm background (§5.1/§5.3) — recognition context
-    only, never a claim of fact (distinct from the gate-verified genre/country
-    roles the candidates carry). Discogs members-only hits no longer null out
-    a Last.fm bio (§5.1/§5.3 gap-fill fix), so both can be present at once;
-    both render as separate lines then — more grounding context, same hedge."""
+    """Unverified Discogs/Last.fm background: recognition context only, never a
+    claim of fact, unlike the gate-verified roles the candidates carry."""
     lines = []
     if artist.members:
         lines.append(
@@ -159,8 +149,8 @@ def _seed_artist_lines(artists: list[ResolvedArtist]) -> list[str]:
             lines.append(detail + ".")
             lines.extend(_background_line(artist))
         elif artist.lookup_failed:
-            # Not the same as unknown: our database never answered, so telling
-            # the listener the artist does not exist would be a fabrication.
+            # Not the same as unknown: our database never answered, so saying
+            # the artist does not exist would be a fabrication.
             lines.append(
                 f'The reference "{artist.query}" could not be looked up — the query '
                 "failed for technical reasons on our side. Say that it could not be "
@@ -183,7 +173,7 @@ def _seed_song_lines(songs) -> list[str]:
                 label += f" by {song.artist_name}"
             lines.append(f"The listener asked for music similar to the song {label}.")
             if song.interpretation_note:
-                # §5.2: title-only resolution is disclosed so the user can correct it.
+                # Title-only resolution is disclosed so the user can correct it.
                 lines.append(
                     f"Disclose this interpretation briefly in the message: we {song.interpretation_note} "
                     "— so the listener can correct it next turn."
@@ -235,10 +225,8 @@ def _framing_lines(
             "usual taste."
         )
     elif flags.wants_novelty:
-        # Reachable only when the builder disabled novelty on the more_by
-        # branch (§5.10): every candidate is an artist the listener named, so
-        # nothing here can be a departure. The request was still made, and
-        # §5.10 has the responder note it rather than answer past it.
+        # Reachable only when the builder disabled novelty on the more_by branch:
+        # nothing can be a departure, but the request still gets acknowledged.
         lines.append(
             "The listener also asked to be surprised, which cannot apply here: they "
             "asked for one specific artist. Acknowledge that briefly and frame the "
@@ -253,18 +241,8 @@ def _framing_lines(
 
 
 def _profile_block(profile: ResponderDirectives | None, novelty: bool) -> str | None:
-    """§13/OWNER-14: who the reply is being written for. Without it the writer
-    can only cite per-candidate metadata, so a pool whose candidates all carry
-    the same tags gets five paraphrases of one sentence.
-
-    Never evidence: the profile is a fact about the LISTENER, and rules 3-4
-    still bind on what may be claimed about a CANDIDATE — the block says so
-    itself, because the temptation it creates is exactly to assert the fit.
-    Under novelty (§5.8) the same taste is what the request is leaving, so it
-    renders as the departure reference; rendered as a target it would invert
-    the flag the listener just set. No profile → no block, no dangling heading
-    (§5.10).
-    """
+    """Who the reply is being written for — a fact about the listener, never evidence
+    about a candidate. Under novelty it renders as the departure reference."""
     genres = profile.profile_genres if profile else []
     core_artists = profile.profile_core_artists if profile else []
     if not genres and not core_artists:
@@ -339,15 +317,8 @@ def build_responder_prompt(
     profile: ResponderDirectives | None = None,
     shortage: ShortageFacts | None = None,
 ) -> list[LLMMessage]:
-    """Recommend mode. Ids are the 1-based position in `candidates` — the same
-    convention output_validation maps back with. When `shortage` is passed the
-    prompt carries the OWNER-8 mandatory shortage instruction; when framing is
-    empty (no flags, no seeds) the block is skipped entirely.
-
-    `novelty` is the constraint builder's §5.10 decision (`novelty_framing`),
-    never `flags.wants_novelty`: on the more_by branch the flag is set and the
-    framing is disabled, and the two must not be read off the same value. It
-    also decides how `profile` renders (§13/OWNER-14, see _profile_block)."""
+    """Recommend mode; ids are the 1-based position in `candidates`. `novelty` is the
+    builder's `novelty_framing`, never `flags.wants_novelty`."""
     parts = [f"Listener request:\n{user_message}"]
     framing = _framing_lines(flags, grounding, focus_artist, novelty)
     if framing:
@@ -374,11 +345,8 @@ def build_responder_prompt(
 def build_no_candidates_prompt(
     user_message: str, facts: list[str], *, technical_failure: bool = False
 ) -> list[LLMMessage]:
-    """No-candidates mode (OWNER-8). `facts` are English constraint/cause lines
-    built by the caller (what was searched, gates, degraded seeds, shortage
-    cause) — the only material the reply may draw on. `technical_failure` marks
-    the causes as our own breakage (proposer down, catalogs unreachable), which
-    changes what the reply must ask of the listener."""
+    """No-candidates mode; `facts` are the only material the reply may draw on.
+    `technical_failure` marks them as our breakage, changing what the reply asks."""
     parts = [f"Listener request:\n{user_message}"]
     if facts:
         parts.append("Binding constraint facts:\n" + "\n".join(f"- {fact}" for fact in facts))

@@ -1,50 +1,61 @@
-"""Per-request count of LLM role fallback activations (OWNER-13), for the §15
-funnel.
+"""Per-request LLM tallies: role fallback activations and length truncations.
 
-A ContextVar rather than a return value: the stages that can fall back
-(planner, proposer, profile, responder) each degrade through a different type,
-and threading a "did we fall back" flag through all of them would touch far more
-surface than the mechanism is worth. Every stage runs inside the request's own
-task, which gets its own copy of the context, so counts never leak sideways
-between concurrent turns; `reset_fallback_counts` is what keeps them from
-carrying forward between two turns served by the SAME task.
+ContextVars rather than return values: the provider that truncates sits several
+layers below the stage that called it.
 """
 from contextvars import ContextVar
+from typing import TYPE_CHECKING
 
-from app.llm.roles import Role
+if TYPE_CHECKING:
+    # Type-only: importing roles here would cycle back through the providers
+    # that import this module to count truncations.
+    from app.llm.roles import Role
 
-_FUNNEL_PREFIX = "llm_fallback_"
+_FALLBACK_PREFIX = "llm_fallback_"
+_TRUNCATION_KEY = "llm_truncated_length"
 
 _activations: ContextVar[dict[str, int]] = ContextVar(
     "llm_fallback_activations", default={}
 )
 
+_truncations: ContextVar[int] = ContextVar("llm_length_truncations", default=0)
 
-def record_fallback(role: Role) -> None:
-    """Count one activation of `role`'s fallback provider for this request.
 
-    Rebinds a fresh dict instead of mutating: the ContextVar's default object
-    is shared process-wide, and a copied context shares the values it holds, so
-    an in-place update would leak counts into unrelated requests.
-    """
-    key = f"{_FUNNEL_PREFIX}{role}"
+def record_fallback(role: "Role") -> None:
+    """Count one activation of `role`'s fallback provider for this request. Rebinds
+    a fresh dict, since the ContextVar's default is shared process-wide."""
+    key = f"{_FALLBACK_PREFIX}{role}"
     counts = _activations.get()
     _activations.set({**counts, key: counts.get(key, 0) + 1})
 
 
-def reset_fallback_counts() -> None:
-    """Drop this task's counters, at the start of a turn.
+def record_truncation() -> None:
+    """Count one finish_reason=length completion for this request."""
+    _truncations.set(_truncations.get() + 1)
 
-    The per-task context copy separates turns that run CONCURRENTLY, and nothing
-    more: two turns served one after the other by the same task share a context,
-    so without this the second one's §15 funnel would bill it for the first
-    one's fallbacks.
-    """
+
+def reset_fallback_counts() -> None:
+    """Drop this task's counters at the start of a turn: the per-task context copy
+    separates concurrent turns only, not two turns served back to back."""
     _activations.set({})
+    _truncations.set(0)
 
 
 def fallback_counts() -> dict[str, int]:
-    """This request's `llm_fallback_<role>` counters, for folding into the §15
-    funnel. Empty on a request where nothing fell back — omit-when-zero, like
-    the degraded keys."""
+    """This request's `llm_fallback_<role>` counters. Empty when nothing fell
+    back — omit-when-zero, like the degraded keys."""
     return dict(_activations.get())
+
+
+def truncation_counts() -> dict[str, int]:
+    """This request's `llm_truncated_length` counter, shaped like
+    fallback_counts() so every drain site folds the two identically."""
+    count = _truncations.get()
+    return {_TRUNCATION_KEY: count} if count else {}
+
+
+def drain_counts() -> dict[str, int]:
+    """Read and clear both request tallies in one ownership operation."""
+    counts = {**fallback_counts(), **truncation_counts()}
+    reset_fallback_counts()
+    return counts

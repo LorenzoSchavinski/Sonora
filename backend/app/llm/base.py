@@ -11,6 +11,10 @@ logger = logging.getLogger(__name__)
 
 _RETRY_AFTER_MESSAGE_RE = re.compile(r"try again in\s*([\d.]+)\s*s", re.IGNORECASE)
 
+# A provider asking for longer than this gets no retry: sleeping that long
+# inside a user request is worse than degrading to the fallback.
+RETRY_WAIT_CAP_SECONDS = 5.0
+
 
 class LLMMessage(BaseModel):
     role: str  # "system" | "user" | "assistant"
@@ -22,11 +26,24 @@ class LLMResponse(BaseModel):
     usage: dict | None = None
 
 
-def extract_json_object(text: str) -> str:
-    """Extract first balanced JSON object from text using brace counting."""
-    start = text.find("{")
-    if start == -1:
+def strip_code_fence(text: str) -> str:
+    """The payload inside a markdown code fence, or the text unchanged. Markers are
+    cut positionally, since a degenerate fence has no interior lines to keep."""
+    if not text.startswith("```"):
         return text
+    body = text[3:]
+    closing = body.rfind("```")
+    if closing != -1:
+        body = body[:closing]
+    first_newline = body.find("\n")
+    if first_newline != -1:
+        body = body[first_newline + 1:]
+    return body.strip()
+
+
+def _balanced_object_end(text: str, start: int) -> int | None:
+    """Index of the brace closing the object opened at ``start``, or None when it
+    never closes. Brace counting skips string literals."""
     depth = 0
     in_string = False
     escape = False
@@ -48,21 +65,34 @@ def extract_json_object(text: str) -> str:
         elif c == "}":
             depth -= 1
             if depth == 0:
-                return text[start:i + 1]
-    return text[start:]
+                return i
+    return None
+
+
+def extract_json_object(text: str) -> str:
+    """The first balanced JSON object that parses, or the text from its first brace.
+    Successive braces are tried: a prose prefix can carry a literal ``{artist}``."""
+    first = text.find("{")
+    if first == -1:
+        return text
+    start = first
+    while start != -1:
+        end = _balanced_object_end(text, start)
+        if end is not None:
+            candidate = text[start:end + 1]
+            try:
+                json.loads(candidate)
+            except json.JSONDecodeError:
+                pass
+            else:
+                return candidate
+        start = text.find("{", start + 1)
+    return text[first:]
 
 
 def is_retryable(exc: Exception) -> bool:
-    """Whether a failed LLM call is worth one more attempt.
-
-    Two families qualify. Server-side backpressure and faults (429, 5xx),
-    read off whichever status attribute the provider's exception exposes.
-    And transport failures — a dropped connection or a client-side timeout —
-    which carry no status at all: since the SDK is constructed with
-    max_retries=0 (openai_compatible.py), nothing below this layer would
-    retry them. APITimeoutError subclasses APIConnectionError today; both
-    are named so a change in that hierarchy can't silently drop timeouts.
-    """
+    """Whether a failed LLM call is worth one more attempt: server-side faults (429,
+    5xx) and transport failures. SDK clients use max_retries=0, so nothing else does."""
     if isinstance(exc, (APIConnectionError, APITimeoutError)):
         return True
 
@@ -78,12 +108,8 @@ def is_retryable(exc: Exception) -> bool:
 
 
 def _requested_delay_seconds(exc: Exception, default: float) -> float:
-    """The wait the provider asked for, in its own terms — unbounded.
-
-    Priority: a numeric ``Retry-After`` response header, then a "try again
-    in Ns" pattern in the provider's error message (observed on Groq 429s),
-    then ``default``.
-    """
+    """The wait the provider asked for, unbounded: a numeric ``Retry-After`` header,
+    then a "try again in Ns" pattern in the error message, then ``default``."""
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None)
     if headers is not None:
@@ -104,31 +130,13 @@ def _requested_delay_seconds(exc: Exception, default: float) -> float:
     return default
 
 
-def retry_delay_seconds(
-    exc: Exception, *, default: float, max_delay: float, skip_above: float
-) -> float | None:
-    """How long to wait before retrying a failed LLM call, or None to not retry.
-
-    The sleep is dead time inside a request the user is waiting on, and every
-    caller is a stage of a pipeline with a wall budget (spec §14), so the
-    provider's requested wait is answered against what the stage can afford:
-
-    * up to ``max_delay``, honoured as asked;
-    * between ``max_delay`` and ``skip_above``, truncated to ``max_delay``.
-      Retrying sooner than the provider asked risks a second 429, but that
-      costs the same failure path we would have taken by not retrying at all,
-      minus the wait — so the truncated attempt is worth making;
-    * above ``skip_above``, None. Here the gap between the requested wait and
-      what we can honour is wide enough that the truncated retry would almost
-      certainly be refused again, and the caller is better off entering its
-      failure path now with the rest of the wall budget intact.
-
-    Negative values (a stale ``Retry-After``) clamp to 0.
-    """
-    requested = _requested_delay_seconds(exc, default)
-    if requested > skip_above:
+def retry_delay_seconds(exc: Exception, *, default: float) -> float | None:
+    """What the provider asked for, ``default`` when it named none, or None past
+    ``RETRY_WAIT_CAP_SECONDS`` so the caller falls back instead of sleeping."""
+    wait = max(0.0, _requested_delay_seconds(exc, default))
+    if wait > RETRY_WAIT_CAP_SECONDS:
         return None
-    return max(0.0, min(requested, max_delay))
+    return wait
 
 
 class LLMProvider(ABC):
@@ -143,10 +151,8 @@ class LLMProvider(ABC):
         *,
         response_format: dict | None = None,
     ) -> LLMResponse:
-        """Single-turn completion. Returns full response.
-
-        ``response_format`` controls provider structured output.
-        """
+        """Single-turn completion, full response. ``response_format`` controls
+        provider structured output."""
         ...
 
     @abstractmethod
@@ -178,10 +184,7 @@ class LLMProvider(ABC):
         text = response.content.strip()
         logger.debug(f"Raw LLM response: {text[:500]}")
 
-        if text.startswith("```"):
-            lines = text.split("\n")
-            text = "\n".join(lines[1:-1]) if len(lines) > 2 else text
-            text = text.strip()
+        text = strip_code_fence(text)
 
         if not text.startswith("{"):
             text = extract_json_object(text)

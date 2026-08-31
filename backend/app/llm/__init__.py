@@ -8,17 +8,15 @@ from app.llm.huggingface import HuggingFaceProvider
 from app.llm.nvidia import NvidiaProvider
 from app.llm.sambanova import SambanovaProvider
 
-# 5-minute cooldown after a provider raises. Module-level so it persists
-# across get_llm_provider() calls within the same process.
+# Cooldown after a provider raises, at module scope so it survives every
+# get_llm_provider() call in the process.
 _COOLDOWN_SECONDS = 300
 _cooled_down_until: dict[str, float] = {}
 
 
 class LLMFallbackChain(LLMProvider):
-    """Ordered chain of LLM providers with per-provider 5-min cooldown.
-    On each call iterates the chain, skips cooled-down providers, and tries the first
-    eligible one. Any exception trips a cooldown for that provider.
-    """
+    """Ordered chain of LLM providers, each call taking the first eligible one; any
+    exception trips that provider's cooldown and moves to the next."""
     def __init__(self, entries: list[tuple[str, LLMProvider]]):
         if not entries:
             raise ValueError(
@@ -121,16 +119,8 @@ class LLMFallbackChain(LLMProvider):
 
 @lru_cache(maxsize=4)
 def _build_chain(phase: str) -> LLMFallbackChain:
-    """Construct the chain in order: sn3, sn2, sn1, hf, nvidia.
-
-    Phase only affects SambaNova: phase="profile" swaps SAMBANOVA_MODEL for
-    SAMBANOVA_PROFILE_MODEL. Other providers ignore phase.
-
-    Cached per phase: providers are stateless OpenAI client wrappers and
-    settings load from .env once, so the chain can live for the process. The
-    cooldown table lives at module scope, not on the chain, so caching does
-    not interfere with provider-failure handling.
-    """
+    """Construct the chain in order: sn3, sn2, sn1, hf, nvidia. Phase only affects
+    SambaNova's model choice; providers are stateless, so the chain is cacheable."""
     settings = get_settings()
     sn_model = settings.SAMBANOVA_PROFILE_MODEL if phase == "profile" else settings.SAMBANOVA_MODEL
 

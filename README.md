@@ -1,93 +1,106 @@
 # Sonora
 
-Sistema de recomendação musical conversacional. O usuário descreve seu gosto musical em linguagem natural (texto livre ou importando uma playlist do Spotify/YouTube Music), e o Sonora gera um perfil de gosto persistente e recomenda faixas verificadas em catálogos reais, ranqueadas contra esse perfil.
+Sistema de recomendação musical conversacional. O usuário descreve seu gosto em
+linguagem natural ou importa uma playlist pública (Spotify, YouTube Music ou
+Deezer); o Sonora gera um perfil de gosto persistente e, a cada mensagem do chat,
+responde com faixas verificadas em catálogos reais e ranqueadas contra esse perfil.
+
+Backend em FastAPI com SQLAlchemy assíncrono sobre SQLite (Postgres também
+funciona via `DATABASE_URL`), servindo também as páginas HTML da interface.
 
 ## Como funciona
 
-1. **Geração de perfil** — a partir de uma descrição textual ou de uma playlist importada, um modelo de linguagem interpreta o gosto musical do usuário e produz um perfil estruturado (gêneros, características, assinatura de gosto).
-2. **Planejamento de intenção** — cada mensagem do chat passa por um planejador (LLM) que extrai a ação e as flags de intenção (artista/gênero/país desejado, exclusões, novidade, etc.).
-3. **Proposta e verificação** — um segundo LLM propõe faixas com base na intenção e no perfil; cada proposta é verificada deterministicamente contra os catálogos reais (nada não-verificado chega ao usuário).
-4. **Enriquecimento de metadados** — cada candidata verificada é enriquecida com gêneros, tags, data de lançamento e outros metadados vindos de MusicBrainz (fonte primária, banco Postgres auto-hospedado), com Last.fm, Deezer e Discogs como fontes complementares.
-5. **Filtros e ranqueamento** — filtros determinísticos (artista/gênero/país excluído, já visto) e um ranqueador sensível à intenção selecionam e ordenam as faixas.
-6. **Resposta** — um terceiro LLM escreve a resposta final com justificativas por faixa, validada deterministicamente antes de chegar ao usuário via chat.
+1. **Perfil** — a partir do texto livre ou das faixas da playlist importada, um
+   LLM produz um perfil estruturado (texto do perfil, resumo exibido ao usuário e
+   características de gosto).
+2. **Planejamento** — cada mensagem passa por um planner que decide a ação
+   (`recommend`, `ask_followup`, `update_profile`, `chitchat`) e extrai a intenção
+   do turno; em seguida um construtor determinístico resolve as restrições
+   (artistas e gêneros pedidos ou excluídos, país, novidade).
+3. **Proposta e verificação** — um LLM propõe faixas a partir da intenção e do
+   perfil, e cada proposta é verificada nos catálogos configurados
+   (`CATALOG_PROVIDERS`: Deezer, iTunes, YouTube Music, Spotify). Nada que não
+   tenha sido encontrado em um catálogo real chega ao usuário. Turnos do tipo
+   "mais desse artista" pulam o LLM e amostram a discografia direto do
+   MusicBrainz.
+4. **Enriquecimento** — as candidatas verificadas recebem gêneros, tags, data de
+   lançamento e afins pela cascata MusicBrainz → Last.fm → Deezer → Discogs, com
+   cache em banco.
+5. **Filtros e ranqueamento** — faixas já vistas e as bloqueadas pelas restrições
+   são descartadas; o restante é ordenado por um ranqueador sensível à intenção.
+6. **Resposta** — um LLM escreve a resposta final com uma justificativa por faixa,
+   validada deterministicamente antes de ser entregue. A gravação da conversa e
+   das recomendações acontece por uma fila de persistência fora do caminho da
+   resposta.
 
-Mensagens sem texto (recomendação simples "baseada no perfil") usam um caminho legado mais simples (geração de query → busca → ranqueamento por perfil), mantido em paralelo ao fluxo acima.
-
-Construído com FastAPI, SQLAlchemy (async) e SQLite/Postgres.
+Esse é o único caminho de recomendação: toda requisição precisa carregar uma
+mensagem de texto. Mensagem ausente ou em branco é erro do cliente (HTTP 422),
+não um pedido de recomendação "baseada no perfil".
 
 ## Requisitos
 
 - Python >= 3.11
-- [uv](https://docs.astral.sh/uv/) para gerenciamento de dependências
-- Docker (opcional, apenas se for rodar o stack local do MusicBrainz)
+- [uv](https://docs.astral.sh/uv/)
+- Docker, apenas se for rodar o stack local do MusicBrainz
 
 ## Configuração
 
-Copie `.env.example` para `.env` e preencha as variáveis relevantes:
+Copie `.env.example` para `.env` e preencha o que for usar — esse arquivo é a
+referência das variáveis disponíveis, com comentários explicando cada bloco.
 
-**LLM — fluxo principal (obrigatório para qualquer mensagem com texto)**
-- `GROQ_API_KEY` — planejador de intenção (`llama-3.3-70b-versatile`)
-- `GOOGLE_AI_STUDIO_API_KEY` — geração de perfil, proposta e resposta final (`gemini-flash-latest`); tier gratuito é 5 RPM / 20 RPD
-- `GET /health` mostra o provedor/modelo resolvido por papel — útil para confirmar as chaves antes de testar
+O mínimo para subir:
 
-**LLM — fluxo legado (recomendação sem mensagem de texto; pelo menos um provedor abaixo)**
-- `SAMBANOVA_API_KEY_1` / `_2` / `_3` — chain de fallback, `_3` tem prioridade mais alta
-- `SAMBANOVA_MODEL`, `SAMBANOVA_PROFILE_MODEL`, `SAMBANOVA_REASONING_EFFORT`
-- `NVIDIA_API_KEY`, `NVIDIA_MODEL`
-- `HUGGINGFACE_API_KEY`, `HUGGINGFACE_MODEL`
+- **Papéis de LLM.** Os quatro papéis (`PLANNER`, `PROPOSER`, `PROFILE`,
+  `RESPONDER`) exigem `<PAPEL>_PROVIDER` e `<PAPEL>_MODEL` preenchidos; se um dos
+  dois faltar, o startup aborta. `PLANNER_MODEL` vem vazio no `.env.example` e
+  precisa ser escolhido.
+- **Chave do provedor.** Provedores registrados e a chave que cada um lê:
+  `gemini` → `GOOGLE_AI_STUDIO_API_KEY`, `groq` → `GROQ_API_KEY`, `vercel`
+  (AI Gateway) → `AI_GATEWAY_API_KEY`. Só é exigida a chave dos provedores que os
+  papéis configurados de fato usam.
 
-**Catálogo**
-- `CATALOG_PROVIDERS` — subconjunto separado por vírgula: `deezer,itunes,youtube,spotify`
-- `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`
-- `YOUTUBE_API_KEY`, `YTMUSIC_OAUTH_FILE`
+Opcionais, cada um degrada apenas o que depende dele: `MUSICBRAINZ_DB_URL` (mais o
+stack `musicbrainz-docker`, fonte primária de metadados), `LASTFM_API_KEY` e
+`DISCOGS_TOKEN` (enriquecimento complementar), `SPOTIFY_CLIENT_ID` e
+`SPOTIFY_CLIENT_SECRET` (busca no catálogo do Spotify).
 
-**Enriquecimento de metadados**
-- `LASTFM_API_KEY`
-- `DISCOGS_TOKEN`
-
-**MusicBrainz (banco local, fonte primária de gêneros/tags/data de lançamento)**
-- `MUSICBRAINZ_DB_URL` — string de conexão Postgres
-- `MUSICBRAINZ_ENABLED` — habilita/desabilita o enricher
-- `MUSICBRAINZ_AUTOSTART` — sobe o stack Docker do MusicBrainz automaticamente no startup
-- `MUSICBRAINZ_DOCKER_REPO` — caminho para o repositório clonado `musicbrainz-docker`
-
-**Persistência**
-- `DATABASE_URL` — padrão `sqlite+aiosqlite:///./backend/sonora.db`, sem configuração adicional necessária
+`GET /health` mostra o provedor e o modelo resolvidos por papel, o estado do
+schema, do pool do MusicBrainz e da fila de persistência.
 
 ## Como rodar
 
-```bash
+Sempre a partir da raiz do repositório: `config.py` resolve `env_file=".env"`
+relativo ao diretório de trabalho, e o `.env` fica na raiz — rodar de dentro de
+`backend/` perde silenciosamente as credenciais.
+
+```powershell
 uv sync
+uv run python backend/alembic/migrate.py
 uv run uvicorn app.main:app --reload --app-dir backend
 ```
 
-Rode a partir da raiz do repositório, não de `backend/`: `config.py` resolve
-`env_file=".env"` relativo ao diretório de trabalho, e o `.env` fica na raiz —
-rodar de dentro de `backend/` perde silenciosamente `GROQ_API_KEY` e
-`GOOGLE_AI_STUDIO_API_KEY` (o caminho v2 degrada sem aviso).
+A migração é obrigatória: o startup não cria nem migra tabelas, apenas verifica se
+o schema está no head atual (`0002`) e recusa subir se não estiver. O banco de
+desenvolvimento é descartável — em vez de migrar para trás, apague
+`backend/sonora.db` e rode a migração de novo.
 
-A aplicação sobe em `http://localhost:8000`. Rotas principais:
+A aplicação sobe em `http://localhost:8000`:
 
-- `GET /` — chat, ou redireciona para `/generate` se não houver perfil salvo
-- `GET /generate` — página de geração de perfil (texto ou importação de playlist)
-- `GET /profile` — visualização/edição do perfil
-- `POST /api/profile/generate-from-text` — gera perfil a partir de descrição textual
-- `POST /api/profile/generate-from-playlist` — gera perfil a partir de playlist importada
-- `POST /api/recommendations` — retorna recomendações ranqueadas
+- `GET /` — chat; redireciona para `/generate` se a sessão ainda não tem perfil
+- `GET /generate` — geração de perfil por texto ou importação de playlist
+- `GET /profile` — visualização e edição do perfil
+- `POST /api/profile/generate-from-text`
+- `POST /api/profile/generate-from-playlist`
+- `GET /api/profile/me`, `POST /api/profile/edit`
+- `POST /api/recommendations` — recomendações ranqueadas; exige `message` não vazio
 
-As tabelas do banco são criadas automaticamente no startup.
+A sessão é um cookie (`SESSION_COOKIE_NAME`); não há login.
 
-## Estrutura do projeto
+## Testes
 
+```powershell
+uv run pytest
 ```
-backend/app/
-├── api/            # rotas FastAPI (perfil, recomendações)
-├── catalog/         # provedores de busca e enriquecimento (MusicBrainz, Last.fm, Discogs, Deezer/iTunes/YouTube/Spotify)
-├── llm/             # provedores de LLM (Groq, Gemini — fluxo principal; SambaNova/NVIDIA/HuggingFace — fluxo legado) e prompts
-├── models/           # modelos SQLAlchemy
-├── services/         # geração de perfil, ranqueamento, deduplicação, importação de playlist
-├── templates/        # páginas HTML servidas diretamente pelo FastAPI
-├── config.py         # configurações (pydantic-settings, lê .env)
-├── database.py       # engine assíncrono e criação de tabelas
-└── main.py           # app FastAPI, lifespan, rotas de página
-```
+
+Os testes ficam em `backend/tests/`, agrupados por área (`app/`, `catalog/`,
+`llm/`, `persistence/`, `pipeline/`, `measurement/`).

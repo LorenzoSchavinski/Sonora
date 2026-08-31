@@ -1,9 +1,7 @@
-"""Token-overlap Jaccard similarity for genre matching (spec §5.5).
+"""Token-overlap Jaccard similarity, the single genre comparison in the flow.
 
-Single overlap function for every genre comparison in the v2 flow (§11).
-Stem matching (prefix substring >= 5 chars) resolves 'japanese metal' vs
-'japanese metalcore' without letting 'hard rock' match 'japanese rock' on the
-shared 'rock' token alone.
+Stem matching (prefix >= 5 chars) resolves 'japanese metal' vs 'japanese
+metalcore' without letting 'hard rock' match 'japanese rock' on 'rock' alone.
 """
 from __future__ import annotations
 
@@ -32,19 +30,27 @@ def _token_equivalent(a: str, b: str) -> bool:
 
 
 def stem_jaccard(a: set[str], b: set[str]) -> float:
-    """Jaccard over stem-equivalent tokens: 'metal' counts as 'metalcore'."""
+    """Jaccard over stem-equivalent tokens: 'metal' counts as 'metalcore'.
+    Maximum bipartite matching, not greedy — greedy is hash-order dependent."""
     if not a or not b:
         return 0.0
-    matched_b: set[str] = set()
+    b_tokens = list(b)
+    match_of_b: dict[str, str] = {}
+
+    def augment(ta: str, seen: set[str]) -> bool:
+        for tb in b_tokens:
+            if tb in seen or not _token_equivalent(ta, tb):
+                continue
+            seen.add(tb)
+            if tb not in match_of_b or augment(match_of_b[tb], seen):
+                match_of_b[tb] = ta
+                return True
+        return False
+
     match_count = 0
     for ta in a:
-        for tb in b:
-            if tb in matched_b:
-                continue
-            if _token_equivalent(ta, tb):
-                matched_b.add(tb)
-                match_count += 1
-                break
+        if augment(ta, set()):
+            match_count += 1
     union = len(a) + len(b) - match_count
     return match_count / union if union else 0.0
 
