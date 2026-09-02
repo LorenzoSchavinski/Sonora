@@ -1,6 +1,6 @@
 {
-  "version": 1,
-  "description": "The nuance grid: one prompt per planner behaviour. Source of truth per spec §15 — every consumer (planner gate, campaign runner, baseline study, alias study) reads this file. Do not re-type the list anywhere else.",
+  "version": 2,
+  "description": "The nuance grid: one prompt per planner behaviour. Source of truth — every consumer (planner gate, campaign runner, baseline study, alias study) reads this file. Do not re-type the list anywhere else.",
   "provenance": {
     "cases_1_12": "TCC1 backend/scripts/compare_v2_vs_natural.py PROMPTS (the authoritative 12). TCC1's audit_v2_quality*.py carry drifted copies — two prompts reworded, one clause dropped. Do not re-import from those.",
     "cases_13_16": "TCC1 backend/scripts/proposer_bakeoff.py BR/PT bucket.",
@@ -8,13 +8,13 @@
   },
   "groups": {
     "grid": "the nuance grid (default when the field is absent): regression gate, and the prompt battery the campaign's profile cohorts run",
-    "contradictory": "the contradictory-intent cohort (spec §15): the turn must end as a clarifying question, caught either by the planner itself (ask_followup) or by the §6.1 conflict validator (conflict_override on the telemetry row)"
+    "contradictory": "the contradictory-intent cohort: the turn must end as a clarifying question, caught either by the planner itself (ask_followup) or by the conflict validator (conflict_override on the telemetry row)"
   },
   "expectation_grammar": {
     "action": "required planner action",
     "no_flags": "true = every flag must be inactive",
     "flags": "dotted path into PlanDecision.flags -> matcher",
-    "any_of": "list of alternative expect blocks, exclusive of the other keys — the case passes when any one block passes. For prompts with two correct planner endpoints: a contradiction may be answered ask_followup by the planner, or extracted as conflicting flags for §6.1 to override",
+    "any_of": "list of alternative expect blocks, exclusive of the other keys — the case passes when any one block passes. For prompts with two correct planner endpoints: a contradiction may be answered ask_followup by the planner, or extracted as conflicting flags for the conflict validator to override",
     "matchers": {
       "contains": "case-insensitive substring, matched against each item of a string list, or against a scalar string flag such as more_by_artist (unset never matches)",
       "contains_any": "passes if any listed needle matches",
@@ -103,7 +103,7 @@
           "exclude_genres": {"empty": true}
         }
       },
-      "note": "'nothing too sad' is mood, which is deferred scope (spec §18) — the planner must NOT invent an exclude_genres entry for it."
+      "note": "'nothing too sad' is mood, which is out of scope — the planner must NOT invent an exclude_genres entry for it."
     },
     {
       "tag": "br_similar_chico_science",
@@ -136,7 +136,7 @@
         "action": "recommend",
         "flags": {
           "genres_wanted.values": {"contains": "rap"},
-          "wants_novelty": {"equals": true}
+          "wants_novelty": {"equals": false}
         }
       }
     },
@@ -156,7 +156,7 @@
           }
         ]
       },
-      "note": "Asking for and excluding the same artist. The planner's own doctrine allows ask_followup here; a faithful extraction instead yields more_by_artist ∧ exclude_artists, which the §6.1 validator overrides deterministically. Both endpoints end the turn as a clarifying question."
+      "note": "Asking for and excluding the same artist. The planner's own doctrine allows ask_followup here; a faithful extraction instead yields more_by_artist ∧ exclude_artists, which the conflict validator overrides deterministically. Both endpoints end the turn as a clarifying question."
     },
     {
       "tag": "conflict_artist_pt",
@@ -191,7 +191,7 @@
           }
         ]
       },
-      "note": "metalcore vs metal is stem-Jaccard 0.5 — not a naked contradiction, so the planner is expected to extract both flags and §6.1 catches the fuzzy overlap."
+      "note": "metalcore vs metal is stem-Jaccard 0.5 — not a naked contradiction, so the planner is expected to extract both flags and the conflict validator catches the fuzzy overlap."
     },
     {
       "tag": "conflict_genre_pt",

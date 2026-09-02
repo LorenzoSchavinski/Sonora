@@ -1,10 +1,10 @@
 {
   "version": 1,
-  "description": "§15 campaign cohorts: reproducible personas, materialised into throwaway sessions by cohorts.py. A cohort pairs a profile with a prompt group from prompts.json. Contradictory-intent is a prompt set, not a profile — contradiction is a property of the message (§6.1 validates flags and canonical forms, never profile state), so that cohort reuses the niche profile under its own session.",
+  "description": "Campaign cohorts: reproducible personas, materialised into throwaway sessions by cohorts.py. A cohort pairs a profile with a prompt group from prompts.json. Contradictory-intent is a prompt set, not a profile — contradiction is a property of the message (the conflict validator reads flags and canonical forms, never profile state), so that cohort reuses the niche profile under its own session.",
   "provenance": {
     "heavy": "Captured verbatim from sonora.db user_profiles id=2 on 2026-08-19. The earlier fixture was reconstructed from a debug log and carried a 393-char profile_text against the real 1343, and only 3 of 7 taste_features keys (instruments, styles, languages and avoid were absent). seen_pairs are the 103 normalized blocklist keys as the pipeline renders them.",
     "niche_brpt": "Captured verbatim from sonora.db user_profiles id=1 on 2026-08-19 (previously authored from a 200-char log fragment, which omitted two core artists and used display-form genres rather than the persisted taste_features).",
-    "cold": "no source: an empty profile with no history is the §5.10 profile-neutral state, the pipeline's weakest configuration, represented honestly."
+    "cold": "no source: an empty profile with no history is the profile-neutral state, the pipeline's weakest configuration, represented honestly."
   },
   "profiles": {
     "cold": {

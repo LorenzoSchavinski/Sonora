@@ -376,6 +376,8 @@ async def _planned_reply(
     # chitchat — a planner outage arrives as this action with a marker; answer
     # with the honest apology, never a generated reply.
     if decision.fallback_reason == "provider_error":
+        record.outcome = "error"
+        record.error = "planner_provider_outage"
         return await _reply(
             memory,
             db,

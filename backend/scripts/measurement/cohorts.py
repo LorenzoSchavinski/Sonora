@@ -1,11 +1,7 @@
-"""§15 cohort fixtures: cohorts.json is the data, this is its loader and DB
-lifecycle.
+"""Loader and DB lifecycle for the cohort fixtures in cohorts.json.
 
-A cohort pairs a stored profile with a prompt group (see prompts.json) and is
-materialised into a throwaway session, so a campaign re-run weeks later faces
-the same starting state instead of whatever the dev DB drifted into. Campaign
-turns run under NO_PERSIST and never grow this state; materialize is still a
-full reset (delete then insert), and teardown removes every trace.
+A cohort pairs a stored profile with a prompt group and lives in a throwaway
+session, so a re-run starts from fixture state instead of a drifted dev DB.
 """
 from __future__ import annotations
 
@@ -29,10 +25,8 @@ SESSION_PREFIX = "sonora-campaign-"
 
 @dataclass(frozen=True)
 class Profile:
-    """One persona's stored state. seen_pairs are normalized (artist_key,
-    title_key) pairs captured from the live session's active blocklist; the
-    display forms were never logged, so the key stands in for both — only the
-    keys are read anywhere on the v2 path."""
+    """One persona's stored state; seen_pairs hold normalized keys, the only
+    form the v2 path reads."""
     name: str
     profile_text: str
     display_text: str

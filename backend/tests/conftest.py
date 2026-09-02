@@ -46,10 +46,13 @@ async def db(session_factory):
             PERSISTENCE_MAX_ATTEMPTS=2,
             PERSISTENCE_RETRY_DELAYS_SECONDS=(0.0, 0.0),
             PERSISTENCE_POLL_SECONDS=0.001,
-            PERSISTENCE_DRAIN_TIMEOUT_SECONDS=0.5,
+            PERSISTENCE_DRAIN_TIMEOUT_SECONDS=0.05,
         ),
     )
     bound_factory = bind_outbox_factory(session_factory, outbox)
+    # Production starts the outbox in lifespan before any request; starting it here
+    # keeps recovery off the request path so it does not block on the test session's write lock.
+    await outbox.start()
     session = bound_factory()
     try:
         try:
@@ -62,7 +65,7 @@ async def db(session_factory):
         finally:
             try:
                 # Release the caller connection before the worker drains its own.
-                await outbox.stop(timeout=0.5)
+                await outbox.stop(timeout=0.05)
             finally:
                 unbind_outbox(session)
 
