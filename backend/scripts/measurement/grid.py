@@ -1,8 +1,6 @@
-"""The nuance grid: prompts.json's cases plus the `expect` grammar documented
-inside that file, evaluated against a PlanDecision.
-
-prompts.json is the source of truth for the prompt list (spec §15); every
-consumer loads it through here instead of re-typing the cases.
+"""The nuance grid: prompts.json's cases and `expect` grammar, evaluated
+against a PlanDecision. Every consumer loads the cases through here instead of
+re-typing them.
 """
 from __future__ import annotations
 
@@ -12,6 +10,7 @@ from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 
+from app.catalog.text_normalize import normalize_dedup_key
 from app.services.planner import PlanDecision, PlanFlags, ScopedValues
 
 _PROMPTS_FILE = Path(__file__).with_name("prompts.json")
@@ -19,10 +18,8 @@ _EXPECT_KEYS = frozenset({"action", "no_flags", "flags"})
 
 
 class GridError(ValueError):
-    """prompts.json asks for something this module cannot evaluate: an unknown
-    expect key, an unknown matcher, or a flag path that does not exist. Raised
-    instead of counting as a failing case — a typo in the data file must never
-    read as a model that got the answer wrong, nor as one that got it right."""
+    """prompts.json asks for something unevaluable, raised instead of scoring
+    the case so a typo never reads as a model answer."""
 
 
 @dataclass(frozen=True)
@@ -30,8 +27,7 @@ class Case:
     tag: str
     prompt: str
     expect: dict
-    # "grid" is the nuance grid (regression gate + the campaign's profile
-    # cohorts); "contradictory" is the §15 contradictory-intent cohort's set.
+    # "grid" is the regression gate; "contradictory" is the contradictory-intent set.
     group: str = "grid"
 
 
@@ -44,11 +40,12 @@ def load_cases() -> list[Case]:
 
 
 def _contains(value: list[str] | str | None, needle: str) -> bool:
-    """Substring match over a list of strings, or over a scalar flag such as
-    `more_by_artist`, which is `str | None` rather than a list. An unset scalar
-    never matches."""
+    """Substring match over a list or a scalar flag, folding both sides through
+    normalize_dedup_key so 'Matue' scores against 'Matuê' as the pipeline
+    would."""
+    folded = normalize_dedup_key(needle)
     items = [value] if isinstance(value, str) else (value or [])
-    return any(needle.lower() in item.lower() for item in items)
+    return any(folded in normalize_dedup_key(item) for item in items)
 
 
 def _contains_any(value: list[str], needles: list[str]) -> bool:
@@ -56,7 +53,8 @@ def _contains_any(value: list[str], needles: list[str]) -> bool:
 
 
 def _contains_title(value: list[dict], needle: str) -> bool:
-    return any(needle.lower() in item["title"].lower() for item in value)
+    folded = normalize_dedup_key(needle)
+    return any(folded in normalize_dedup_key(item["title"]) for item in value)
 
 
 def _empty(value: list, expected: bool) -> bool:
@@ -87,8 +85,8 @@ def _resolve(flags: PlanFlags, path: str) -> Any:
 
 
 def _active_flags(flags: PlanFlags) -> list[str]:
-    """Names of the flags that fired. Derived from the dataclass rather than
-    listed, so a tenth flag is covered the day it is added."""
+    """Names of the flags that fired, derived from the dataclass so a new flag
+    is covered the day it is added."""
     active = []
     for field in fields(flags):
         value = getattr(flags, field.name)
@@ -105,8 +103,8 @@ def mismatches(decision: PlanDecision, expect: dict) -> list[str]:
         alternatives = expect["any_of"]
         if set(expect) != {"any_of"} or not isinstance(alternatives, list) or not alternatives:
             raise GridError("'any_of' must be the only expect key, holding a non-empty list")
-        # Every alternative is evaluated even once one has passed, so validate()
-        # still reaches a typo hiding in the branch a given decision never takes.
+        # Evaluate every alternative even after one passes, so validate() reaches
+        # typos in branches a given decision never takes.
         results = [mismatches(decision, block) for block in alternatives]
         if any(not problems for problems in results):
             return []
@@ -144,7 +142,6 @@ def mismatches(decision: PlanDecision, expect: dict) -> list[str]:
 
 def validate(cases: Iterable[Case]) -> None:
     """Raise GridError for a malformed expect block before any provider call is
-    spent on the run. Evaluating against an empty decision exercises the keys,
-    the flag paths and the matcher names; whether it passes is irrelevant."""
+    spent; the empty decision only exercises keys, paths and matcher names."""
     for case in cases:
         mismatches(PlanDecision(), case.expect)

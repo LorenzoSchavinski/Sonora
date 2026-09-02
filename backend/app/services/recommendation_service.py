@@ -50,7 +50,7 @@ from app.services.shortage_causes import (
     no_candidate_facts,
     request_descriptor,
     shortage_facts,
-    technical_failure,
+    technical_cause,
 )
 from app.services.request_telemetry import (
     DeliveredTrack,
@@ -505,10 +505,16 @@ async def _no_candidates_response(
     cause facts, with the English templates surviving only when that call fails."""
     funnel = record.funnel
     # Whichever zero path arrived here delivers no track and stops its timings
-    # early. Marked once, at the frame all of them pass.
+    # early. Marked once, at the frame all of them pass. A zero-delivery turn we
+    # caused is also an error row tagged with the stage that broke, so a run's
+    # outages are countable; a genuinely empty pool stays ok and degraded.
     record.degraded = True
     facts = no_candidate_facts(constraints, funnel)
-    our_failure = technical_failure(constraints, funnel)
+    cause = technical_cause(constraints, funnel)
+    our_failure = cause is not None
+    if cause is not None:
+        record.outcome = "error"
+        record.error = cause
     try:
         # The responder runs twice in one turn when repair drops every pick, so
         # the substage split names each call by its mode under one stage total.

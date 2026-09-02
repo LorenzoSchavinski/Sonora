@@ -223,19 +223,29 @@ def _proposer_output_unusable(funnel: dict[str, int]) -> bool:
     )
 
 
+def technical_cause(constraints: ConstraintSet, funnel: dict[str, int]) -> str | None:
+    """Which of our failures emptied the pool — MB, the proposer, the discography
+    sources or the catalogs — or None when no matching music is the honest answer.
+    The tag names the stage that broke and rides the turn's telemetry as `error`,
+    so the diagnosis and the row cannot disagree. Earliest stage first."""
+    if resolution_outage(constraints):
+        return "mb_unavailable"
+    if funnel.get("proposer_failed"):
+        return "proposer_failed"
+    if _proposer_output_unusable(funnel):
+        return "proposer_output_unusable"
+    fallback_served = discography_fallback_served(funnel)
+    if funnel.get("discography_unavailable") and not fallback_served:
+        return "discography_unavailable"
+    if _all_catalog_lookups_failed(funnel):
+        return "catalog_lookups_failed"
+    return None
+
+
 def technical_failure(constraints: ConstraintSet, funnel: dict[str, int]) -> bool:
-    """Whether the empty pool is our fault — MB, the proposer, the discography
-    sources or the catalogs — rather than a genuine absence of matching music."""
-    return (
-        resolution_outage(constraints)
-        or bool(funnel.get("proposer_failed"))
-        or _proposer_output_unusable(funnel)
-        or (
-            bool(funnel.get("discography_unavailable"))
-            and not discography_fallback_served(funnel)
-        )
-        or _all_catalog_lookups_failed(funnel)
-    )
+    """Whether the empty pool is our fault rather than a genuine absence of
+    matching music. The predicate side of `technical_cause`."""
+    return technical_cause(constraints, funnel) is not None
 
 
 def focus_unlistable(focus: ResolvedArtist) -> bool:

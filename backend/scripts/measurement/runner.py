@@ -1,20 +1,14 @@
 """Measurement runner core: run every (case, rep) through a caller-supplied
-coroutine and append one JSONL row per result.
-
-Each row is written and flushed as it is produced, so a run killed by a rate
-limit or a crash resumes by rerunning against the same path: rows already
-present are skipped and returned as they stand. Failures are rows too — a gap
-in the file cannot be told apart from a case that was never reached.
-
-The loop is deliberately generic. What a row means lives entirely in `data`,
-which is whatever the callable returns: the planner gate stores a decision and
-its mismatches, a full-pipeline consumer will store a §15 request record.
+coroutine and append one JSONL row per result, each synced as produced so a
+killed run resumes against the same path. Failures are rows too, since a gap
+cannot be told apart from a case that was never reached.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -24,14 +18,18 @@ from time import perf_counter
 from app.llm.base import is_retryable
 
 from scripts.measurement.grid import Case
+from scripts.measurement.campaign.lock import (
+    ArtifactLock,
+    ArtifactLockError,
+    artifact_lock,
+    campaign_root_lock,
+)
 
-# Backoff ladder for provider-side transients (429/5xx/timeouts). Longer than
-# the pipeline's own stage retry on purpose: no user is waiting on a
-# measurement run, and a provider that recovers in a minute must not cost a
-# rerun of the whole grid.
+# Backoff ladder for provider transients, longer than the pipeline's own stage
+# retry: no user waits here, and a minute of recovery beats rerunning the grid.
 _BACKOFF_SECONDS = (5.0, 20.0, 60.0)
 # A provider that is down rather than throttled would otherwise fill the file
-# with failure rows and burn the whole grid before anyone reads the output.
+# with failure rows before anyone reads the output.
 _MAX_CONSECUTIVE_FAILURES = 5
 _PAUSE_SECONDS = 1.0  # courtesy pause between provider calls
 
@@ -39,17 +37,34 @@ Produce = Callable[[Case, int], Awaitable[dict]]
 
 
 class RunAborted(RuntimeError):
-    """Consecutive failures reached the degrade limit and the run stopped."""
+    """The run stopped before its frozen key list was complete: consecutive
+    failures reached the degrade limit, or an official row failed for good."""
 
 
 class CorruptResults(RuntimeError):
     """An existing results file has an unreadable row that is not its last."""
 
 
-# Read back per field: `cls(**json.loads(line))` alone rejects wrong KEYS but
-# accepts wrong VALUES, so a row whose types have drifted would enter the resume
-# set as work this run then skips — the silent version of the corruption
-# `_resume` refuses to read past.
+class DuplicateLogicalKey(CorruptResults):
+    """An existing results file repeats one (case, rep) logical row."""
+
+
+def frozen_keys(cases: Sequence[Case], reps: int) -> list[str]:
+    """Return the exact repetition order a runner is allowed to execute."""
+    if type(reps) is not int or reps < 1:
+        raise CorruptResults("repetitions must be at least one")
+    tags = [case.tag for case in cases]
+    if len(set(tags)) != len(tags):
+        raise CorruptResults("runner cases contain duplicate logical tags")
+    return [
+        f"{case.tag}|rep{rep}"
+        for rep in range(1, reps + 1)
+        for case in cases
+    ]
+
+
+# `cls(**json.loads(line))` rejects wrong keys but accepts wrong values, so a
+# drifted row would silently enter the resume set as work this run then skips.
 _FIELD_TYPES: dict[str, type | tuple[type, ...]] = {
     "case": str,
     "rep": int,
@@ -63,12 +78,8 @@ _FIELD_TYPES: dict[str, type | tuple[type, ...]] = {
 
 @dataclass(frozen=True)
 class Row:
-    """One (case, rep) result, one JSONL line.
-
-    `elapsed` is the successful attempt alone: backoff waits are excluded so
-    the number stays a latency sample, the way the §15 record keeps a stage
-    timing apart from its retry accounting.
-    """
+    """One (case, rep) result, one JSONL line; `elapsed` times the successful
+    attempt alone so backoff waits stay out of the latency sample."""
     case: str
     rep: int
     at: str  # ISO-8601 UTC, attempt start
@@ -82,61 +93,101 @@ class Row:
 
     @classmethod
     def from_json(cls, line: str) -> Row:
-        """The row, or TypeError/ValueError for anything that is not exactly
-        this shape — the same failure a malformed line gives `_resume`."""
-        row = cls(**json.loads(line))
+        """The row, or TypeError/ValueError for anything not exactly this
+        shape."""
+        payload = json.loads(line)
+        if not isinstance(payload, dict):
+            raise TypeError("row must be a JSON object")
+        row = cls(**payload)
         for name, expected in _FIELD_TYPES.items():
             value = getattr(row, name)
-            if not isinstance(value, expected):
+            if (
+                type(value) not in expected
+                if isinstance(expected, tuple)
+                else type(value) is not expected
+            ):
                 raise TypeError(f"field {name!r} is a {type(value).__name__}")
         return row
 
 
-def _resume(path: Path) -> dict[tuple[str, int], Row]:
-    """Rows to resume from, keyed by (case, rep), leaving the file appendable.
-
-    A torn LAST line is the expected damage of a run killed between write and
-    flush, and refusing to read past it would defeat the point of appending row
-    by row: it is dropped and its (case, rep) simply runs again. The same damage
-    anywhere else is corruption or schema drift, which resuming would silently
-    paper over: that raises instead.
-
-    Dropping that line, a kill landing between a complete row and its own
-    newline, and a tail of blank or whitespace-only bytes all leave a file
-    `run()` cannot simply append to: it reopens in append mode, so anything
-    after the last newline fuses the next row onto it, becoming the mid-file
-    corruption above, which kills the whole campaign file on the following
-    resume. Hence the rewrite whenever the raw file is not exactly the kept
-    rows, one newline each — compared against the raw bytes, so a healthy file
-    is never rewritten.
-    """
+def _resume(
+    path: Path, *, expected_keys: Sequence[str] | None = None
+) -> tuple[dict[tuple[str, int], Row], bytes]:
+    """Rows to resume from, keyed by (case, rep), leaving the file appendable."""
     if not path.exists():
-        return {}
-    raw = path.read_text(encoding="utf-8")
-    lines = [line for line in raw.splitlines() if line.strip()]
+        return {}, b"\n"
+    raw = path.read_bytes()
+    parts = raw.split(b"\n")
+    complete = parts[:-1]
+    torn = parts[-1]
+    last_separator: bytes | None = None
+    records: list[tuple[int, bytes, bytes, bool]] = []
+    for number, content in enumerate(complete, start=1):
+        separator = b"\r\n" if content.endswith(b"\r") else b"\n"
+        last_separator = separator
+        line = content[:-1] if separator == b"\r\n" else content
+        if line.strip():
+            records.append((number, line, content + b"\n", False))
+    if torn.strip():
+        records.append((len(complete) + 1, torn, torn, True))
+
     resumed: dict[tuple[str, int], Row] = {}
-    for number, line in enumerate(lines, start=1):
+    seen_lines: dict[tuple[str, int], int] = {}
+    ordered_keys: list[str] = []
+    kept: list[bytes] = []
+    for number, line, original, is_torn in records:
         try:
-            row = Row.from_json(line)
+            row = Row.from_json(line.decode("utf-8"))
         except (TypeError, ValueError) as exc:
-            if number < len(lines):
+            if not is_torn:
                 raise CorruptResults(
-                    f"{path}:{number} is unreadable ({exc}) and is not the last "
-                    f"line, so this is corruption or schema drift, not an "
+                    f"{path}:{number} is unreadable ({exc}) and is not a torn "
+                    f"final line, so this is corruption or schema drift, not an "
                     f"interrupted write. Move the file aside and rerun."
                 ) from exc
             print(f"discarding torn final line {path.name}:{number} ({exc})")
-            del lines[-1]
             break
-        resumed[(row.case, row.rep)] = row
-    appendable = "".join(f"{line}\n" for line in lines)
+        key = (row.case, row.rep)
+        if key in resumed:
+            raise DuplicateLogicalKey(
+                f"{path}:{number} duplicates logical key {key!r}, first seen "
+                f"at line {seen_lines[key]}; refusing to overwrite or resume it."
+            )
+        resumed[key] = row
+        seen_lines[key] = number
+        ordered_keys.append(f"{row.case}|rep{row.rep}")
+        kept.append(original)
+    if expected_keys is not None:
+        expected = list(expected_keys)
+        if ordered_keys != expected[: len(ordered_keys)]:
+            raise CorruptResults(
+                "existing result rows do not match the exact frozen key sequence"
+            )
+    separator = last_separator if resumed and last_separator is not None else b"\n"
+    if records and records[-1][3] and len(kept) == len(records):
+        kept[-1] += separator
+    appendable = b"".join(kept)
     if appendable != raw:
         # Written aside and swapped in atomically: a truncating rewrite
         # interrupted midway would destroy the very rows it was repairing.
-        repair = path.with_name(path.name + ".repair")
-        repair.write_text(appendable, encoding="utf-8")
-        os.replace(repair, path)
-    return resumed
+        repair: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=path.parent,
+                prefix=f".{path.name}.repair.", delete=False,
+            ) as temporary:
+                repair = Path(temporary.name)
+                temporary.write(appendable)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            with repair.open("r+b") as sink:
+                os.fsync(sink.fileno())
+            os.replace(repair, path)
+            repair = None
+        finally:
+            if repair is not None:
+                repair.unlink(missing_ok=True)
+    return resumed, separator
 
 
 def _row(case: Case, rep: int, at: str, clock: float, *, error: str | None, data: dict) -> Row:
@@ -151,9 +202,32 @@ def _row(case: Case, rep: int, at: str, clock: float, *, error: str | None, data
     )
 
 
-async def _produce_row(case: Case, rep: int, produce: Produce) -> Row:
-    """One row, retrying provider-side transients down the backoff ladder.
-    The last rung is None: no wait left, so the failure becomes the row."""
+def _canonical_campaign_root(campaign_root: str | Path | None) -> Path:
+    if campaign_root is None:
+        raise ArtifactLockError("official runner requires a canonical campaign root")
+    raw = Path(campaign_root)
+    canonical = raw.resolve(strict=False)
+    if not raw.is_absolute() or ".." in raw.parts or raw != canonical:
+        raise ArtifactLockError("official runner requires a canonical campaign root")
+    return canonical
+
+
+def _lock_for_run(
+    path: Path, *, official: bool, campaign_root: str | Path | None
+) -> ArtifactLock:
+    if official:
+        return campaign_root_lock(_canonical_campaign_root(campaign_root))
+    return artifact_lock(path)
+
+
+async def _produce_row(
+    case: Case, rep: int, produce: Produce, *, official: bool = False
+) -> Row:
+    """One row, retrying provider transients down the backoff ladder; the last
+    rung is None, so the failure becomes the row.
+
+    Official campaigns abort instead, since a checkpointed error row cannot be
+    repaired mid-file; the key stays pending for the next resume."""
     for delay in (*_BACKOFF_SECONDS, None):
         at = datetime.now(timezone.utc).isoformat()
         clock = perf_counter()
@@ -162,6 +236,12 @@ async def _produce_row(case: Case, rep: int, produce: Produce) -> Row:
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
             if delay is None or not is_retryable(exc):
+                if official:
+                    raise RunAborted(
+                        f"[rep {rep}] {case.tag}: {error}; official ledgers "
+                        "hold no error rows, so the key stays pending. Fix the "
+                        "provider and rerun to resume from the same key."
+                    ) from exc
                 return _row(case, rep, at, clock, error=error, data={})
             print(f"  [rep {rep}] {case.tag}: {error}, retrying in {delay:.0f}s")
             await asyncio.sleep(delay)
@@ -176,25 +256,67 @@ async def run(
     path: Path,
     *,
     pause: float = _PAUSE_SECONDS,
+    on_commit: Callable[[Row], None] | None = None,
+    expected_keys: Sequence[str] | None = None,
+    lock: ArtifactLock | None = None,
+    campaign_root: str | Path | None = None,
+    official: bool = False,
 ) -> list[Row]:
     """Every (case, rep) row, produced or read back from `path`.
 
-    Reps are the outer loop: a run that dies halfway then covers every case a
-    few times rather than the first few cases completely.
-
-    One writer per `path`, assumed and not enforced: the resume read, the tail
-    repair and the appends are unsynchronised, so two concurrent runs would
-    interleave rows and truncate each other's repairs. Locking is not worth
-    building for a grid a person starts by hand — run them one after another, or
-    give the second run its own path.
+    Reps are the outer loop, so a run that dies halfway covers every case a few
+    times rather than the first few cases completely. Official campaigns hold
+    the campaign root lock; diagnostic runs lock the output artifact.
     """
-    done = _resume(path)
+    path = path.resolve(strict=False)
+    canonical_root = _canonical_campaign_root(campaign_root) if official else None
+    expected_lock = _lock_for_run(
+        path, official=official, campaign_root=canonical_root
+    )
+    if official and lock is None:
+        raise ArtifactLockError("official runner requires a held campaign root lock")
+    if lock is None:
+        with expected_lock as acquired:
+            return await _run_locked(
+                cases, reps, produce, path, pause=pause, on_commit=on_commit,
+                expected_keys=expected_keys, lock=acquired, official=False,
+                campaign_root=None,
+            )
+    lock.require_held(expected_lock.path)
+    return await _run_locked(
+        cases, reps, produce, path, pause=pause, on_commit=on_commit,
+        expected_keys=expected_keys, lock=lock, official=official,
+        campaign_root=canonical_root,
+    )
+
+
+async def _run_locked(
+    cases: Sequence[Case],
+    reps: int,
+    produce: Produce,
+    path: Path,
+    *,
+    pause: float,
+    on_commit: Callable[[Row], None] | None,
+    expected_keys: Sequence[str] | None,
+    lock: ArtifactLock,
+    official: bool,
+    campaign_root: Path | None,
+) -> list[Row]:
+    lock.require_held(
+        _lock_for_run(path, official=official, campaign_root=campaign_root).path
+    )
+    frozen = frozen_keys(cases, reps)
+    if expected_keys is not None and list(expected_keys) != frozen:
+        raise CorruptResults("runner cases do not match the exact frozen key sequence")
+    done, separator = _resume(path, expected_keys=frozen)
     if done:
         print(f"resuming: {len(done)} row(s) already in {path.name}")
     rows: list[Row] = []
     consecutive = 0
     called = False
-    with path.open("a", encoding="utf-8") as sink:
+    sink = None
+    try:
         for rep in range(1, reps + 1):
             for case in cases:
                 recorded = done.get((case.tag, rep))
@@ -204,10 +326,16 @@ async def run(
                 if called:
                     await asyncio.sleep(pause)
                 called = True
-                row = await _produce_row(case, rep, produce)
-                sink.write(row.to_json() + "\n")
+                row = await _produce_row(case, rep, produce, official=official)
+                payload = row.to_json().encode("utf-8") + separator
+                if sink is None:
+                    sink = path.open("ab")
+                sink.write(payload)
                 sink.flush()
+                os.fsync(sink.fileno())
                 rows.append(row)
+                if on_commit is not None:
+                    on_commit(row)
                 print(f"  [rep {rep}] {case.tag}: {'ok' if row.ok else row.error}")
                 consecutive = 0 if row.ok else consecutive + 1
                 if consecutive >= _MAX_CONSECUTIVE_FAILURES:
@@ -215,4 +343,7 @@ async def run(
                         f"{consecutive} consecutive failures, stopping. Fix the "
                         f"provider and rerun to resume from {path}."
                     )
+    finally:
+        if sink is not None:
+            sink.close()
     return rows

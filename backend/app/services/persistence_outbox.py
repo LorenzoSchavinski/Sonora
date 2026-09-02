@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -213,10 +214,6 @@ class PersistenceOutbox:
         if self._stopping:
             return "stopping"
         return "running"
-
-    @property
-    def has_started(self) -> bool:
-        return self._worker_task is not None
 
     @property
     def accepting(self) -> bool:
@@ -642,7 +639,8 @@ class PersistenceOutbox:
             await asyncio.wait_for(asyncio.shield(task), timeout=limit)
         except asyncio.TimeoutError:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.gather(task, return_exceptions=True)
             failed = await self._fail_nonterminal("shutdown stop deadline exceeded")
             self._last_drain = DrainResult(0, failed, True)
         return self._last_drain

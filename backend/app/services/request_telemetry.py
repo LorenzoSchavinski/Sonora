@@ -235,7 +235,7 @@ class RequestRecord:
     # Anything but "ok" carries partial timings; aggregators must drop the row.
     outcome: str = "ok"
     # Whether the turn reached the listener through a failure path. Orthogonal to
-    # `outcome` — the outage-apology turn is "ok" AND degraded.
+    # `outcome` — a turn nothing matched is "ok" AND degraded.
     degraded: bool = False
     error: str | None = None
     timings: dict[str, float] = field(default_factory=dict)
@@ -566,7 +566,8 @@ class RequestRecord:
                 raise PersistenceEnqueueError("durable persistence enqueue needs a session")
             if outbox is None:
                 outbox = get_bound_outbox(db) or get_configured_outbox()
-            await outbox.start()
+            # The outbox must already be running: lifespan starts it before any
+            # request (app/main.py), and tests start it in the `db` fixture.
             result = await outbox.enqueue_and_commit(
                 db,
                 self.request_id,
