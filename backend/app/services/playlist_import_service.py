@@ -1,27 +1,87 @@
 import asyncio
-import json
 import logging
 import re
 from collections import Counter
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
+
+import httpx
 
 from app.catalog import enrichment_cascade
 from app.catalog.enrichment_signal import has_enough_genre_signal
-from app.models.profile import RECENT_RECS_MAX
+from app.catalog.text_normalize import track_key
 
 logger = logging.getLogger(__name__)
 
 _PLAYLIST_ENRICH_CONCURRENCY = 8
 
+# Every source caps at 100 tracks.
+_MAX_TRACKS = 100
+
+# Redirect chains are walked hop by hop so each hop is host-checked first.
+_MAX_REDIRECT_HOPS = 5
+
+# Deezer pages at 100 tracks, so a normal import needs at most two pages.
+_MAX_DEEZER_PAGES = 10
+
+
+class PlaylistImportError(Exception):
+    """User-facing import failure; `user_message` is what the API returns."""
+
+    user_message = "Could not load that playlist."
+
+
+class PlaylistProviderError(PlaylistImportError):
+    """A provider failed or returned an unusable playlist response."""
+
+
+class UnsupportedPlaylistUrl(PlaylistImportError):
+    user_message = (
+        "Unrecognized URL. Use a public playlist link from Spotify, YouTube Music, or Deezer."
+    )
+
+
+class DeezerPaginationUrlNotAllowed(PlaylistProviderError):
+    """The provider returned a pagination URL outside its API boundary."""
+
+    user_message = "Could not load that playlist. Try again in a moment."
+
+
+class PlaylistNotFound(PlaylistImportError):
+    user_message = "Playlist not found. Check that the link points to an existing public playlist."
+
+
+class PlaylistPrivate(PlaylistImportError):
+    user_message = "That playlist is private. Make it public and try again."
+
+
+class PlaylistIdUnparseable(PlaylistImportError):
+    user_message = "Could not find a playlist ID in that URL."
+
+
+_SOURCE_HOSTS: dict[str, frozenset[str]] = {
+    "spotify": frozenset({"open.spotify.com", "www.spotify.com", "spotify.com"}),
+    "youtube": frozenset({"music.youtube.com", "www.youtube.com", "youtube.com"}),
+    "deezer": frozenset({"deezer.com", "www.deezer.com", "link.deezer.com"}),
+}
+
+# Same shape _DEEZER_CANONICAL_RE accepts, including the optional locale segment.
+_DEEZER_PATH = re.compile(r"^/(?:[a-z]{2}/)?playlist")
+_DEEZER_API_HOST = "api.deezer.com"
+
 
 def _detect_source(url: str) -> str | None:
-    """Detect playlist source from URL."""
-    if "spotify.com/playlist" in url:
+    """Detect playlist source from URL. Exact hostname match, not substring:
+    `https://link.deezer.com@evil/x` would otherwise read as Deezer."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return None
+    host = parsed.hostname or ""
+    path = parsed.path
+    if host in _SOURCE_HOSTS["spotify"] and path.startswith("/playlist"):
         return "spotify"
-    if "music.youtube.com" in url and "list=" in url:
+    if host in _SOURCE_HOSTS["youtube"] and ("list=" in parsed.query or path.startswith("/playlist")):
         return "youtube"
-    if "youtube.com/playlist" in url:
-        return "youtube"
-    if "deezer.com/playlist" in url or "link.deezer.com" in url:
+    if host in _SOURCE_HOSTS["deezer"] and (_DEEZER_PATH.match(path) or host == "link.deezer.com"):
         return "deezer"
     return None
 
@@ -44,27 +104,76 @@ _DEEZER_CANONICAL_RE = re.compile(
 
 
 def _extract_deezer_playlist_id(url: str) -> str | None:
-    """Extract numeric playlist ID from a canonical Deezer URL.
-    Short links (link.deezer.com/s/...) are resolved upstream via HTTP redirect
-    before reaching here."""
+    """Extract numeric playlist ID from a canonical Deezer URL; short links
+    are already resolved upstream."""
     match = _DEEZER_CANONICAL_RE.match(url.strip())
     return match.group(1) if match else None
 
 
-async def _fetch_spotify_tracks(url: str) -> list[dict]:
-    """Fetch tracks from a public Spotify playlist via the embed page.
-    Cap: 100 tracks (Spotify embed limit). 
-    """
+def _validate_deezer_pagination_url(url: object, playlist_id: str) -> str:
+    if not isinstance(url, str):
+        raise DeezerPaginationUrlNotAllowed()
+    parsed = urlparse(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != _DEEZER_API_HOST
+        or parsed.path != f"/playlist/{playlist_id}/tracks"
+    ):
+        raise DeezerPaginationUrlNotAllowed()
+    return url
+
+
+def _raise_deezer_error(error: object) -> None:
+    if not isinstance(error, dict):
+        raise PlaylistProviderError("deezer playlist response had a malformed error")
+
+    error_type = error.get("type")
+    message = error.get("message")
+    code = error.get("code")
+    if not isinstance(error_type, str) or not isinstance(message, str) or not isinstance(code, int):
+        raise PlaylistProviderError("deezer playlist response had a malformed error")
+
+    normalized_message = message.casefold()
+    if (
+        "private" in normalized_message
+        or "not public" in normalized_message
+        or "permission denied" in normalized_message
+        or "must be logged in" in normalized_message
+    ):
+        raise PlaylistPrivate()
+    if (
+        "not found" in normalized_message
+        or "does not exist" in normalized_message
+        or normalized_message in {"invalid id", "invalid playlist id"}
+    ):
+        raise PlaylistNotFound()
+    raise PlaylistProviderError("deezer playlist provider returned an error")
+
+
+async def _fetch_spotify_tracks(url: str) -> tuple[list[dict], bool]:
+    """Fetch tracks from a public Spotify playlist via the embed page."""
     import json
-    import httpx
 
     playlist_id = _extract_spotify_playlist_id(url)
     if not playlist_id:
-        return []
+        raise PlaylistIdUnparseable()
 
     embed_url = f"https://open.spotify.com/embed/playlist/{playlist_id}"
-    async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
-        resp = await client.get(embed_url, headers={"User-Agent": "Mozilla/5.0"})
+    # Hop-by-hop, each host-checked before its request: auto-following would
+    # GET whatever the chain names.
+    async with httpx.AsyncClient(follow_redirects=False, timeout=15.0) as client:
+        headers = {"User-Agent": "Mozilla/5.0"}
+        for _ in range(_MAX_REDIRECT_HOPS):
+            if urlparse(embed_url).hostname not in _SOURCE_HOSTS["spotify"]:
+                raise UnsupportedPlaylistUrl()
+            resp = await client.get(embed_url, headers=headers)
+            if not resp.is_redirect:
+                break
+            embed_url = urljoin(embed_url, resp.headers["location"])
+        else:
+            raise UnsupportedPlaylistUrl()
+        if resp.status_code == 404:
+            raise PlaylistNotFound()
         resp.raise_for_status()
         html = resp.text
 
@@ -74,100 +183,230 @@ async def _fetch_spotify_tracks(url: str) -> list[dict]:
         re.DOTALL,
     )
     if not match:
-        return []
+        # A private or deleted playlist renders an embed page with no payload.
+        raise PlaylistPrivate()
 
-    data = json.loads(match.group(1))
-    track_list = (
-        data.get("props", {})
-        .get("pageProps", {})
-        .get("state", {})
-        .get("data", {})
-        .get("entity", {})
-        .get("trackList", [])
-    )
+    try:
+        data = json.loads(match.group(1))
+    except json.JSONDecodeError as exc:
+        raise PlaylistProviderError("spotify playlist response was not valid JSON") from exc
+
+    if not isinstance(data, dict):
+        raise PlaylistProviderError("spotify playlist response was not an object")
+    props = data.get("props")
+    page_props = props.get("pageProps") if isinstance(props, dict) else None
+    state = page_props.get("state") if isinstance(page_props, dict) else None
+    state_data = state.get("data") if isinstance(state, dict) else None
+    entity = state_data.get("entity") if isinstance(state_data, dict) else None
+    track_list = entity.get("trackList") if isinstance(entity, dict) else None
+    if not isinstance(track_list, list):
+        raise PlaylistProviderError("spotify playlist response had no track list")
+    truncated = len(track_list) > _MAX_TRACKS
 
     tracks: list[dict] = []
-    for t in track_list:
-        title = (t.get("title") or "").strip()
-        artists = t.get("artists") or []
+    for t in track_list[:_MAX_TRACKS]:
+        if not isinstance(t, dict):
+            raise PlaylistProviderError("spotify playlist track was not an object")
+        title_value = t.get("title")
+        if title_value is not None and not isinstance(title_value, str):
+            raise PlaylistProviderError("spotify playlist track title was not text")
+        title = (title_value or "").strip()
+        artists = t.get("artists")
+        if artists is None:
+            artists = []
+        if not isinstance(artists, list):
+            raise PlaylistProviderError("spotify playlist artists were not a list")
         artist = "Unknown"
-        if artists and isinstance(artists[0], dict):
-            artist = (artists[0].get("name") or "Unknown").strip()
-        elif t.get("subtitle"):
-            artist = t["subtitle"].strip()
+        if artists:
+            if not isinstance(artists[0], dict):
+                raise PlaylistProviderError("spotify playlist artist was not an object")
+            artist_value = artists[0].get("name")
+            if artist_value is not None and not isinstance(artist_value, str):
+                raise PlaylistProviderError("spotify playlist artist name was not text")
+            artist = (artist_value or "Unknown").strip()
+        else:
+            subtitle = t.get("subtitle")
+            if subtitle:
+                if not isinstance(subtitle, str):
+                    raise PlaylistProviderError("spotify playlist subtitle was not text")
+                artist = subtitle.strip()
         if title:
             tracks.append({"title": title, "artist": artist})
-    return tracks
+    return tracks, truncated
 
 
-async def _fetch_deezer_tracks(url: str) -> list[dict]:
-    """Fetch tracks from a public Deezer playlist via the public API. Cap: 100 tracks."""
-    from urllib.parse import parse_qs, unquote, urlparse
+async def _resolve_deezer_short_link(client: httpx.AsyncClient, url: str) -> str:
+    """Walk a link.deezer.com redirect chain to the canonical deezer.com URL,
+    host-checking each hop before its request."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    for _ in range(_MAX_REDIRECT_HOPS):
+        host = urlparse(url).hostname
+        if host not in _SOURCE_HOSTS["deezer"]:
+            raise UnsupportedPlaylistUrl()
+        # link.deezer.com detects as "deezer" but is the hop still to follow.
+        if host != "link.deezer.com" and _detect_source(url) == "deezer":
+            return url
+        resp = await client.get(url, headers=headers)
+        # With follow_redirects=False httpx treats a 3xx as an error, so only
+        # the terminal response goes through raise_for_status.
+        if not resp.is_redirect:
+            resp.raise_for_status()
+            break
+        url = urljoin(url, resp.headers["location"])
 
-    import httpx
+    if urlparse(url).hostname == "link.deezer.com":
+        # Short links can also land on a page carrying `dest` in the query.
+        dest = parse_qs(urlparse(url).query).get("dest")
+        if dest:
+            url = unquote(dest[0])
+    if _detect_source(url) != "deezer":
+        raise UnsupportedPlaylistUrl()
+    return url
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
-        if "link.deezer.com" in url:
-            resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
-            url = str(resp.url)
-            if "link.deezer.com" in url:
-                dest = parse_qs(urlparse(url).query).get("dest")
-                if dest:
-                    url = unquote(dest[0])
+
+async def _fetch_deezer_tracks(url: str) -> tuple[list[dict], bool]:
+    """Fetch tracks from a public Deezer playlist via the public API."""
+    async with httpx.AsyncClient(follow_redirects=False, timeout=15.0) as client:
+        if urlparse(url).hostname == "link.deezer.com":
+            url = await _resolve_deezer_short_link(client, url)
 
         playlist_id = _extract_deezer_playlist_id(url)
         if not playlist_id:
-            return []
+            raise PlaylistIdUnparseable()
 
         tracks: list[dict] = []
         api_url = f"https://api.deezer.com/playlist/{playlist_id}/tracks?index=0&limit=100"
-        while api_url and len(tracks) < 100:
+        visited_urls: set[str] = set()
+        pages_fetched = 0
+        # One page past the cap: the only way to tell a full page from a whole playlist.
+        while api_url and len(tracks) <= _MAX_TRACKS:
+            if pages_fetched >= _MAX_DEEZER_PAGES:
+                raise PlaylistProviderError("deezer playlist pagination exceeded page limit")
+            api_url = _validate_deezer_pagination_url(api_url, playlist_id)
+            if api_url in visited_urls:
+                raise PlaylistProviderError("deezer playlist pagination cycle detected")
+            visited_urls.add(api_url)
+            pages_fetched += 1
             resp = await client.get(api_url)
             resp.raise_for_status()
-            data = resp.json()
-            for t in data.get("data", []):
-                title = (t.get("title") or "").strip()
-                artist = ((t.get("artist") or {}).get("name") or "").strip()
-                album_obj = t.get("album") or {}
-                album = (album_obj.get("title") or "").strip() or None
-                album_id = album_obj.get("id") if isinstance(album_obj, dict) else None
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise PlaylistProviderError("deezer playlist response was not valid JSON") from exc
+            if not isinstance(data, dict):
+                raise PlaylistProviderError("deezer playlist response was not an object")
+            if "error" in data:
+                # Deezer answers failures with a 200 carrying an error payload.
+                _raise_deezer_error(data["error"])
+            page_tracks = data.get("data")
+            if not isinstance(page_tracks, list):
+                raise PlaylistProviderError("deezer playlist response had no track list")
+            for t in page_tracks:
+                if not isinstance(t, dict):
+                    raise PlaylistProviderError("deezer playlist track was not an object")
+                title_value = t.get("title")
+                if title_value is not None and not isinstance(title_value, str):
+                    raise PlaylistProviderError("deezer playlist track title was not text")
+                title = (title_value or "").strip()
+                artist_obj = t.get("artist")
+                if artist_obj is None:
+                    artist_obj = {}
+                if not isinstance(artist_obj, dict):
+                    raise PlaylistProviderError("deezer playlist artist was not an object")
+                artist_value = artist_obj.get("name")
+                if artist_value is not None and not isinstance(artist_value, str):
+                    raise PlaylistProviderError("deezer playlist artist name was not text")
+                artist = (artist_value or "").strip()
+                album_obj = t.get("album")
+                if album_obj is None:
+                    album_obj = {}
+                if not isinstance(album_obj, dict):
+                    raise PlaylistProviderError("deezer playlist album was not an object")
+                album_value = album_obj.get("title")
+                if album_value is not None and not isinstance(album_value, str):
+                    raise PlaylistProviderError("deezer playlist album title was not text")
+                album = (album_value or "").strip() or None
+                album_id = album_obj.get("id")
                 if title and artist:
                     track_dict: dict = {"title": title, "artist": artist, "album": album}
                     if album_id is not None:
                         track_dict["deezer_album_id"] = str(album_id)
                     tracks.append(track_dict)
-            api_url = data.get("next")
-    return tracks[:100]
+            next_url = data.get("next")
+            if next_url is None:
+                api_url = ""
+            else:
+                api_url = _validate_deezer_pagination_url(next_url, playlist_id)
+                if api_url in visited_urls:
+                    raise PlaylistProviderError("deezer playlist pagination cycle detected")
+    truncated = len(tracks) > _MAX_TRACKS
+    return tracks[:_MAX_TRACKS], truncated
 
 
-async def _fetch_youtube_tracks(url: str) -> list[dict]:
+async def _fetch_youtube_tracks(url: str) -> tuple[list[dict], bool]:
     """Fetch tracks from a public YouTube Music playlist."""
     from ytmusicapi import YTMusic
 
     playlist_id = _extract_youtube_playlist_id(url)
     if not playlist_id:
-        return []
+        raise PlaylistIdUnparseable()
 
     def _fetch():
         yt = YTMusic()
-        data = yt.get_playlist(playlist_id, limit=100)
+        # One past the cap: the only way to tell a full page from a whole playlist.
+        data = yt.get_playlist(playlist_id, limit=_MAX_TRACKS + 1)
+        if not isinstance(data, dict):
+            raise PlaylistProviderError("youtube playlist response was not an object")
+        raw_tracks = data.get("tracks")
+        if not isinstance(raw_tracks, list):
+            raise PlaylistProviderError("youtube playlist response had no track list")
         tracks = []
-        for t in data.get("tracks", []):
+        for t in raw_tracks:
+            if not isinstance(t, dict):
+                raise PlaylistProviderError("youtube playlist track was not an object")
+            title = t.get("title", "")
+            if not isinstance(title, str):
+                raise PlaylistProviderError("youtube playlist track title was not text")
+            if not title.strip():
+                continue
             artists = t.get("artists", [])
-            artist = artists[0]["name"] if artists else "Unknown"
+            if not isinstance(artists, list):
+                raise PlaylistProviderError("youtube playlist artists were not a list")
+            artist = "Unknown"
+            if artists:
+                if not isinstance(artists[0], dict):
+                    raise PlaylistProviderError("youtube playlist artist was not an object")
+                artist_value = artists[0].get("name")
+                if not isinstance(artist_value, str):
+                    raise PlaylistProviderError("youtube playlist artist name was not text")
+                artist = artist_value
             album_info = t.get("album")
-            album = album_info["name"] if album_info and isinstance(album_info, dict) else None
-            tracks.append({"title": t.get("title", ""), "artist": artist, "album": album})
+            if album_info is not None and not isinstance(album_info, dict):
+                raise PlaylistProviderError("youtube playlist album was not an object")
+            album = album_info.get("name") if album_info else None
+            if album is not None and not isinstance(album, str):
+                raise PlaylistProviderError("youtube playlist album name was not text")
+            tracks.append({"title": title, "artist": artist, "album": album})
         return tracks
 
-    return await asyncio.to_thread(_fetch)
+    try:
+        raw = await asyncio.to_thread(_fetch)
+    except PlaylistProviderError:
+        raise
+    except httpx.HTTPError:
+        raise
+    except Exception as exc:
+        raise PlaylistProviderError("youtube playlist request failed") from exc
+    truncated = len(raw) > _MAX_TRACKS
+    return raw[:_MAX_TRACKS], truncated
 
 
 # --- YouTube title preprocessing ---
 
-# Tags to strip from titles (case-insensitive regex)
+# Tags to strip from titles. Brackets cover ASCII, fullwidth and 【】 forms —
+# a fullwidth 【MV】 prefix otherwise reaches the profile prompt as an artist.
 _NOISE_TAGS = re.compile(
-    r'\s*[\[\(]'
+    r'\s*[\[\(（【]'
     r'(?:Official\s*(?:Video|Audio|Music\s*Video|MV|Lyric\s*Video)?'
     r'|Lyrics?|Lyric\s*Video'
     r'|M/?V|MV'
@@ -176,12 +415,12 @@ _NOISE_TAGS = re.compile(
     r'|FREE\s*(?:DOWNLOAD|DL)'
     r'|NCS\s*Release|Monstercat(?:\s*Release)?'
     r'|Subbed|English\s*Sub(?:bed|s)?'
-    r'|Karaoke[^)\]]*'
+    r'|Karaoke[^)\]】）]*'
     r'|TV\s*Size'
     r'|Audio\s*Archives?'
     r'|DANCE\s*PERFORMANCE\s*VIDEO'
     r'|Copyright\s*Free(?:\s*Music)?'
-    r')[\]\)]',
+    r')[\]\)）】]',
     re.IGNORECASE,
 )
 
@@ -201,8 +440,7 @@ def _clean_youtube_title(title: str) -> str:
 
 
 def _extract_artist_from_title(title: str) -> tuple[str, str] | None:
-    """Try to extract (artist, song_title) from a YouTube video title.
-    Returns None if no pattern matches."""
+    """(artist, song_title) from a YouTube video title, None if no match."""
 
     m = _CJK_FULL_PATTERN.match(title)
     if m:
@@ -212,8 +450,8 @@ def _extract_artist_from_title(title: str) -> tuple[str, str] | None:
     if m:
         return m.group(1).strip(), m.group(2).strip()
 
-    # Pattern: Artist - Title (space-dash-space or en-dash or em-dash)
-    # Only extract if text before dash is primarily Latin (not CJK song title)
+    # "Artist - Title", only when the left side is Latin: a CJK left side is
+    # more likely the song title than the artist.
     for sep in (' - ', ' – ', ' — '):
         if sep in title:
             parts = title.split(sep, 1)
@@ -226,8 +464,7 @@ def _extract_artist_from_title(title: str) -> tuple[str, str] | None:
 
 
 def _is_primarily_cjk(text: str) -> bool:
-    """Check if text is primarily CJK characters (Japanese/Chinese/Korean).
-    Used to distinguish song titles in Japanese/Chinese/Korean from artist names in Latin."""
+    """True when over half the letters are CJK."""
     if not text:
         return False
     cjk_count = 0
@@ -246,14 +483,18 @@ def _is_primarily_cjk(text: str) -> bool:
 
 
 def _normalize_artist_name(name: str) -> str:
-    """Normalize artist name for comparison (lowercase, strip accents-ish)."""
+    """Normalize an artist name for comparison."""
     return name.lower().strip()
 
 
 def _preprocess_youtube_tracks(tracks: list[dict]) -> list[dict]:
     """Clean YouTube playlist tracks: fix artist names from titles, remove noise."""
-    # First pass: count API artist frequency for cross-validation
-    api_artist_counts = Counter(t.get("artist", "") for t in tracks)
+    # Artist frequency cross-validates the API artist against title parsing.
+    api_artist_counts = Counter(
+        t.get("artist", "")
+        for t in tracks
+        if _clean_youtube_title(t.get("title", "")).strip()
+    )
 
     processed = []
     for t in tracks:
@@ -261,7 +502,7 @@ def _preprocess_youtube_tracks(tracks: list[dict]) -> list[dict]:
         api_artist = t.get("artist", "Unknown")
         album = t.get("album")
 
-        # Topic channel detection (channel ends with " - Topic")
+        # A " - Topic" channel is the artist's auto-generated one.
         if api_artist.endswith(" - Topic"):
             real_artist = api_artist.removesuffix(" - Topic").strip()
             processed.append({"title": title, "artist": real_artist, "album": album})
@@ -276,25 +517,22 @@ def _preprocess_youtube_tracks(tracks: list[dict]) -> list[dict]:
             api_norm = _normalize_artist_name(api_artist)
             api_in_title = api_norm in _normalize_artist_name(cleaned_title)
 
-            # Cross-validation: if API artist appears in 3+ tracks, it's a real artist
+            # An artist recurring across the playlist is real, not a channel.
             api_is_frequent = api_artist_counts.get(api_artist, 0) >= 3
 
             if api_in_title or api_is_frequent:
-                # API artist confirmed (in title or frequent) — keep, just clean title
                 processed.append({"title": cleaned_title, "artist": api_artist, "album": album})
             else:
-                # API artist NOT in title AND infrequent — probably a channel
+                # Absent from the title and infrequent — probably a channel.
                 processed.append({"title": extracted_song, "artist": extracted_artist, "album": album})
         else:
-            # Fallback: no pattern found, keep API artist, clean title
             processed.append({"title": cleaned_title, "artist": api_artist, "album": album})
 
-    return processed
+    return [track for track in processed if track["title"].strip()]
 
 
 async def _enrich_tracks(tracks: list[dict]) -> list[dict]:
-    """Best-effort enrichment for each track. Tracks without a match pass
-    through unchanged. Concurrency capped to stay under catalog providers."""
+    """Best-effort enrichment; unmatched tracks pass through unchanged."""
     sem = asyncio.Semaphore(_PLAYLIST_ENRICH_CONCURRENCY)
 
     async def _bounded(t: dict) -> tuple[dict, dict[str, str]]:
@@ -335,22 +573,39 @@ def _count_status(stats: list[dict[str, str]], source: str, status: str) -> int:
     return sum(1 for track_stats in stats if track_stats.get(source) == status)
 
 
-async def extract_tracks_from_playlist(url: str) -> list[dict]:
-    """Extract + enrich tracks from a playlist URL. Returns list of dicts with
-    at least {title, artist}; enriched tracks may also carry genres / tags /
-    country / instruments."""
+def deduplicate_tracks(tracks: list[dict]) -> list[dict]:
+    """Keep the first track for each normalized artist/title pair."""
+    deduplicated: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for track in tracks:
+        key = track_key(track["artist"], track["title"])
+        if key not in seen:
+            seen.add(key)
+            deduplicated.append(track)
+    return deduplicated
+
+
+async def extract_tracks_from_playlist(url: str) -> tuple[list[dict], bool]:
+    """Extract and enrich tracks from a playlist URL, returning the track dicts
+    and whether the cap cut the playlist short."""
     source = _detect_source(url)
     if source == "spotify":
-        tracks = await _fetch_spotify_tracks(url)
+        tracks, truncated = await _fetch_spotify_tracks(url)
     elif source == "youtube":
-        raw = await _fetch_youtube_tracks(url)
+        raw, truncated = await _fetch_youtube_tracks(url)
         tracks = _preprocess_youtube_tracks(raw)
     elif source == "deezer":
-        tracks = await _fetch_deezer_tracks(url)
+        tracks, truncated = await _fetch_deezer_tracks(url)
     else:
-        raise ValueError("Unrecognized URL. Use a public playlist link from Spotify, YouTube Music, or Deezer.")
+        raise UnsupportedPlaylistUrl()
     logger.info("playlist/profile enrichment started: source=%s track_count=%d", source, len(tracks))
-    return await _enrich_tracks(tracks)
+    return await _enrich_tracks(tracks), truncated
+
+
+def _prompt_safe(text: str) -> str:
+    """Strip angle brackets from prompt-bound strings so a title carrying
+    `</playlist_content>` cannot close the block and speak as the system."""
+    return text.replace("<", "").replace(">", "")
 
 
 def _format_enrichment(t: dict) -> str:
@@ -358,47 +613,41 @@ def _format_enrichment(t: dict) -> str:
     parts: list[str] = []
     genres = t.get("genres") or []
     if genres:
-        parts.append(f"[genres: {', '.join(genres[:4])}]")
+        parts.append(f"[genres: {_prompt_safe(', '.join(genres[:4]))}]")
     tags = t.get("tags") or []
     if tags:
-        parts.append(f"[tags: {', '.join(tags[:3])}]")
+        parts.append(f"[tags: {_prompt_safe(', '.join(tags[:3]))}]")
     country = t.get("country")
     if country:
-        parts.append(f"[country: {country}]")
+        parts.append(f"[country: {_prompt_safe(country)}]")
     instruments = t.get("instruments") or []
     if instruments:
-        parts.append(f"[instruments: {', '.join(instruments[:3])}]")
+        parts.append(f"[instruments: {_prompt_safe(', '.join(instruments[:3]))}]")
     return (" " + " ".join(parts)) if parts else ""
 
 
 def format_tracks_for_prompt(tracks: list[dict]) -> str:
     """Format track list with artist frequency analysis."""
-    artist_counts = Counter(t["artist"] for t in tracks if t["artist"] != "Unknown")
+    deduped = deduplicate_tracks(tracks)
+    artist_counts = Counter(t["artist"] for t in deduped if t["artist"] != "Unknown")
 
     lines = []
-    deduped: list[dict] = []
-    seen = set()
-    for t in tracks:
-        key = f"{t['title']}|{t['artist']}"
-        if key not in seen:
-            seen.add(key)
-            deduped.append(t)
-            line = f'- "{t["title"]}" — {t["artist"]}'
-            if t.get("album"):
-                line += f" [{t['album']}]"
-            line += _format_enrichment(t)
-            lines.append(line)
+    for t in deduped:
+        line = f'- "{_prompt_safe(t["title"])}" — {_prompt_safe(t["artist"])}'
+        if t.get("album"):
+            line += f" [{_prompt_safe(t['album'])}]"
+        line += _format_enrichment(t)
+        lines.append(line)
 
     top_artists = artist_counts.most_common(15)
-    freq_lines = [f"{artist} ({count}x)" for artist, count in top_artists if count > 1]
+    freq_lines = [f"{_prompt_safe(artist)} ({count}x)" for artist, count in top_artists if count > 1]
 
     result = f"Total: {len(lines)} songs\n\n"
     if freq_lines:
         result += f"Top frequent artists: {', '.join(freq_lines)}\n\n"
     result += "Tracks:\n" + "\n".join(lines)
 
-    # Dev visibility: dump the exact deduped+enriched tracks about to be sent
-    # to the profile LLM.
+    # Dev visibility on exactly what the profile LLM receives.
     total = len(deduped)
     print(f"[playlist-import] starting profile LLM with {total} deduped tracks (raw={len(tracks)})", flush=True)
     for idx, t in enumerate(deduped, start=1):
@@ -417,22 +666,3 @@ def format_tracks_for_prompt(tracks: list[dict]) -> str:
     print(f"[playlist-import] sending to LLM (chars={len(result)})", flush=True)
 
     return result
-
-
-def build_recent_recs_payload(tracks: list[dict]) -> str:
-    """Render the imported playlist as a recent_recs JSON payload."""
-    seen: set[str] = set()
-    entries: list[str] = []
-    for t in tracks:
-        artist = (t.get("artist") or "").strip()
-        title = (t.get("title") or "").strip()
-        if not artist or not title:
-            continue
-        entry = f"{artist} — {title}"
-        if entry in seen:
-            continue
-        seen.add(entry)
-        entries.append(entry)
-        if len(entries) >= RECENT_RECS_MAX:
-            break
-    return json.dumps(entries)

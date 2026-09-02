@@ -5,9 +5,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
 
-# FIFO cap for the recent_recs column.
-RECENT_RECS_MAX = 200
-
 
 class UserProfile(Base):
     __tablename__ = "user_profiles"
@@ -17,7 +14,6 @@ class UserProfile(Base):
     profile_text: Mapped[str] = mapped_column(Text, default="")
     display_text: Mapped[str] = mapped_column(Text, default="")
     taste_features: Mapped[str] = mapped_column(Text, default="{}")  # JSON string
-    recent_recs: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     preferred_catalog: Mapped[str] = mapped_column(String(16), default="deezer", nullable=False)
     profile_version: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[datetime] = mapped_column(
