@@ -2,27 +2,41 @@ import json
 import logging
 from typing import Literal
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.llm import get_llm_provider
 from app.llm.prompts.profile_prompt import (
     build_playlist_profile_prompt,
     build_profile_generation_prompt,
 )
+from app.llm.roles import get_llm_for_role
 from app.models.profile import UserProfile
 from app.services import profile_service
+from app.services.memory_service import MemoryService
 from app.services.playlist_import_service import (
-    build_recent_recs_payload,
+    PlaylistImportError,
+    PlaylistProviderError,
+    deduplicate_tracks,
     extract_tracks_from_playlist,
     format_tracks_for_prompt,
 )
+from app.services.profile_service import ProfileConflictError, ProfileEditOutcome
+from app.services.request_telemetry import RequestRecord, persisting
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/profile", tags=["profile"])
+
+# Fixed reply for a profile-role LLM failure: the provider error text stays in
+# the log, never in the response body.
+_PROFILE_LLM_FAILED = "Profile generation failed. Try again in a moment."
+_PLAYLIST_UNREACHABLE = "Could not load that playlist. Try again in a moment."
+_DATABASE_UNAVAILABLE = "Service temporarily unavailable. Try again in a moment."
+_INTERNAL_FAILURE = "Internal server error."
 
 
 def get_session_id(request: Request) -> str:
@@ -33,14 +47,27 @@ PreferredCatalog = Literal["deezer", "itunes", "youtube", "spotify"]
 
 
 def _serialize(profile: UserProfile) -> dict:
+    try:
+        taste_features = json.loads(profile.taste_features) if profile.taste_features else {}
+    except ValueError:
+        taste_features = {}
     return {
         "profile_text": profile.profile_text,
         "display_text": profile.display_text,
-        "taste_features": json.loads(profile.taste_features) if profile.taste_features else {},
-        "recent_recs": json.loads(profile.recent_recs) if profile.recent_recs else [],
+        "taste_features": taste_features,
         "profile_version": profile.profile_version,
         "preferred_catalog": profile.preferred_catalog,
     }
+
+
+def _database_failure(exc: SQLAlchemyError) -> HTTPException:
+    logger.warning("profile database unavailable: %s", type(exc).__name__)
+    return HTTPException(status_code=503, detail=_DATABASE_UNAVAILABLE)
+
+
+def _internal_failure(exc: Exception) -> HTTPException:
+    logger.exception("profile request failed: %s", type(exc).__name__)
+    return HTTPException(status_code=500, detail=_INTERNAL_FAILURE)
 
 
 class TextProfileRequest(BaseModel):
@@ -63,15 +90,31 @@ async def generate_from_text(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Generate a taste profile from a free-text description."""
+    # These routes emit no telemetry row, but they hold the same no_persist
+    # switch the pipeline writes under, so every commit site checks it.
+    record = RequestRecord()
     messages = build_profile_generation_prompt(payload.description)
     try:
-        llm = get_llm_provider(phase="profile")
-        data = await llm.generate_json(messages, temperature=0.2, max_tokens=3072)
-    except Exception as e:
+        llm = get_llm_for_role("profile")
+        data = await llm.generate_json(messages, temperature=0.2, max_tokens=4000)
+    except HTTPException:
+        raise
+    except Exception as exc:
         logger.exception("profile generation from text failed")
-        raise HTTPException(status_code=400, detail=f"{type(e).__name__}: {e}")
+        raise HTTPException(status_code=502, detail=_PROFILE_LLM_FAILED) from exc
 
-    profile = await profile_service.save_profile(db, session_id, data)
+    try:
+        profile = await profile_service.save_profile(db, session_id, data)
+        if persisting(record):
+            await db.commit()
+    except HTTPException:
+        raise
+    except ProfileConflictError as exc:
+        raise HTTPException(status_code=409, detail="Profile was updated elsewhere.") from exc
+    except SQLAlchemyError as exc:
+        raise _database_failure(exc) from exc
+    except Exception as exc:
+        raise _internal_failure(exc) from exc
     return _serialize(profile)
 
 
@@ -82,17 +125,25 @@ async def generate_from_playlist(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Generate a taste profile from a public Spotify or YouTube Music playlist URL."""
+    record = RequestRecord()
     if not payload.url.strip():
         raise HTTPException(status_code=400, detail="URL required")
     try:
-        tracks = await extract_tracks_from_playlist(payload.url)
-    except ValueError as e:
+        tracks, truncated = await extract_tracks_from_playlist(payload.url)
+    except PlaylistProviderError as exc:
+        logger.warning("playlist provider failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail=_PLAYLIST_UNREACHABLE) from exc
+    except PlaylistImportError as e:
         logger.exception("track extraction failed")
-        raise HTTPException(status_code=400, detail=f"{type(e).__name__}: {e}")
-    except Exception as e:
+        raise HTTPException(status_code=400, detail=e.user_message)
+    except httpx.HTTPError as exc:
+        logger.warning("playlist provider failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail=_PLAYLIST_UNREACHABLE) from exc
+    except Exception as exc:
         logger.exception("track extraction failed")
-        raise HTTPException(status_code=400, detail=f"{type(e).__name__}: {e}")
+        raise HTTPException(status_code=500, detail=_INTERNAL_FAILURE) from exc
 
+    tracks = deduplicate_tracks(tracks)
     if len(tracks) < 3:
         raise HTTPException(status_code=400, detail="Playlist too short. At least 3 tracks required.")
 
@@ -100,18 +151,31 @@ async def generate_from_playlist(
     messages = build_playlist_profile_prompt(tracks_text)
 
     try:
-        llm = get_llm_provider(phase="profile")
-        data = await llm.generate_json(messages, temperature=0.2, max_tokens=3072)
-    except Exception as e:
+        llm = get_llm_for_role("profile")
+        data = await llm.generate_json(messages, temperature=0.2, max_tokens=4000)
+    except HTTPException:
+        raise
+    except Exception as exc:
         logger.exception("profile generation from playlist failed")
-        raise HTTPException(status_code=400, detail=f"{type(e).__name__}: {e}")
+        raise HTTPException(status_code=502, detail=_PROFILE_LLM_FAILED) from exc
 
-    profile = await profile_service.save_profile(db, session_id, data)
-    # Seed recent_recs with the imported playlist so those tracks are not recommended again immediately.
-    profile.recent_recs = build_recent_recs_payload(tracks)
-    await db.commit()
-    await db.refresh(profile)
-    return _serialize(profile)
+    # One commit covers both writes: a failed seen-tracks insert must not leave
+    # a committed profile whose source playlist is fully recommendable.
+    try:
+        profile = await profile_service.save_profile(db, session_id, data)
+        # The imported playlist counts as already heard.
+        await MemoryService(db).add_seen_tracks(session_id, tracks, source="playlist_import")
+        if persisting(record):
+            await db.commit()
+    except HTTPException:
+        raise
+    except ProfileConflictError as exc:
+        raise HTTPException(status_code=409, detail="Profile was updated elsewhere.") from exc
+    except SQLAlchemyError as exc:
+        raise _database_failure(exc) from exc
+    except Exception as exc:
+        raise _internal_failure(exc) from exc
+    return _serialize(profile) | {"truncated": truncated}
 
 
 @router.get("/me")
@@ -119,7 +183,14 @@ async def get_me(
     session_id: str = Depends(get_session_id),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    profile = await profile_service.get_profile(db, session_id)
+    try:
+        profile = await profile_service.get_profile(db, session_id)
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        raise _database_failure(exc) from exc
+    except Exception as exc:
+        raise _internal_failure(exc) from exc
     if profile is None:
         raise HTTPException(status_code=404, detail="No profile for this session yet.")
     return _serialize(profile)
@@ -134,18 +205,45 @@ async def edit_profile(
     if payload.display_text is None and payload.preferred_catalog is None:
         raise HTTPException(status_code=400, detail="Nothing to update.")
 
-    profile = await profile_service.get_profile(db, session_id)
+    record = RequestRecord()
+    try:
+        profile = await profile_service.get_profile(db, session_id)
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        raise _database_failure(exc) from exc
+    except Exception as exc:
+        raise _internal_failure(exc) from exc
     if profile is None:
         raise HTTPException(status_code=404, detail="No profile for this session yet.")
 
-    if payload.display_text is not None:
-        profile = await profile_service.update_from_edit(db, session_id, payload.display_text)
+    outcome = ProfileEditOutcome()
+    try:
+        if payload.display_text is not None:
+            profile = await profile_service.update_from_edit(
+                db,
+                session_id,
+                payload.display_text,
+                record,
+                preferred_catalog=payload.preferred_catalog,
+                outcome=outcome,
+            )
+        elif payload.preferred_catalog is not None:
+            profile = await profile_service.update_preferred_catalog(
+                db, session_id, payload.preferred_catalog, record, outcome
+            )
         if profile is None:
             raise HTTPException(status_code=404, detail="No profile for this session yet.")
+    except HTTPException:
+        raise
+    except ProfileConflictError as exc:
+        raise HTTPException(status_code=409, detail="Profile was updated elsewhere.") from exc
+    except SQLAlchemyError as exc:
+        raise _database_failure(exc) from exc
+    except Exception as exc:
+        raise _internal_failure(exc) from exc
 
-    if payload.preferred_catalog is not None:
-        profile.preferred_catalog = payload.preferred_catalog
-        await db.commit()
-        await db.refresh(profile)
-
-    return _serialize(profile)
+    return _serialize(profile) | {
+        "edit_status": outcome.status,
+        "degraded": outcome.degraded,
+    }

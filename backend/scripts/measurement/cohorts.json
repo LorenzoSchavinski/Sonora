@@ -1,0 +1,550 @@
+{
+  "version": 1,
+  "description": "Campaign cohorts: reproducible personas, materialised into throwaway sessions by cohorts.py. A cohort pairs a profile with a prompt group from prompts.json. Contradictory-intent is a prompt set, not a profile — contradiction is a property of the message (the conflict validator reads flags and canonical forms, never profile state), so that cohort reuses the niche profile under its own session.",
+  "provenance": {
+    "heavy": "Captured verbatim from sonora.db user_profiles id=2 on 2026-08-19. The earlier fixture was reconstructed from a debug log and carried a 393-char profile_text against the real 1343, and only 3 of 7 taste_features keys (instruments, styles, languages and avoid were absent). seen_pairs are the 103 normalized blocklist keys as the pipeline renders them.",
+    "niche_brpt": "Captured verbatim from sonora.db user_profiles id=1 on 2026-08-19 (previously authored from a 200-char log fragment, which omitted two core artists and used display-form genres rather than the persisted taste_features).",
+    "cold": "no source: an empty profile with no history is the profile-neutral state, the pipeline's weakest configuration, represented honestly."
+  },
+  "profiles": {
+    "cold": {
+      "profile_text": "",
+      "display_text": "",
+      "taste_features": {},
+      "seen_pairs": []
+    },
+    "heavy": {
+      "profile_text": "The user's listening profile is overwhelmingly centered on Japanese music across intense, dramatic, and intricate styles, spanning symphonic/gothic metal, progressive post-hardcore and alternative rock, doujin music, alt-idol, and melodic J-pop/VTuber releases. Dominant high-frequency artists include alternative idol group TOKYO TEFUTEFU (17x), gothic/symphonic metal project Ave Mujica (10x), progressive alternative rock artist TK from Ling tosite sigure (7x), pop-rock/utaite project Tsukuyomi (5x), virtual singer 波羅ノ鬼 (5x), extreme symphonic/melodic death metal band Imperial Circus Dead Decadence (5x), anime-associated rock band TOGENASHI TOGEARI (3x), alternative/noise idol project Not Secured,Loose Ends (3x), and VTuber vocalist Hoshimachi Suisei (3x). Secondary anchors include BABYMETAL, Foreground Eclipse, Kano, Konomi Suzuki, DECO*27, and Morfonica. The sonic aesthetic ranges from hyper-aggressive, technical metal featuring blast beats, shredding guitars, orchestral backings, and guttural/screamed vocals to emotionally charged progressive rock driven by intricate guitar lines, dynamic drumming, cello, and piano. Melodic sensibilities remain high throughout, even in heavier subgenres, pairing dramatic tension with hook-driven songwriting and polished production. The language preference is almost exclusively Japanese.",
+      "display_text": "Core Genres: J-Rock, Symphonic Metal, Gothic Metal, Post-Hardcore, J-Pop, Alternative Metal\n\nKey Artists:\n- TOKYO TEFUTEFU (17x)\n- Ave Mujica (10x)\n- TK from Ling tosite sigure (7x)\n- Tsukuyomi (5x)\n- 波羅ノ鬼 (5x)\n- Imperial Circus Dead Decadence (5x)\n- TOGENASHI TOGEARI (3x)\n- Not Secured,Loose Ends (3x)\n- Hoshimachi Suisei (3x)\n\nSonic Characteristics:\n- High-intensity arrangements blending technical guitar riffs and energetic live drumming with orchestral strings and piano\n- Broad vocal spectrum spanning dramatic clean female vocals, emotive high-register singing, and intense screamed/growled deliveries\n- Strong focus on Japanese alternative rock, media-mix/anime projects, doujin metal, and alt-idol scenes",
+      "taste_features": {
+        "recommendation_brief": "High-intensity Japanese rock, gothic/symphonic metal, progressive alternative rock, and energetic alt-idol/J-pop. Driven by dramatic arrangements combining aggressive distorted guitars, tight technical drumming, lush strings/piano accents, and emotionally charged clean or screamed vocals. Anchored by Ave Mujica, TK from Ling tosite sigure, TOKYO TEFUTEFU, and Imperial Circus Dead Decadence.",
+        "genres": [
+          "j-rock",
+          "j-pop",
+          "symphonic metal",
+          "gothic metal",
+          "alternative rock",
+          "post-hardcore",
+          "power metal",
+          "melodic death metal",
+          "alternative metal",
+          "pop rock"
+        ],
+        "styles": [
+          "clean vocals",
+          "screamed",
+          "distorted guitars",
+          "double bass drumming",
+          "blast beats",
+          "live drums",
+          "intense",
+          "melancholic",
+          "cathartic",
+          "dark",
+          "wall of sound",
+          "riff-driven"
+        ],
+        "instruments": [
+          "electric guitar",
+          "bass guitar",
+          "drums (drum set)",
+          "piano",
+          "cello",
+          "violin",
+          "synthesizer"
+        ],
+        "artists_core": [
+          "TOKYO TEFUTEFU",
+          "Ave Mujica",
+          "TK from Ling tosite sigure",
+          "Tsukuyomi",
+          "波羅ノ鬼",
+          "Imperial Circus Dead Decadence",
+          "TOGENASHI TOGEARI",
+          "Not Secured,Loose Ends",
+          "Hoshimachi Suisei"
+        ],
+        "languages": [
+          "ja"
+        ],
+        "avoid": []
+      },
+      "seen_pairs": [
+        [
+          "9lana",
+          "プロポーズ"
+        ],
+        [
+          "ave mujica",
+          "angles"
+        ],
+        [
+          "ave mujica",
+          "ave mujica"
+        ],
+        [
+          "ave mujica",
+          "divine"
+        ],
+        [
+          "ave mujica",
+          "ether"
+        ],
+        [
+          "ave mujica",
+          "s the way tv size"
+        ],
+        [
+          "ave mujica",
+          "symbol i"
+        ],
+        [
+          "ave mujica",
+          "symbol iv earth"
+        ],
+        [
+          "ave mujica",
+          "神さまバカ"
+        ],
+        [
+          "ave mujica",
+          "黒のバースデイ"
+        ],
+        [
+          "babymetal",
+          "divine attack shingeki"
+        ],
+        [
+          "babymetal",
+          "road of resistance"
+        ],
+        [
+          "babymetal polyphia",
+          "sunset kiss"
+        ],
+        [
+          "bz",
+          "love phantom"
+        ],
+        [
+          "deco27",
+          "マシュマロ"
+        ],
+        [
+          "deco27",
+          "ラビットホール"
+        ],
+        [
+          "foreground eclipse",
+          "escapes"
+        ],
+        [
+          "foreground eclipse",
+          "in a night when her sorrow resounds around"
+        ],
+        [
+          "frostborne nono kei",
+          "もしも"
+        ],
+        [
+          "hagane",
+          "amour chain"
+        ],
+        [
+          "hibana",
+          "夜行"
+        ],
+        [
+          "hoshimachi suisei",
+          "ghost"
+        ],
+        [
+          "hoshimachi suisei",
+          "stellar stellar"
+        ],
+        [
+          "hoshimachi suisei",
+          "ビビデバ"
+        ],
+        [
+          "imperial circus dead decadence",
+          "謳"
+        ],
+        [
+          "imperial circus dead decadence",
+          "黄泉より聴こゆ皇国の燈と焔の少女"
+        ],
+        [
+          "imperial circus dead decadence",
+          "黝堊の祈り anima immortalis est"
+        ],
+        [
+          "imperial circus dead decadence yuto iizuka",
+          "悲痛なる跫音は哀しき邂逅 modeα feat yuto iizuka"
+        ],
+        [
+          "imperial circus dead decadence 小岩井ことり",
+          "天声 feat 小岩井ことり"
+        ],
+        [
+          "imy",
+          "meteora"
+        ],
+        [
+          "isiliel",
+          "聖暗顕現"
+        ],
+        [
+          "jun maeda yanaginagi",
+          "daigo no kisetsu"
+        ],
+        [
+          "kano",
+          "cafune"
+        ],
+        [
+          "kano",
+          "光の道標"
+        ],
+        [
+          "killt melt land",
+          "fake me out"
+        ],
+        [
+          "konomi suzuki",
+          "realize"
+        ],
+        [
+          "konomi suzuki",
+          "there is a reason"
+        ],
+        [
+          "lisa",
+          "gurenge"
+        ],
+        [
+          "mazari",
+          "kokurisan"
+        ],
+        [
+          "maze",
+          "goodbye bad memories"
+        ],
+        [
+          "morfonica",
+          "color of us"
+        ],
+        [
+          "morfonica",
+          "feathered dreams"
+        ],
+        [
+          "mygo",
+          "詩超絆"
+        ],
+        [
+          "not securedloose ends",
+          "genesis"
+        ],
+        [
+          "not securedloose ends",
+          "miss sins"
+        ],
+        [
+          "not securedloose ends",
+          "ways to die"
+        ],
+        [
+          "nowisee",
+          "孤犬"
+        ],
+        [
+          "official hige dandism",
+          "pretender"
+        ],
+        [
+          "one ok rock",
+          "the beginning"
+        ],
+        [
+          "one ok rock",
+          "we are"
+        ],
+        [
+          "perfume",
+          "polyrhythm"
+        ],
+        [
+          "powerwolf",
+          "army of the night"
+        ],
+        [
+          "stmlt",
+          "antimental"
+        ],
+        [
+          "syufrom galneryus",
+          "reason"
+        ],
+        [
+          "tears of tragedy",
+          "prison of abyss"
+        ],
+        [
+          "that that that that that hatsune miku",
+          "22 ft hatsune miku"
+        ],
+        [
+          "the winking owl",
+          "let go"
+        ],
+        [
+          "tk from ling tosite sigure",
+          "abnormal trick"
+        ],
+        [
+          "tk from ling tosite sigure",
+          "copy light from the first take"
+        ],
+        [
+          "tk from ling tosite sigure",
+          "katharsis"
+        ],
+        [
+          "tk from ling tosite sigure",
+          "unravel"
+        ],
+        [
+          "tk from ling tosite sigure",
+          "unravel from the first take"
+        ],
+        [
+          "tk from ling tosite sigure",
+          "white silence"
+        ],
+        [
+          "tk from ling tosite sigure",
+          "鶴の仕返し"
+        ],
+        [
+          "togenashi togeari",
+          "nameless name"
+        ],
+        [
+          "togenashi togeari",
+          "voiceless fish shin kawasaki temporary"
+        ],
+        [
+          "togenashi togeari",
+          "what if"
+        ],
+        [
+          "tokyo tefutefu",
+          "ao"
+        ],
+        [
+          "tokyo tefutefu",
+          "butterflyhi"
+        ],
+        [
+          "tokyo tefutefu",
+          "flyasdust"
+        ],
+        [
+          "tokyo tefutefu",
+          "from lost hyperphantasia ver"
+        ],
+        [
+          "tokyo tefutefu",
+          "houyou"
+        ],
+        [
+          "tokyo tefutefu",
+          "houyou butterfly dogma ver"
+        ],
+        [
+          "tokyo tefutefu",
+          "irreversible shifumi chimura solo"
+        ],
+        [
+          "tokyo tefutefu",
+          "lycorisalive butterfly dogma ver"
+        ],
+        [
+          "tokyo tefutefu",
+          "miniature garden"
+        ],
+        [
+          "tokyo tefutefu",
+          "negative buster"
+        ],
+        [
+          "tokyo tefutefu",
+          "nil lustmary solo"
+        ],
+        [
+          "tokyo tefutefu",
+          "nocturne gashiki ouhi yuzuriha solo"
+        ],
+        [
+          "tokyo tefutefu",
+          "outrogue"
+        ],
+        [
+          "tokyo tefutefu",
+          "rinbu"
+        ],
+        [
+          "tokyo tefutefu",
+          "rosario to koi"
+        ],
+        [
+          "tokyo tefutefu",
+          "siscatharsis"
+        ],
+        [
+          "tokyo tefutefu",
+          "tenohiranotomoshibi"
+        ],
+        [
+          "tommy heavenly6",
+          "pray"
+        ],
+        [
+          "tsukuyomi",
+          "absolute zero"
+        ],
+        [
+          "tsukuyomi",
+          "gyakutengeki"
+        ],
+        [
+          "tsukuyomi",
+          "nightjar"
+        ],
+        [
+          "tsukuyomi",
+          "sing the moon"
+        ],
+        [
+          "tsukuyomi",
+          "生きるよすが"
+        ],
+        [
+          "uroboros",
+          "zodiac"
+        ],
+        [
+          "wagamama rakia",
+          "survive"
+        ],
+        [
+          "yuiko",
+          "awake"
+        ],
+        [
+          "yuikonnu",
+          "game of real"
+        ],
+        [
+          "zts",
+          "apathy"
+        ],
+        [
+          "ダイヤモンドダスト",
+          "cycle of sorrow"
+        ],
+        [
+          "レムcv水瀬いのり",
+          "wishing"
+        ],
+        [
+          "暁",
+          "mission"
+        ],
+        [
+          "波羅ノ鬼",
+          "ねがいごと"
+        ],
+        [
+          "波羅ノ鬼",
+          "サイレン"
+        ],
+        [
+          "波羅ノ鬼",
+          "トラウマ"
+        ],
+        [
+          "波羅ノ鬼",
+          "春恋"
+        ],
+        [
+          "眩暈siren",
+          "夕立ち"
+        ]
+      ]
+    },
+    "niche_brpt": {
+      "profile_text": "The user's playlist is dominated by contemporary Brazilian urban music, specifically Brazilian funk (funk carioca/funk paulista) and Brazilian trap/hip-hop. The overwhelming majority of tracks feature Brazilian artists and are tagged with [country: Brazil], establishing a clear Portuguese-language (pt-BR) preference. The sound is characterized by heavy, syncopated electronic beats, often with a distinctive 'tamborzão' rhythm in the funk tracks, and atmospheric, melodic trap instrumentals. Vocals are primarily rapped or chanted in Portuguese, with themes ranging from street life and braggadocio to romance and partying. Frequent artists include Veigh (7 tracks), MC Cebezinho (4 tracks), MC LUUKY (4 tracks), MC Ryan SP (4 tracks), Vulgo FK (5 tracks), KayBlack (4 tracks), and MC Tuto (4 tracks). Collaborations are extensive, often featuring multiple MCs and producers on a single track. The playlist shows a strong preference for the current Brazilian urban scene, blending raw, percussive funk with the more melodic and atmospheric production of Brazilian trap. There is no evidence of rock, metal, pop, or other international mainstream genres.",
+      "display_text": "Dominant Sound: Contemporary Brazilian urban music.\nCore Genres: Brazilian funk (funk carioca/paulista) and Brazilian trap/hip-hop.\nKey Artists: Veigh, Vulgo FK, MC Cebezinho, MC LUUKY, KayBlack, MC Ryan SP.\nProduction: Heavy electronic beats, syncopated rhythms (tamborzão), atmospheric trap melodies.\nVocals: Portuguese rapping and chanting.\nThemes: Street life, braggadocio, romance, partying.\nLanguage: Almost exclusively Portuguese (pt-BR).",
+      "taste_features": {
+        "recommendation_brief": "The user's core taste is contemporary Brazilian urban music, split between raw, percussive funk carioca/paulista with its signature 'tamborzão' beats and the more melodic, atmospheric sound of Brazilian trap. Key anchors are Veigh (melodic trap), Vulgo FK (versatile across both styles), and frequent MCs like Cebezinho and LUUKY (funk). The sound is defined by Portuguese-language rapping over heavy, syncopated electronic production. Avoid rock, pop, metal, and non-Portuguese language music unless specifically bridging these Brazilian scenes.",
+        "genres": [
+          "hip hop",
+          "trap",
+          "funk carioca",
+          "pop rap",
+          "reggaeton"
+        ],
+        "styles": [
+          "syncopated",
+          "groove-based",
+          "hook-driven",
+          "sample-based"
+        ],
+        "instruments": [
+          "drum machine",
+          "synthesizer",
+          "sampler",
+          "effects"
+        ],
+        "artists_core": [
+          "Veigh",
+          "Vulgo FK",
+          "MC Cebezinho",
+          "MC LUUKY",
+          "KayBlack",
+          "MC Ryan SP",
+          "MC Tuto"
+        ],
+        "languages": [
+          "pt"
+        ],
+        "avoid": []
+      },
+      "seen_pairs": []
+    }
+  },
+  "cohorts": [
+    {
+      "name": "cold",
+      "profile": "cold",
+      "prompt_set": "grid"
+    },
+    {
+      "name": "heavy",
+      "profile": "heavy",
+      "prompt_set": "grid"
+    },
+    {
+      "name": "niche_brpt",
+      "profile": "niche_brpt",
+      "prompt_set": "grid"
+    },
+    {
+      "name": "contradictory",
+      "profile": "niche_brpt",
+      "prompt_set": "contradictory"
+    }
+  ]
+}

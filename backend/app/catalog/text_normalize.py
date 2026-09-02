@@ -1,60 +1,32 @@
-"""Text normalization for cross-script matching against the MusicBrainz DB.
-
-Pipeline (applied to both user-side queries and MB-side rows):
-    1. NFKC Unicode normalization (collapses full-width / half-width / compatibility forms).
-    2. Kyuujitai → shinjitai folding (古字体 → 新字体, e.g. 櫻 → 桜).
-    3. Katakana → hiragana folding (e.g. ハナ → はな).
-    4. Diacritic strip on Latin (so pykakasi doesn't split "café" on the accent).
-    5. Per-script romanization, routed by Unicode script of each run:
-         - Hiragana/Katakana → pykakasi Hepburn (e.g. はな → "hana").
-         - Hangul → hangulpy Revised Romanization (e.g. 안녕 → "annyeong").
-         - Han → kana present in same input means JP kanji (Hepburn via
-           pykakasi); no kana means CN, routed to pypinyin with heteronym
-           expansion (all readings concatenated per char) for recall on
-           chars like 行 (xing/hang).
-         - Anything else (Latin, Cyrillic, digits, punct) passes through.
-    6. Casefold + non-alnum strip + whitespace collapse.
-
-Public API: normalize_loose(text) — the full pipeline above. Aggressive —
-produces a pure-ASCII lowercase searchable form. Used to build a single match
-key that survives kanji/kana/romaji variants and CJK script differences.
-
-Performance: pykakasi caches its converter internally; reuse the module-level
-`_KAKASI` instance to avoid the ~50ms startup cost per call. pypinyin and
-hangulpy keep their own internal caches.
-
-Examples:
-    normalize_loose("櫻ノ詩") == normalize_loose("桜の詩") == "sakura no shi"
-    normalize_loose("はな") == normalize_loose("ハナ") == "hana"
-    normalize_loose("你好") == "ni hao"
-    normalize_loose("안녕") == "annyeong"
+"""Text normalization for cross-script matching against the MusicBrainz DB, applied
+to both user queries and MB rows so variants of one name share a key.
 """
 from __future__ import annotations
 
+import functools
 import re
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import pykakasi
 import regex
 from hangulpy import romanize as _hangul_romanize
 from pypinyin import Style, pinyin
 
-# Monkeypatch hangulpy: keep ㅎ in cluster jongseong (ㄶ, ㅀ) as a
-# transliteration artifact for fuzzy match. RR-spec drops ㅎ in syllable-final
-# position (silent), but our use case is matching user-typed romanized queries
-# against indexed text — preserving ㅎ ensures "manh" matches "many" syllables
-# like 많/않/잖. Lone final ㅎ ("ㅎ" -> "t") left RR-correct, rarely typed.
-# Use sys.modules to reach the submodule — hangulpy/__init__.py re-exports the
-# `romanize` function at top level, which shadows the submodule attribute.
+from app.config import get_settings
+
+# Monkeypatch hangulpy: keep ㅎ in cluster jongseong, which RR drops as silent but
+# user-typed "manh" needs. Via sys.modules because __init__ shadows the submodule.
 import sys
 import hangulpy.romanize  # noqa: F401  side effect: load submodule
 _hangul_internals = sys.modules["hangulpy.romanize"]
 _hangul_internals.REVISED_JONGSUNG["ㄶ"] = "nh"
 _hangul_internals.REVISED_JONGSUNG["ㅀ"] = "lh"
 
-# Most common kyuujitai → shinjitai (旧字体 → 新字体) folds. Not exhaustive —
-# this covers the high-frequency forms used in music titles. MB normalizes
-# many but not all variants.
+# Kyuujitai → shinjitai (旧字体 → 新字体) folds, high-frequency forms only: MB
+# normalizes many but not all variants.
 _KYUUJITAI_TABLE = str.maketrans({
     "櫻": "桜", "鷗": "鴎", "舊": "旧", "國": "国", "圓": "円",
     "黨": "党", "藝": "芸", "團": "団", "點": "点", "聲": "声",
@@ -71,14 +43,15 @@ _KYUUJITAI_TABLE = str.maketrans({
     "驗": "験", "髙": "高",
 })
 
+# Module-level: building pykakasi's converter costs ~50ms.
 _KAKASI = pykakasi.kakasi()
 
-# Splits text into contiguous runs of a single script so each run can be routed
-# to the correct romanizer. VERSION1 enables full \p{Script=...} Unicode props.
-# Note: U+30FC (ー long-vowel mark) and U+30FD/U+30FE (ヽ ヾ iteration marks)
-# have Script=Katakana but pykakasi needs them adjacent to the preceding kana
-# to extend its vowel/repeat its mora. Include them in the Hiragana arm so
-# they stick to a Hiragana run after katakana→hiragana fold.
+_ALIAS_IDENTITY_OVERRIDE: ContextVar[bool | None] = ContextVar(
+    "alias_identity_override", default=None
+)
+
+# Splits text into contiguous single-script runs, one per romanizer. ー and the
+# ヽ ヾ marks sit in the Hiragana arm: pykakasi needs the kana they extend adjacent.
 _SCRIPT_RUN = regex.compile(
     r"([\p{Script=Hiragana}ーヽヾゝゞ]+"
     r"|\p{Script=Katakana}+"
@@ -87,12 +60,10 @@ _SCRIPT_RUN = regex.compile(
     r"|[^\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Hangul}ーヽヾゝゞ]+)",
     regex.VERSION1,
 )
-# Used once per call to disambiguate Han runs: kana present => JP kanji
-# (pykakasi Hepburn); no kana => CN (pypinyin with heteronym expansion).
+# Disambiguates Han runs: kana present => JP kanji, no kana => Chinese.
 _HAS_KANA = regex.compile(r"[\p{Script=Hiragana}\p{Script=Katakana}]", regex.VERSION1)
-# Diacritic strip skips chars in CJK scripts — NFD on voiced kana decomposes
-# が (U+304C) into か + ゛(combining dakuten, category Mn) which would then be
-# filtered, turning が into か. Same risk on Hangul (decomposes to Jamo).
+# The diacritic strip skips CJK: NFD decomposes が into か + combining dakuten
+# (category Mn), which the strip would drop. Hangul decomposes to Jamo likewise.
 _CJK_PRESERVE = regex.compile(
     r"[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Hangul}]",
     regex.VERSION1,
@@ -100,16 +71,11 @@ _CJK_PRESERVE = regex.compile(
 
 
 def _katakana_to_hiragana(text: str) -> str:
-    """Fold full-width katakana (U+30A0..30FF) to hiragana (U+3040..309F).
-
-    Half-width katakana is already collapsed by NFKC into full-width katakana
-    earlier in the pipeline.
-    """
+    """Fold full-width katakana to hiragana; NFKC handles half-width upstream."""
     out: list[str] = []
     for ch in text:
         cp = ord(ch)
-        # Hiragana range 0x3040-0x309F. Katakana range 0x30A0-0x30FF.
-        # The shift of 0x60 maps katakana → hiragana for the basic kana set.
+        # 0x60 is the katakana → hiragana offset for the basic kana set.
         if 0x30A1 <= cp <= 0x30F6:
             out.append(chr(cp - 0x60))
         elif ch == "ヽ":  # iteration marks have no hiragana equivalent
@@ -121,15 +87,21 @@ def _katakana_to_hiragana(text: str) -> str:
     return "".join(out)
 
 
-_NON_ALNUM_SPACE = re.compile(r"[^\w\s]+", re.UNICODE)
+# Keeps letters, numbers and whitespace. Punctuation (underscore included) is
+# removed outright, not replaced with a separator.
+_NON_ALNUM = regex.compile(r"[^\p{L}\p{N}\s]+", regex.VERSION1)
 _WS = re.compile(r"\s+")
 
 
 def _strip_diacritics(text: str) -> str:
-    """Remove combining marks (accents) on Latin-like text. CJK chars (kana,
-    Han, Hangul, including their extension blocks) are preserved verbatim —
-    see _CJK_PRESERVE comment for why.
-    """
+    """Remove combining marks on Latin-like text, preserving CJK verbatim."""
+    # Fast path: one whole-string NFD in C instead of a per-character NFD plus
+    # category lookup. Both halves are load-bearing.
+    if unicodedata.normalize("NFD", text) == text and not any(
+        unicodedata.category(ch) == "Mn" for ch in text
+    ):
+        return text
+
     out: list[str] = []
     for ch in text:
         if _CJK_PRESERVE.match(ch):
@@ -153,12 +125,8 @@ def _romanize_japanese(text: str) -> str:
         return text
 
 
-# Hangul run -> Revised Romanization via hangulpy.
-# Re-NFC: upstream `_strip_diacritics` runs NFD per-char and reassembles,
-# which leaves Hangul as Jamo. hangulpy expects precomposed syllables.
-# hangulpy uses Unicode arithmetic decomposition with a complete 28-entry
-# JONGSUNG_LIST so it cannot KeyError on any precomposed syllable. Keep
-# try/except as belt-and-suspenders for any unexpected input shape.
+# Hangul run -> Revised Romanization via hangulpy, which needs precomposed
+# syllables: `_strip_diacritics` reassembles per-char NFD and leaves Jamo.
 def _romanize_korean(text: str) -> str:
     try:
         return _hangul_romanize(unicodedata.normalize("NFC", text))
@@ -166,10 +134,8 @@ def _romanize_korean(text: str) -> str:
         return text
 
 
-# Han run -> Mandarin pinyin via pypinyin with heteronym expansion. All
-# readings per char are emitted as separate tokens so a user query matching
-# any single reading hits the index via exact match (e.g. 行 -> "xing hang
-# heng"). Tone-stripped via Style.NORMAL.
+# Han run -> tone-stripped Mandarin pinyin. Every reading of a char is emitted
+# as its own token (行 -> "xing hang heng") so a query on any one still matches.
 def _romanize_chinese(text: str) -> str:
     try:
         readings = pinyin(text, style=Style.NORMAL, heteronym=True)
@@ -188,15 +154,13 @@ def _romanize_multiscript(text: str) -> str:
         if regex.match(r"\p{Script=Hiragana}", first, regex.VERSION1):
             out.append(_romanize_japanese(run))
         elif regex.match(r"\p{Script=Katakana}", first, regex.VERSION1):
-            # Defensive: katakana→hiragana fold runs upstream, so this rarely fires.
+            # Rarely fires: the katakana→hiragana fold runs upstream.
             out.append(_romanize_japanese(run))
         elif regex.match(r"\p{Script=Hangul}", first, regex.VERSION1):
             out.append(_romanize_korean(run))
         elif regex.match(r"\p{Script=Han}", first, regex.VERSION1):
-            # Han disambiguation: kana present in same input means JP kanji
-            # (Hepburn via pykakasi); otherwise treat as CN with heteronym
-            # expansion via pypinyin. Pure-CN routing through pykakasi
-            # mis-segments and drops chars, so we don't try the fallback.
+            # Kana anywhere in the input means JP kanji, else Chinese. No
+            # fallback between them: pykakasi mis-segments and drops CN chars.
             if has_kana:
                 out.append(_romanize_japanese(run))
             else:
@@ -207,37 +171,184 @@ def _romanize_multiscript(text: str) -> str:
 
 
 def normalize_loose(text: str) -> str:
-    """Aggressive cross-script normalization. Produces ASCII lowercase tokens.
-
-    Romanizes per-script: Hepburn for kana, Revised Romanization for Hangul,
-    and Han routed by kana presence — kana in the same input means JP kanji
-    (Hepburn via pykakasi); no kana means CN, routed to pypinyin with
-    heteronym expansion for recall on chars like 行. Same-meaning kanji
-    written in kyuujitai or shinjitai collapse via the kyuujitai map +
-    pykakasi's kanji-reading dictionary.
-
-    Examples:
-        normalize_loose("櫻ノ詩") == normalize_loose("桜の詩") == "sakura no shi"
-        normalize_loose("はな") == normalize_loose("ハナ") == "hana"
-        normalize_loose("你好") == "ni hao"
-        normalize_loose("안녕") == "annyeong"
-    """
+    """Aggressive cross-script normalization to ASCII lowercase tokens: Hepburn for
+    kana, Revised Romanization for Hangul, Han routed by kana presence."""
     if not text:
         return ""
 
     text = unicodedata.normalize("NFKC", text)
     text = text.translate(_KYUUJITAI_TABLE)
     text = _katakana_to_hiragana(text)
-    # Strip diacritics on Latin BEFORE romanization — otherwise pykakasi treats
-    # accented letters as morpheme boundaries (e.g. "café" → "caf"+"é") and
-    # splits them with whitespace, which inflates token count downstream.
+    # Before romanization: pykakasi reads an accented letter as a morpheme
+    # boundary and splits "café" into "caf" + "é".
     text = _strip_diacritics(text)
 
     text = _romanize_multiscript(text)
 
     text = text.casefold()
-    text = _NON_ALNUM_SPACE.sub(" ", text)
+    text = _NON_ALNUM.sub("", text)
     return _WS.sub(" ", text).strip()
 
 
-__all__ = ["normalize_loose"]
+# Memoized: every turn re-keys the same blocklist, profile artists and exposure
+# counters, and several stages key the same candidate batch.
+@functools.lru_cache(maxsize=16384)
+def normalize_dedup_key(text: str) -> str:
+    """Stable cross-provider dedup key: NFKC + kyuujitai fold + casefold + diacritic
+    strip, punctuation dropped. Never romanizes, so CJK keeps its script."""
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFKC", text)
+    text = text.translate(_KYUUJITAI_TABLE)
+    text = text.casefold()
+    text = _strip_diacritics(text)
+    text = _NON_ALNUM.sub("", text)
+    return _WS.sub(" ", text).strip()
+
+
+# Trailing qualifier delimiters: "(...)", "[...]" or a dash-introduced suffix. The
+# dash arm needs leading whitespace, so intra-word hyphens ("Semi-Live") are safe.
+_QUALIFIER_SUFFIX = re.compile(
+    r"""(?:
+          \s*\(([^()]*)\)
+        | \s*\[([^\[\]]*)\]
+        | \s+[-–—]\s*([^-–—]*)
+    )\s*$""",
+    re.VERBOSE,
+)
+
+# Whitelist of qualifiers that do NOT change a track's identity; anything outside
+# it is part of the title, so "Song (Reprise)" is a different track.
+_QUALIFIER_BODY = re.compile(
+    r"""^(?:
+          (?:[\w'.]+(?:\s[\w'.]+)*\s)?remix          # "Remix", "Fatboy Slim Remix"
+        | (?:\d{4}\s)?(?:digital\s)?remaster(?:ed)?(?:\s\d{4})?
+        | live(?:\s.*)?                             # "Live", "Live at Wembley"
+        | radio\sedit
+        | (?:single|album)\sversion
+        | acoustic(?:\sversion)?
+        | demo
+        | deluxe(?:\sedition)?
+        | mono
+        | stereo
+        | (?:feat\.?|ft\.?|featuring|with)\s.+      # credits
+    )$""",
+    re.VERBOSE,
+)
+
+
+# Memoized: opposite_scripts evaluates it on both sides of every compared pair.
+@functools.lru_cache(maxsize=16384)
+def contains_non_latin_letter(text: str) -> bool:
+    """True if text carries a case-less-script letter (Unicode category 'Lo');
+    accented Latin is 'Lu'/'Ll', so diacritics alone never take the loose path."""
+    return any(unicodedata.category(ch) == "Lo" for ch in text)
+
+
+def opposite_scripts(a: str, b: str) -> bool:
+    """Gate for the loose cross-script fallback: exactly one side is non-Latin, since
+    romanization is evidence of identity only across scripts."""
+    if not alias_identity_enabled():
+        return False
+    return contains_non_latin_letter(a) != contains_non_latin_letter(b)
+
+
+def alias_identity_enabled() -> bool:
+    """Return the context-local override, or the ambient setting outside one."""
+    override = _ALIAS_IDENTITY_OVERRIDE.get()
+    return get_settings().ALIAS_IDENTITY_ENABLED if override is None else override
+
+
+@contextmanager
+def alias_identity_override(enabled: bool) -> Iterator[None]:
+    """Apply alias identity for one context and restore its prior value."""
+    token = _ALIAS_IDENTITY_OVERRIDE.set(enabled)
+    try:
+        yield
+    finally:
+        _ALIAS_IDENTITY_OVERRIDE.reset(token)
+
+
+def mb_query_key(text: str) -> str:
+    """Query key for the MB app_search `normalized_loose` columns: the romanizing
+    alias when identity widening is on, else the exact dedup key."""
+    if not alias_identity_enabled():
+        return normalize_dedup_key(text)
+    return normalize_loose(text)
+
+
+# Memoized urgently: the romanizing path runs on the event loop, once per pool
+# member. The mode is part of the cache key because the override is context-local.
+@functools.lru_cache(maxsize=16384)
+def _loose_key(text: str, enabled: bool) -> str:
+    """The cross-script alias of a text: normalize_loose over its dedup key. Dedup
+    key FIRST, so raw provider text and stored keys reach the same alias."""
+    if not enabled:
+        return normalize_dedup_key(text)
+    return normalize_loose(normalize_dedup_key(text))
+
+
+def loose_key(text: str) -> str:
+    return _loose_key(text, alias_identity_enabled())
+
+
+# Callers clear the romanization cache through here after changing the ambient
+# setting, since the cache is keyed on the mode.
+loose_key.cache_clear = _loose_key.cache_clear
+
+
+def loose_equal(a: str, b: str) -> bool:
+    """Equality on the alias key, meaningful only after `opposite_scripts`: alone it
+    equates unrelated native strings that share a romanization."""
+    return loose_key(a) == loose_key(b)
+
+
+# Memoized: track_key runs it on every read and write, over repeating titles.
+@functools.lru_cache(maxsize=16384)
+def canonical_title(title: str) -> str:
+    """Drop trailing whitelisted qualifiers so track versions share one identity;
+    repeats, so "Song (Live) [Remastered 2011]" → "Song". Never empties the title."""
+    if not title:
+        return ""
+    current = unicodedata.normalize("NFKC", title).strip()
+    while match := _QUALIFIER_SUFFIX.search(current):
+        body = next(g for g in match.groups() if g is not None).strip()
+        if not _QUALIFIER_BODY.match(body.casefold()):
+            break
+        stripped = current[: match.start()].strip()
+        if not stripped:
+            break
+        current = stripped
+    return current
+
+
+# Trailing collaboration credit. Suffix-anchored: the lead artist is what
+# precedes the marker, so a credit opening with it ("feat. X") is left whole.
+_COLLABORATION_SUFFIX = re.compile(r"\s+(?:feat\.?|ft\.?|with)\s+.*$", re.IGNORECASE)
+
+
+def primary_credit(credit: str) -> str:
+    """The lead artist of a catalog credit: "X feat. Y" -> "X". Every source of
+    artist strings must reduce this way before its output is compared."""
+    return _COLLABORATION_SUFFIX.sub("", credit).strip()
+
+
+def track_key(artist: str, title: str) -> tuple[str, str]:
+    """The (artist_key, title_key) dedup pair used on every read and write."""
+    return normalize_dedup_key(artist), normalize_dedup_key(canonical_title(title))
+
+
+__all__ = [
+    "normalize_loose",
+    "normalize_dedup_key",
+    "canonical_title",
+    "primary_credit",
+    "track_key",
+    "contains_non_latin_letter",
+    "opposite_scripts",
+    "alias_identity_enabled",
+    "alias_identity_override",
+    "mb_query_key",
+    "loose_key",
+    "loose_equal",
+]

@@ -16,8 +16,6 @@ _SCALAR_FIELDS = (
     "artist_country",
     "country",
     "bpm",
-    "label",
-    "isrc",
     "release_date",
     "preview_url",
 )

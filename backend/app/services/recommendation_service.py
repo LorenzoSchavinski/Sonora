@@ -1,225 +1,893 @@
 from __future__ import annotations
 
-import asyncio
-import json
+import logging
+import re
 from collections import Counter
+from collections.abc import Sequence
+from contextlib import nullcontext as _nullcontext
+from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.catalog import enrichment_cascade
+from app.catalog.alias_index import TrackAliasIndex
+from app.catalog.enrichment_v2 import enrich_candidates
+from app.catalog.mb_lookup import MusicBrainzUnavailable
 from app.catalog.search.candidate import CandidateTrack
-from app.catalog.search.deezer_search import search_deezer
-from app.catalog.search.itunes_search import search_itunes
-from app.catalog.search.spotify_search import search_spotify
-from app.catalog.search.youtube_search import search_youtube
+from app.catalog.text_normalize import normalize_dedup_key
 from app.config import get_settings
-from app.llm import get_llm_provider
-from app.llm.base import extract_json_object
-from app.llm.prompts.query_prompt import build_query_prompt
-from app.llm.prompts.recommendation_prompt import build_recommendation_prompt
-from app.models.profile import RECENT_RECS_MAX, UserProfile
-from app.services.dedup import dedup_and_merge
-from app.services.ranker import rank_candidates
+from app.llm.prompts.responder_prompt import ShortageFacts
+from app.services import ranker_v2, responder
+from app.services.artist_discography import more_by_artist_proposals
+from app.services.candidate_roles import (
+    MORE_BY_ARTIST,
+    UNVERIFIED_COUNTRY,
+    UNVERIFIED_GENRE,
+    VALIDATION_BACKFILL,
+    seed_neighbor,
+)
+from app.services.catalog_verifier import VerificationBatch, verify_proposals
+from app.services.constraints import ConstraintSet
+from app.services.constraints.model import BUILDER_TIMEOUT, MemorySnapshot
+from app.services.fuzzy_genre import any_overlap
+from app.services.gates import apply_gates, genre_vector
+from app.services.memory_service import MemoryService
+from app.services.output_validation import (
+    RepairedPick,
+    k_deliver_for,
+    repair_picks,
+    shortage_sentence,
+)
+from app.services.persistence_outbox import PersistenceEnqueueError
+from app.services.planner import PlanDecision
+from app.services.proposer import ProposalBatch, ProposerFailure, propose_tracks
+from app.services.shortage_causes import (
+    DISCOGRAPHY_FALLBACK_PREFIX,
+    DISCOGRAPHY_LISTED,
+    discography_fallback_served,
+    failed_lookup_count,
+    focus_unlistable,
+    no_candidate_facts,
+    request_descriptor,
+    shortage_facts,
+    technical_cause,
+)
+from app.services.request_telemetry import (
+    DeliveredTrack,
+    PoolTrack,
+    ProfileGenreOverlap,
+    RequestRecord,
+    persisting,
+)
 
 
-class QueryGenerationError(Exception):
-    pass
+logger = logging.getLogger(__name__)
 
 
-_PER_PROVIDER_LIMIT = 10
-_ENRICH_CAP = 100
-_ENRICH_CONCURRENCY = 10
-_LLM_TOP_K = 25
 _DEFAULT_LIMIT = 5
 _LIMIT_MIN = 1
 _LIMIT_MAX = 10
-_DEFAULT_SUMMARY = "Tracks selected from your profile."
-_DEFAULT_REASON = "Selected from your profile."
-_MAX_QUERIES = 8
-_KNOWN_PROVIDERS = {"deezer", "itunes", "youtube", "spotify"}
+# Below this the top-up lane would fire; the lane is deferred behind
+# TOPUP_LANE_ENABLED. [TUNE]
+_TOPUP_TRIGGER = 12
+_KNOWN_PROVIDERS = ("deezer", "itunes", "youtube", "spotify")
 
 
-def _enabled_providers() -> set[str]:
+def _provider_order() -> list[str]:
     raw = get_settings().CATALOG_PROVIDERS or ""
-    return {p.strip().lower() for p in raw.split(",") if p.strip()} & _KNOWN_PROVIDERS
-
-
-async def generate_recommendations(
-    profile: UserProfile,
-    message: str | None,
-    limit: int,
-    db: AsyncSession,
-) -> dict:
-    taste_features = _parse_taste_features(profile.taste_features)
-    recent_recs = _parse_recent_recs(profile.recent_recs)
-    final_limit = _clamp_limit(limit)
-    profile_text = (profile.profile_text or profile.display_text or "").strip()
-
-    llm = get_llm_provider()
-
-    queries = await _generate_queries(llm, message, profile_text, taste_features, recent_recs)
-
-    flat_candidates, source_counts = await _fan_out_searches(queries)
-
-    deduped = dedup_and_merge(flat_candidates, profile.preferred_catalog)
-    deduped, dropped = _filter_already_recommended(deduped, recent_recs)
-    print(
-        f"[recommend-filter] dropped {dropped} candidates already in recent_recs (kept {len(deduped)})",
-        flush=True,
-    )
-    deduped = deduped[:_ENRICH_CAP]
-    await _enrich_candidates(deduped)
-
-    ranked = rank_candidates(deduped, taste_features)
-
-    # Dev visibility: dump every ranked candidate with its score + enrichment
-    # before the top-K slice, so ranking quality (and the long tail dropped
-    # before the selector LLM) is inspectable from the uvicorn console.
-    total_ranked = len(ranked)
-    print(
-        f"[recommend-rank] {total_ranked} candidates ranked, top {_LLM_TOP_K} sent to selector",
-        flush=True,
-    )
-    for idx, c in enumerate(ranked, start=1):
-        genres = getattr(c, "genres", None) or []
-        tags = getattr(c, "tags", None) or []
-        instruments = getattr(c, "instruments", None) or []
-        genres_str = ",".join(genres) if genres else "-"
-        tags_str = ",".join(tags) if tags else "-"
-        instruments_str = ",".join(instruments) if instruments else "-"
-        rank_score = getattr(c, "rank_score", 0.0) or 0.0
-        print(
-            f"[recommend-rank] {idx}/{total_ranked} | rank={rank_score:.3f} | "
-            f"{c.source}:{c.source_id} | {c.artist} — {c.title} | "
-            f"genres={genres_str} | tags={tags_str} | instruments={instruments_str}",
-            flush=True,
-        )
-
-    top_ranked = ranked[:_LLM_TOP_K]
-
-    llm_picks, summary = await _ask_llm(
-        llm, profile_text, message, top_ranked, final_limit, taste_features
-    )
-
-    selected_ids = _select_final_ids(llm_picks, top_ranked, final_limit)
-    reasons = {pick["id"]: pick.get("reason") or _DEFAULT_REASON for pick in llm_picks}
-    by_id = {c.id: c for c in top_ranked}
-
-    items = [
-        _candidate_to_item(by_id[cid], reasons.get(cid, _DEFAULT_REASON))
-        for cid in selected_ids
-        if cid in by_id
+    return [
+        provider
+        for provider in (part.strip().lower() for part in raw.split(","))
+        if provider in _KNOWN_PROVIDERS
     ]
 
-    # Prepend newest, dedup keeping first occurrence, cap to most-recent N.
-    updated = [f"{item['artist']} — {item['title']}" for item in items] + recent_recs
-    seen: set[str] = set()
-    merged: list[str] = []
-    for entry in updated:
-        if entry in seen:
-            continue
-        seen.add(entry)
-        merged.append(entry)
-    profile.recent_recs = json.dumps(merged[:RECENT_RECS_MAX])
-    await db.commit()
 
+def _source_counts(candidates: list[CandidateTrack]) -> dict[str, int]:
+    return dict(Counter(candidate.source for candidate in candidates))
+
+
+def _verification_counts(
+    proposed_count: int, verification: VerificationBatch
+) -> dict[str, int]:
+    counts = verification.counts
+    result = {
+        "proposed": proposed_count,
+        "strict_resolved": counts.strict_resolved,
+        # `strict_resolved` counts matched PROPOSALS before the drops below;
+        # `verified_unique` is the deduped deliverable batch.
+        "verified_unique": len(verification.candidates),
+        "ambiguous": counts.ambiguous,
+        "hallucinated": counts.hallucinated,
+        "dropped_no_preview": counts.dropped_no_preview,
+        "dropped_invalid_source_id": counts.dropped_invalid_source_id,
+        "search_error": counts.search_error,
+    }
+    # Which tier won each resolved proposal; `resolved_tiers` only holds tiers
+    # that fired, so this omits zeros like the keys below.
+    for tier, count in verification.resolved_tiers.items():
+        result[f"resolved_tier_{tier}"] = count
+    if counts.total_failure:
+        result["total_failure"] = counts.total_failure
+    if counts.mixed_failure:
+        result["mixed_failure"] = counts.mixed_failure
+    if counts.provider_parse_error:
+        result["provider_parse_error"] = counts.provider_parse_error
+    # Proposals whose iTunes storefront hint died. Stage-prefixed because the
+    # bare name reads like an iTunes outage; this is a narrower search.
+    if counts.itunes_storefront_failed:
+        result["verify_itunes_storefront_failed"] = counts.itunes_storefront_failed
+    return result
+
+
+def _empty_verification_counts() -> dict[str, int]:
+    """Funnel shape for a valid empty proposal batch: no verifier call runs, so
+    every catalog outcome is zero rather than manufactured."""
     return {
-        "items": items,
-        "summary": summary or _DEFAULT_SUMMARY,
-        "source_counts": source_counts,
+        "proposed": 0,
+        "strict_resolved": 0,
+        "verified_unique": 0,
+        "ambiguous": 0,
+        "hallucinated": 0,
+        "dropped_no_preview": 0,
+        "dropped_invalid_source_id": 0,
+        "search_error": 0,
     }
 
 
-async def _generate_queries(
-    llm,
-    message: str | None,
-    profile_text: str,
-    taste_features: dict,
-    recent_recs: list[str],
-) -> list[str]:
-    """LLM-driven artist query generation. Raises QueryGenerationError on failure."""
-    messages = build_query_prompt(message, profile_text, taste_features, recent_recs)
-    # Two transport paths against the same LLM: structured JSON mode first,
-    # then plain text + manual JSON extraction. Both failing means the
-    # provider is unreachable or broken.
-    try:
-        data = await llm.generate_json(messages, temperature=0.4)
-    except Exception as primary_exc:
+def _proposer_drop_counts(batch: ProposalBatch) -> dict[str, int]:
+    """Funnel for what the proposal source offered before cleaning — the model's
+    list, or the focus artist's discography on the more_by branch."""
+    if not batch.blocklisted and not batch.malformed:
+        # Nothing dropped, so `proposer_raw` would just restate `proposed`.
+        return {}
+    counts = {
+        "proposer_raw": batch.raw_count,
+        "proposer_blocklisted": batch.blocklisted,
+        "proposer_malformed": batch.malformed,
+    }
+    return {key: value for key, value in counts.items() if value}
+
+
+def _proposer_failure_counts() -> dict[str, int]:
+    """Funnel for the proposer-degradation path: every stage is zero because none
+    ran, and `proposer_failed` separates it from an empty model answer."""
+    return {
+        "proposed": 0,
+        "strict_resolved": 0,
+        "verified_unique": 0,
+        "ambiguous": 0,
+        "hallucinated": 0,
+        "dropped_no_preview": 0,
+        "dropped_invalid_source_id": 0,
+        "search_error": 0,
+        "post_seen_filter": 0,
+        "post_gates": 0,
+        "ranked": 0,
+        "proposer_failed": 1,
+    }
+
+
+async def generate_recommendations(
+    message: str,
+    limit: int | None,
+    session_id: str,
+    db: AsyncSession,
+    plan: PlanDecision,
+    constraints: ConstraintSet,
+    record: RequestRecord | None = None,
+    outbox=None,
+) -> dict:
+    """The pipeline: propose, verify, seen filter, enrich, gate, rank, respond,
+    persist. `message` is the listener's own text, persisted beside the reply."""
+    # A caller keeping a record owns the earlier timings and the emission; one is
+    # built here regardless because the funnel lives on it.
+    if record is None:
+        record = RequestRecord()
+    final_limit = _clamp_limit(limit)
+    memory = MemoryService(db)
+    funnel = record.funnel
+    proposer_counts: dict[str, int] = {}
+    source_counts: dict[str, int] = {}
+    # iTunes partitions its catalog by storefront (US by default); a more_by
+    # focus takes its MB country as the hint, LLM batches keep the default.
+    storefront_country: str | None = None
+    if constraints.gates.focus_artist is not None:
+        focus = constraints.gates.focus_artist
+        storefront_country = focus.country
         try:
-            response = await llm.generate(messages, temperature=0.4)
-            data = json.loads(extract_json_object(response.content))
-        except Exception as fallback_exc:
-            raise QueryGenerationError(str(fallback_exc) or str(primary_exc)) from fallback_exc
+            # The no-repeat rule applies before the sample is drawn, so
+            # repeated "more by X" turns rotate through the catalog.
+            with record.stage("more_by_retrieval"):
+                sample = await more_by_artist_proposals(
+                    focus,
+                    session_id,
+                    constraints.proposer.desired_count,
+                    blocklist=constraints.proposer.active_blocklist,
+                    degraded=constraints.degraded,
+                )
+        except MusicBrainzUnavailable as exc:
+            # The query never ran, so the empty list says nothing about the
+            # artist's catalog; the flag keeps the cause on its technical branch.
+            logger.warning("[recommend-v2] discography lookup failed: %s", exc)
+            focus.lookup_failed = True
+            constraints.degraded.append("mb_unavailable")
+            proposals = []
+        else:
+            proposals = sample.tracks
+            proposer_counts = _proposer_drop_counts(sample)
+            if sample.listed_by:
+                # The catalogs that answered, written even when none held anything.
+                proposer_counts[DISCOGRAPHY_LISTED] = len(sample.listed_by)
+            if sample.fallback_source is not None:
+                # Narrower than the marker above: names the catalog a claim may
+                # speak for, MB holding no entry.
+                proposer_counts[
+                    DISCOGRAPHY_FALLBACK_PREFIX + sample.fallback_source
+                ] = 1
+                # That listing proves the reference names a real artist, which
+                # MB's miss alone could not settle.
+                focus.resolved = True
+            if sample.fallback_unavailable:
+                # A source that never answered; deliberately NOT under
+                # DISCOGRAPHY_FALLBACK_PREFIX, whose keys mean a listing served.
+                proposer_counts["discography_unavailable"] = 1
+    else:
+        try:
+            with record.stage("proposer"):
+                batch = await propose_tracks(plan, constraints, record)
+        except ProposerFailure as exc:
+            # Nothing to verify. `proposed = 0` would let the cause builder blame
+            # the request; `proposer_failed` keeps it technical.
+            logger.warning("[recommend-v2] proposer failed: %s", exc)
+            funnel.update(_proposer_failure_counts())
+            return await _finish_v2(
+                message, plan, constraints, [], final_limit,
+                source_counts, memory, session_id, db, gate_batch=[], record=record,
+                outbox=outbox,
+            )
+        proposals = batch.tracks
+        proposer_counts = _proposer_drop_counts(batch)
+    if not proposals:
+        # A valid empty proposer answer is a request outcome, not a
+        # verifier result. Do not fan out an empty batch to catalog APIs.
+        flat_candidates = []
+        funnel.update(_empty_verification_counts())
+    else:
+        with record.stage("verification"):
+            verification = await verify_proposals(
+                proposals,
+                _provider_order(),
+                per_name_limit=5,
+                record=record,
+                storefront_country=storefront_country,
+            )
+        flat_candidates = verification.candidates
+        funnel.update(_verification_counts(len(proposals), verification))
+    funnel.update(proposer_counts)
+    source_counts = _source_counts(flat_candidates)
+    if not flat_candidates:
+        # Zero-verified path: the funnel still reports every downstream stage
+        # (all zero) and the reply is a real responder call, not a template.
+        funnel["post_seen_filter"] = 0
+        funnel["post_gates"] = 0
+        funnel["ranked"] = 0
+        return await _finish_v2(
+            message, plan, constraints, [], final_limit,
+            source_counts, memory, session_id, db, gate_batch=[], record=record,
+            outbox=outbox,
+        )
 
-    if not isinstance(data, dict):
-        raise QueryGenerationError("LLM returned no usable search queries")
-    raw = data.get("search_queries")
-    if not isinstance(raw, list):
-        raise QueryGenerationError("LLM returned no usable search queries")
-    queries: list[str] = []
-    seen: set[str] = set()
-    for q in raw:
-        if not isinstance(q, str):
-            continue
-        clean = q.strip()
-        key = clean.lower()
-        if not clean or key in seen:
-            continue
-        seen.add(key)
-        queries.append(clean)
-        if len(queries) >= _MAX_QUERIES:
-            break
-    if not queries:
-        raise QueryGenerationError("LLM returned no usable search queries")
-    return queries
+    # The builder already read the blocklist this turn, so reuse it instead of
+    # a second DB read. The verifier already deduped in-batch.
+    with record.stage("seen_filter"):
+        kept, dropped_seen = _filter_blocked(
+            flat_candidates, constraints.proposer.active_blocklist
+        )
+    funnel["post_seen_filter"] = len(kept)
+    logger.info(
+        "[recommend-v2] seen filter dropped %d, kept %d", dropped_seen, len(kept)
+    )
+
+    record.defer_enrichment_cache = True
+    with record.stage("enrichment"):
+        await enrich_candidates(kept, db, record)
+    logger.info("[recommend-v2] enriched %d candidates", len(kept))
+    # `kept` stays the pre-gate batch: the population the gates judged cross-script
+    # identity against, which output validation re-asserts them against.
+    with record.stage("gates"):
+        gated, gate_drops = apply_gates(
+            kept,
+            constraints.gates,
+            constraints.ranker,
+            constraints.ranker_context,
+        )
+    funnel["post_gates"] = len(gated)
+    for reason, count in gate_drops.items():
+        funnel[f"gate_{reason}"] = count
+    logger.info("[recommend-v2] gates kept %d dropped %s", len(gated), gate_drops)
+
+    with record.stage("ranker"):
+        ranked = ranker_v2.rank(
+            gated,
+            constraints.ranker,
+            constraints.ranker_context,
+            constraints.gates.focus_artist,
+            datetime.now().year,
+        )
+    top_ranked = ranked[:ranker_v2.K_POOL]
+    # The full ranked list before the K_POOL slice. The ranker never drops
+    # (diversity overflows to the tail), so this always equals post_gates.
+    funnel["ranked"] = len(ranked)
+    logger.info(
+        "[recommend-v2] %d gated candidates ranked, top %d to responder, gate drops %s",
+        len(ranked),
+        len(top_ranked),
+        gate_drops,
+    )
+    # Responder evidence: seed_neighbor / more_by_artist roles, stamped on the
+    # pool the responder and the repair loop will see.
+    _stamp_responder_roles(top_ranked, constraints)
+    return await _finish_v2(
+        message, plan, constraints, top_ranked, final_limit,
+        source_counts, memory, session_id, db, gate_batch=kept, ranked=ranked,
+        record=record,
+        outbox=outbox,
+    )
 
 
-def _parse_taste_features(raw: str | None) -> dict:
-    if not raw:
-        return {}
+# Static `degraded` tags, each getting its own funnel counter; the `*_timeout`
+# ones guard whole stages. Dynamic per-entity tags fold into `degraded_other`.
+_KNOWN_DEGRADED_TAGS = (
+    BUILDER_TIMEOUT,
+    "bio_absent",
+    "bio_unavailable",
+    "hint_failed",
+    "mb_unavailable",
+    "lastfm_unavailable",
+    "deezer_unavailable",
+    "discography_timeout",
+)
+
+
+@dataclass
+class _V2Response:
+    """What the responder stage hands the persistence tail: repaired picks, the
+    user-facing summary, and its funnel contributions."""
+    picks: list[RepairedPick]
+    summary: str
+    counts: dict[str, int]
+
+
+async def _finalize_delivery(
+    record: RequestRecord,
+    session_id: str,
+    db: AsyncSession,
+    summary: str,
+    items: list[dict],
+    recommendations: list[dict],
+    *,
+    user_message: str,
+    outbox=None,
+) -> None:
+    """Commit only the durable enqueue after response evidence is complete."""
+    record.set_response_delivery(items)
+    with record.stage("persist") if persisting(record) else _nullcontext():
+        await record.finalize(
+            session_id=session_id,
+            db=db,
+            persistence_payload={
+                "kind": "assistant_recommendation_response",
+                "user_message": {"content": user_message},
+                "assistant_message": {"content": summary},
+                "recommendations": recommendations,
+            },
+            outbox=outbox,
+        )
+
+
+async def _finish_v2(
+    user_message: str,
+    plan: PlanDecision,
+    constraints: ConstraintSet,
+    pool: list[CandidateTrack],
+    limit: int,
+    source_counts: dict[str, int],
+    memory: MemoryService,
+    session_id: str,
+    db: AsyncSession,
+    *,
+    gate_batch: Sequence[CandidateTrack],
+    ranked: Sequence[CandidateTrack] = (),
+    record: RequestRecord,
+    outbox=None,
+) -> dict:
+    """Persistence tail shared by the zero paths and the normal path: respond,
+    fold in the counters, persist. `ranked` is the full pre-slice ranking."""
+    funnel = record.funnel
+    # References the constraint builder could not look up at all. Zero is the
+    # normal case and stays out of the funnel.
+    failed_lookups = failed_lookup_count(constraints)
+    if failed_lookups:
+        funnel["seed_lookup_failed"] = failed_lookups
+    # A more_by focus no catalog listed, so no discography was ever read; a
+    # served fallback means the tracks WERE listed, just not by MB.
+    focus = constraints.gates.focus_artist
+    if (
+        focus is not None
+        and focus_unlistable(focus)
+        and not discography_fallback_served(funnel)
+    ):
+        funnel["focus_not_indexed"] = 1
+    response = await _respond_v2(
+        user_message, plan, constraints, pool, limit,
+        gate_batch=gate_batch, record=record,
+    )
+    if response.picks:
+        constraints.memory = MemorySnapshot(
+            persisted_seen_history=await memory.persisted_seen_history(session_id),
+            rejected_history=await memory.rejected_history(session_id),
+        )
+    # Separate evidence sources: active decay and permanent rejection affect
+    # delivery only.
+    core_artists = constraints.ranker_context.core_artist_keys
+    persisted_history_artists = (
+        None
+        if constraints.memory.persisted_seen_history is None
+        else {
+            artist for artist, _title in constraints.memory.persisted_seen_history
+        }
+    )
+    profile_genres = set(constraints.ranker_context.profile_genres)
+    record.tracks = [
+        _delivered_track(pick, core_artists, persisted_history_artists, profile_genres)
+        for pick in response.picks
+    ]
+    delivered_ids = {pick.candidate.id for pick in response.picks}
+    record.candidate_pool = [
+        _pool_track(candidate, delivered=candidate.id in delivered_ids)
+        for candidate in ranked
+    ]
+    for key, value in response.counts.items():
+        funnel[key] = value
+    funnel["weak_provenance_count"] = _weak_provenance_count(response.picks)
+    degraded_counts = Counter(constraints.degraded)
+    for tag in _KNOWN_DEGRADED_TAGS:
+        count = degraded_counts.pop(tag, 0)
+        if count:
+            funnel[f"degraded_{tag}"] = count
+    degraded_other = sum(degraded_counts.values())
+    if degraded_other:
+        funnel["degraded_other"] = degraded_other
+    # Drained after the responder call so the counts cover it, and the drain
+    # clears the task-local source so a route finally block cannot recount.
+    record.drain_llm_counts()
+    items = [
+        _candidate_to_item(pick.candidate, pick.justification)
+        for pick in response.picks
+    ]
     try:
-        parsed = json.loads(raw)
-    except (ValueError, TypeError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+        await _finalize_delivery(
+            record,
+            session_id,
+            db,
+            response.summary,
+            items,
+            [
+                _candidate_to_recommendation(pick.candidate, pick.justification)
+                for pick in response.picks
+            ],
+            user_message=user_message,
+            outbox=outbox,
+        )
+    except PersistenceEnqueueError:
+        # Only the durable save failed to enqueue; the recommendation is
+        # computed and returned below, and the record carries "enqueue_failed".
+        logger.error(
+            "durable persistence enqueue failed; returning computed "
+            "recommendation (request_id=%s)",
+            record.request_id,
+        )
+    logger.info("[recommend-v2] funnel=%s", funnel)
+    return {
+        "items": items,
+        "summary": response.summary,
+        # The POST-VERIFICATION population per provider, not what was
+        # delivered — that is `RequestRecord.delivered_sources`.
+        "source_counts": source_counts,
+        "verification_counts": funnel,
+    }
 
 
-def _parse_recent_recs(raw: str | None) -> list[str]:
-    if not raw:
-        return []
+async def _no_candidates_response(
+    user_message: str, constraints: ConstraintSet, record: RequestRecord
+) -> _V2Response:
+    """The empty-handed reply: a real responder call in no-candidates mode fed the
+    cause facts, with the English templates surviving only when that call fails."""
+    funnel = record.funnel
+    # Whichever zero path arrived here delivers no track and stops its timings
+    # early. Marked once, at the frame all of them pass. A zero-delivery turn we
+    # caused is also an error row tagged with the stage that broke, so a run's
+    # outages are countable; a genuinely empty pool stays ok and degraded.
+    record.degraded = True
+    facts = no_candidate_facts(constraints, funnel)
+    cause = technical_cause(constraints, funnel)
+    our_failure = cause is not None
+    if cause is not None:
+        record.outcome = "error"
+        record.error = cause
     try:
-        parsed = json.loads(raw)
-    except (ValueError, TypeError):
-        return []
-    if not isinstance(parsed, list):
-        return []
-    return [entry for entry in parsed if isinstance(entry, str)]
+        # The responder runs twice in one turn when repair drops every pick, so
+        # the substage split names each call by its mode under one stage total.
+        with record.stage("responder"), record.substage("responder", "no_candidates"):
+            summary = await responder.respond_no_candidates(
+                user_message,
+                facts,
+                technical_failure=our_failure,
+                record=record,
+            )
+        return _V2Response(picks=[], summary=summary, counts={"delivered": 0})
+    except responder.ResponderFailure as exc:
+        logger.warning("v2 responder no-candidates fallback: %s", exc)
+        if our_failure:
+            # Our failure, not a bad request: asking the listener to broaden
+            # here would blame them for our outage.
+            summary = " ".join([
+                "We hit a technical problem while working on "
+                f"{request_descriptor(constraints)}.",
+                *facts,
+                "Please try the same request again in a moment.",
+            ])
+        else:
+            summary = " ".join([
+                "We could not find any tracks matching "
+                f"{request_descriptor(constraints)}.",
+                *facts,
+                "Could you broaden or adjust the request?",
+            ])
+        return _V2Response(
+            picks=[],
+            summary=summary,
+            counts={"delivered": 0, "responder_fallback": 1},
+        )
 
 
-def _filter_already_recommended(
+async def _respond_v2(
+    user_message: str,
+    plan: PlanDecision,
+    constraints: ConstraintSet,
+    pool: list[CandidateTrack],
+    limit: int,
+    *,
+    gate_batch: Sequence[CandidateTrack],
+    record: RequestRecord,
+) -> _V2Response:
+    """Shortage classification, responder call and pick repair. Never pads
+    off-intent or relaxes gates: shortage ships honestly, delivered <= ranked."""
+    funnel = record.funnel
+    ranked = funnel.get("ranked", 0)
+    k_deliver = k_deliver_for(limit)
+    gates = constraints.gates
+
+    if ranked == 0:
+        return await _no_candidates_response(user_message, constraints, record)
+
+    counts: dict[str, int] = {}
+    shortage: ShortageFacts | None = None
+    if ranked < k_deliver:
+        # Deliver all ranked; the shortage travels as a mandatory prompt
+        # instruction. Keyed to k_deliver, since a lower route limit is no shortage.
+        shortage = ShortageFacts(found=ranked, facts=shortage_facts(constraints, funnel))
+    elif ranked < _TOPUP_TRIGGER:
+        if get_settings().TOPUP_LANE_ENABLED:
+            logger.warning(
+                "TOPUP_LANE_ENABLED is on but the top-up lane is not "
+                "implemented yet; proceeding without top-up"
+            )
+        else:
+            counts["topup_skipped_disabled"] = 1
+
+    summary: str | None
+    try:
+        # The responder runs twice in one turn when repair drops every pick, so
+        # the substage split names each call by its mode under one stage total.
+        with record.stage("responder"), record.substage("responder", "recommend"):
+            payload = await responder.respond(
+                user_message,
+                plan.flags,
+                constraints.grounding,
+                pool,
+                k_deliver,
+                focus_artist=gates.focus_artist,
+                novelty=constraints.novelty_framing,
+                profile=constraints.responder,
+                shortage=shortage,
+                record=record,
+            )
+        raw_picks = payload.get("picks")
+        # Non-blank by the responder's acceptance contract; a blank one raises
+        # the ResponderFailure below instead.
+        summary = payload["message"]
+    except responder.ResponderFailure as exc:
+        logger.warning("v2 responder fallback: %s", exc)
+        raw_picks = []
+        summary = None
+        counts["responder_fallback"] = 1
+        # Picks still ship, but every one is a backfill with a templated
+        # justification, and the message is a template too.
+        record.degraded = True
+
+    with record.stage("output_validation"):
+        repair = repair_picks(
+            raw_picks,
+            pool,
+            gates,
+            limit,
+            gate_batch=gate_batch,
+            genre_targets=constraints.ranker.target_genres,
+            resolved_seed_labels=_resolved_seed_labels(constraints),
+        )
+    counts.update(repair.counts)
+    if not repair.picks:
+        # Validation rejected every ranked track and no backfill is left, so the
+        # responder's message would announce recommendations we are not making.
+        funnel["validation_dropped_all"] = 1
+        # Nothing of that answer ships, so its credit goes with it.
+        record.discard_served("responder")
+        logger.warning(
+            "[recommend-v2] output validation repair delivered nothing out of %d "
+            "ranked candidate(s); answering through the no-candidates path", ranked,
+        )
+        empty = await _no_candidates_response(user_message, constraints, record)
+        # Summed, not overwritten: both responder calls can degrade in one turn
+        # and each activation is its own event. `delivered` is zero on both.
+        for key, value in empty.counts.items():
+            counts[key] = counts.get(key, 0) + value
+        return _V2Response(picks=[], summary=empty.summary, counts=counts)
+    if summary is None:
+        # Deterministic English fallback, parameterized from the request; the
+        # templated shortage sentence survives only here.
+        summary = (
+            f"We found {repair.counts['delivered']} verified track(s) matching "
+            f"{request_descriptor(constraints)}."
+        )
+        extra = shortage_sentence(
+            delivered=repair.counts["delivered"], ranked=ranked, k_deliver=k_deliver
+        )
+        if extra:
+            summary += f" {extra}"
+
+    counts.update(_warning_counts(repair.picks, constraints, record))
+    return _V2Response(picks=repair.picks, summary=summary, counts=counts)
+
+
+def _warning_counts(
+    picks: list[RepairedPick], constraints: ConstraintSet, record: RequestRecord
+) -> dict[str, int]:
+    """Warn-level delivery telemetry: novelty overlap and unverified claims.
+    Never drops a pick."""
+    counts: dict[str, int] = {}
+    if constraints.ranker.novelty and picks and constraints.ranker_context.profile_genres:
+        profile = set(constraints.ranker_context.profile_genres)
+        overlapping = sum(
+            1
+            for pick in picks
+            if any_overlap(set(genre_vector(pick.candidate)), profile)
+        )
+        # Keep the raw pair the warn threshold below reduces to a flag: the
+        # metric covers every novelty turn, not only those crossing 50%.
+        record.profile_genre_overlap = ProfileGenreOverlap(
+            overlapping=overlapping, delivered=len(picks)
+        )
+        if overlapping * 2 > len(picks):
+            logger.warning(
+                "[recommend-v2] novelty overlap: %d/%d delivered picks overlap "
+                "profile genres (warn threshold 50%%)",
+                overlapping,
+                len(picks),
+            )
+            counts["novelty_overlap_warning"] = 1
+    claims = _unverified_claim_count(picks, constraints.gates)
+    if claims:
+        logger.warning(
+            "[recommend-v2] %d justification(s) claim an exclusive-gate term "
+            "on unverified picks",
+            claims,
+        )
+        counts["unverified_claim_warning"] = claims
+    return counts
+
+
+def _unverified_claim_count(picks: list[RepairedPick], gates) -> int:
+    """Count justifications naming an exclusive-gate term on an unverified pick.
+    Whole-word only: "pop" would otherwise match inside "popular"."""
+    count = 0
+    for pick in picks:
+        text = pick.justification.lower()
+        roles = pick.candidate.roles
+        genre_claim = (
+            UNVERIFIED_GENRE in roles
+            and gates.genre_gate is not None
+            and any(
+                re.search(rf"\b{re.escape(term.lower())}\b", text)
+                for term in gates.genre_gate
+            )
+        )
+        country_claim = (
+            UNVERIFIED_COUNTRY in roles
+            and gates.country_gate is not None
+            and any(
+                re.search(rf"\b{re.escape(code.lower())}\b", text)
+                for code in gates.country_gate
+            )
+        )
+        if genre_claim or country_claim:
+            count += 1
+    return count
+
+
+# Enrichment's last-resort fallbacks, used only when nothing upstream in the
+# cascade had the field.
+_WEAK_PROVENANCE_SOURCES = frozenset({"itunes", "catalog"})
+
+
+def _weak_provenance_count(picks: list[RepairedPick]) -> int:
+    """How many delivered picks leaned on a last-resort fallback for at least
+    one field, rather than a curated source."""
+    return sum(
+        1
+        for pick in picks
+        if any(
+            source in _WEAK_PROVENANCE_SOURCES
+            for source in pick.candidate.provenance.values()
+        )
+    )
+
+
+def _delivered_track(
+    pick: RepairedPick,
+    core_artists: set[str],
+    persisted_history_artists: set[str] | None,
+    profile_genres: set[str],
+) -> DeliveredTrack:
+    """One per-track telemetry row, built in `_finish_v2` — the last frame holding
+    the ranking and enrichment evidence the response shapes drop."""
+    candidate = pick.candidate
+    artist_key = normalize_dedup_key(candidate.artist)
+    genres = genre_vector(candidate)
+    return DeliveredTrack(
+        artist=candidate.artist,
+        title=candidate.title,
+        artist_key=artist_key,
+        source=candidate.source,
+        provenance=dict(candidate.provenance),
+        roles=list(candidate.roles),
+        score_band=candidate.score_band,
+        rank_score=candidate.rank_score,
+        genres=genres,
+        country=candidate.country,
+        release_year=candidate.release_year,
+        has_preview=bool(candidate.preview_url),
+        validation_backfill=VALIDATION_BACKFILL in candidate.roles,
+        justification=pick.justification,
+        spotify_popularity=candidate.spotify_popularity,
+        profile_genre_overlap=(
+            bool(profile_genres) and any_overlap(set(genres), profile_genres)
+        ),
+        artist_in_profile=artist_key in core_artists,
+        # None when no persisted-history read ran this turn.
+        artist_in_known_history=(
+            None
+            if persisted_history_artists is None
+            else artist_key in persisted_history_artists
+        ),
+        artist_id=candidate.artist_id,
+    )
+
+
+def _pool_track(candidate: CandidateTrack, *, delivered: bool) -> PoolTrack:
+    """One candidate-pool row per candidate the ranker ranked, delivered or not.
+    `nb_fan` is only inline when a runtime path already held it."""
+    return PoolTrack(
+        artist=candidate.artist,
+        title=candidate.title,
+        artist_key=normalize_dedup_key(candidate.artist),
+        source=candidate.source,
+        rank_score=candidate.rank_score,
+        score_band=candidate.score_band,
+        spotify_popularity=candidate.spotify_popularity,
+        nb_fan=candidate.nb_fan,
+        delivered=delivered,
+        artist_id=candidate.artist_id,
+    )
+
+
+def _add_role(candidate: CandidateTrack, role: str) -> None:
+    if role not in candidate.roles:
+        candidate.roles.append(role)
+
+
+def _resolved_seed_evidence(
+    constraints: ConstraintSet,
+) -> list[tuple[str, set[str]]]:
+    evidence: list[tuple[str, set[str]]] = []
+    for artist in constraints.grounding.seed_artists:
+        if artist.resolved:
+            evidence.append(
+                (
+                    artist.name,
+                    {
+                        value.strip().lower()
+                        for value in (*artist.genres, *artist.tags)
+                        if value.strip()
+                    },
+                )
+            )
+    for song in constraints.grounding.seed_songs:
+        if song.resolved:
+            label = song.canonical_title or song.query_title
+            if song.artist_name:
+                label += f" by {song.artist_name}"
+            evidence.append(
+                (
+                    label,
+                    {value.strip().lower() for value in song.tag_vector if value.strip()},
+                )
+            )
+    return evidence
+
+
+def _resolved_seed_labels(constraints: ConstraintSet) -> set[str]:
+    labels = {
+        artist.name
+        for artist in constraints.grounding.seed_artists
+        if artist.resolved
+    }
+    for song in constraints.grounding.seed_songs:
+        if not song.resolved:
+            continue
+        label = song.canonical_title or song.query_title
+        if song.artist_name:
+            label += f" by {song.artist_name}"
+        labels.add(label)
+    return labels
+
+
+def _stamp_responder_roles(
+    candidates: list[CandidateTrack], constraints: ConstraintSet
+) -> None:
+    """Role stamping the gates cannot do, never seeing the grounding. Unresolved
+    seeds and candidates with no genre overlap get no role at all."""
+    if constraints.gates.focus_artist is not None:
+        if constraints.gates.focus_artist.resolved:
+            for candidate in candidates:
+                _add_role(candidate, MORE_BY_ARTIST)
+        return
+    seeds = _resolved_seed_evidence(constraints)
+    if not seeds:
+        return
+    for candidate in candidates:
+        vector = set(genre_vector(candidate))
+        for label, evidence in seeds:
+            if evidence and any_overlap(vector, evidence):
+                _add_role(candidate, seed_neighbor(label))
+
+
+def _filter_blocked(
     candidates: list[CandidateTrack],
-    recent_recs: list[str],
+    blocklist: set[tuple[str, str]],
 ) -> tuple[list[CandidateTrack], int]:
-    """Drop candidates whose Artist - Title already appears in recent_recs.
-    Returns (filtered_candidates, dropped_count)."""
-    if not candidates or not recent_recs:
+    """Drop candidates whose canonical key is on the memory blocklist, returning
+    (kept, dropped_count). The membership test widens across scripts."""
+    if not blocklist:
         return candidates, 0
 
-    def _norm(s: str) -> str:
-        s = s.lower().strip()
-        s = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in s)
-        return " ".join(s.split())
-
-    seen = {_norm(entry) for entry in recent_recs}
+    blocked = TrackAliasIndex(
+        blocklist, probes=((cand.artist, cand.title) for cand in candidates)
+    )
     kept: list[CandidateTrack] = []
     dropped = 0
     for cand in candidates:
-        artist = (cand.artist or "").strip()
-        title = (cand.title or "").strip()
-        if not artist or not title:
-            kept.append(cand)
-            continue
-        if _norm(f"{artist} — {title}") in seen:
+        if (cand.artist, cand.title) in blocked:
             dropped += 1
             continue
         kept.append(cand)
@@ -238,193 +906,6 @@ def _clamp_limit(limit: int | None) -> int:
     return value
 
 
-_PROVIDER_SEARCHERS = {
-    "deezer": search_deezer,
-    "itunes": search_itunes,
-    "youtube": search_youtube,
-    "spotify": search_spotify,
-}
-
-
-async def _fan_out_searches(
-    queries: list[str],
-) -> tuple[list[CandidateTrack], dict[str, int]]:
-    enabled = _enabled_providers()
-    if not enabled:
-        raise RuntimeError("No catalog providers enabled (CATALOG_PROVIDERS is empty)")
-    searchers = [_PROVIDER_SEARCHERS[name] for name in _PROVIDER_SEARCHERS if name in enabled]
-
-    async def _one_query(query: str) -> list[list[CandidateTrack]]:
-        return await asyncio.gather(
-            *[fn(query, _PER_PROVIDER_LIMIT) for fn in searchers]
-        )
-
-    per_query = await asyncio.gather(*[_one_query(q) for q in queries])
-
-    flat: list[CandidateTrack] = []
-    counts: Counter[str] = Counter()
-    for provider_results in per_query:
-        for tracks in provider_results:
-            for track in tracks:
-                flat.append(track)
-                counts[track.source] += 1
-    return flat, dict(counts)
-
-
-async def _enrich_candidates(candidates: list[CandidateTrack]) -> None:
-    if not candidates:
-        return
-    sem = asyncio.Semaphore(_ENRICH_CONCURRENCY)
-
-    async def _one(cand: CandidateTrack) -> None:
-        async with sem:
-            try:
-                enriched, _stats = await enrichment_cascade.enrich_track(
-                    {
-                        "title": cand.title,
-                        "artist": cand.artist,
-                        "deezer_album_id": cand.deezer_album_id,
-                    }
-                )
-            except Exception as exc:
-                print(
-                    f"[recommend-enrich] failed for {cand.artist} — {cand.title}: "
-                    f"{type(exc).__name__}: {exc}",
-                    flush=True,
-                )
-                return
-            cand.genres = list(enriched.get("genres") or [])
-            cand.tags = list(enriched.get("tags") or [])
-            cand.instruments = list(enriched.get("instruments") or [])
-            cand.bpm = enriched.get("bpm") or cand.bpm
-            country = enriched.get("country")
-            if not country and enriched.get("isrc"):
-                isrc = enriched["isrc"]
-                if isinstance(isrc, str) and len(isrc) >= 2:
-                    country = isrc[:2].upper()
-            cand.country = country or cand.country
-        # post-cascade itunes fallback: cascade decides "enough signal" from
-        # genres + tags, so merging the iTunes broad label earlier would
-        # short-circuit deeper sources. Only fold it in once enrichment is done.
-        if not cand.genres and (cand.itunes_broad_genre or cand.itunes_genres):
-            cand.genres = _merge_itunes_genres(cand)
-
-    await asyncio.gather(*[_one(c) for c in candidates])
-
-
-def _merge_itunes_genres(cand: CandidateTrack) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    if cand.itunes_broad_genre:
-        key = cand.itunes_broad_genre.strip().lower()
-        if key:
-            out.append(cand.itunes_broad_genre.strip())
-            seen.add(key)
-    for g in cand.itunes_genres or []:
-        if not isinstance(g, str):
-            continue
-        clean = g.strip()
-        key = clean.lower()
-        if not clean or key in seen:
-            continue
-        out.append(clean)
-        seen.add(key)
-    return out
-
-
-async def _ask_llm(
-    llm,
-    profile_text: str,
-    message: str | None,
-    top_ranked: list[CandidateTrack],
-    limit: int,
-    taste_features: dict,
-) -> tuple[list[dict], str]:
-    candidates_text = _format_candidates_text(top_ranked)
-    messages = build_recommendation_prompt(
-        profile_text=profile_text,
-        user_message=message or "",
-        candidates_text=candidates_text,
-        requested_count=limit,
-        taste_features=taste_features,
-    )
-
-    try:
-        data = await llm.generate_json(messages, temperature=0.4)
-    except Exception:
-        try:
-            response = await llm.generate(messages, temperature=0.4)
-            data = json.loads(extract_json_object(response.content))
-        except Exception:
-            return [], ""
-
-    if not isinstance(data, dict):
-        return [], ""
-
-    valid_ids = {c.id for c in top_ranked}
-    items: list[dict] = []
-    seen: set[str] = set()
-    recs_raw = data.get("recommendations")
-    if isinstance(recs_raw, list):
-        for rec in recs_raw:
-            if not isinstance(rec, dict):
-                continue
-            source = rec.get("source")
-            source_id = rec.get("source_id")
-            if not source or source_id is None:
-                continue
-            # LLM emits source + source_id separately; CandidateTrack.id is
-            # "{source}:{source_id}", so we recompose to match.
-            cid = f"{source}:{source_id}"
-            if cid not in valid_ids or cid in seen:
-                continue
-            seen.add(cid)
-            items.append({"id": cid, "reason": rec.get("explanation")})
-
-    summary = data.get("text", "")
-    return items, str(summary or "")
-
-
-def _format_candidates_text(candidates: list[CandidateTrack]) -> str:
-    """Render the candidate list as the per-line bracket format the prompt expects."""
-    lines: list[str] = []
-    for c in candidates:
-        parts = [f"[{c.source}:{c.source_id}] {c.artist} - {c.title}"]
-        if c.genres:
-            parts.append(f"[genres:{','.join(c.genres[:3])}]")
-        if c.tags:
-            parts.append(f"[tags:{','.join(c.tags[:3])}]")
-        if c.instruments:
-            parts.append(f"[instruments:{','.join(c.instruments[:3])}]")
-        lines.append(" ".join(parts))
-    return "\n".join(lines)
-
-
-def _select_final_ids(
-    llm_picks: list[dict],
-    top_ranked: list[CandidateTrack],
-    limit: int,
-) -> list[str]:
-    valid_ids = {c.id for c in top_ranked}
-    selected: list[str] = []
-    seen: set[str] = set()
-    for pick in llm_picks:
-        cid = pick["id"]
-        if cid in valid_ids and cid not in seen:
-            selected.append(cid)
-            seen.add(cid)
-            if len(selected) >= limit:
-                return selected
-    for cand in top_ranked:
-        if cand.id in seen:
-            continue
-        selected.append(cand.id)
-        seen.add(cand.id)
-        if len(selected) >= limit:
-            break
-    return selected
-
-
 def _candidate_to_item(cand: CandidateTrack, reason: str) -> dict:
     return {
         "id": cand.id,
@@ -435,7 +916,6 @@ def _candidate_to_item(cand: CandidateTrack, reason: str) -> dict:
         "preview_url": cand.preview_url,
         "external_url": cand.external_url,
         "source": cand.source,
-        "alt_sources": list(cand.alt_sources),
         "genres": list(cand.genres),
         "styles": list(cand.styles),
         "tags": list(cand.tags),
@@ -443,4 +923,23 @@ def _candidate_to_item(cand: CandidateTrack, reason: str) -> dict:
         "country": cand.country,
         "bpm": cand.bpm,
         "reason": reason,
+    }
+
+
+def _candidate_to_recommendation(cand: CandidateTrack, reason: str) -> dict:
+    """Shape MemoryService.save_assistant_message persists as a Recommendation row."""
+    return {
+        "source": cand.source,
+        "source_id": cand.source_id,
+        "title": cand.title,
+        "artist": cand.artist,
+        "album": cand.album,
+        "cover_url": cand.cover_url,
+        "preview_url": cand.preview_url,
+        # external_url is NOT NULL on the row; catalog searches may omit it.
+        "external_url": cand.external_url or "",
+        "explanation": reason,
+        # Plain genres plus the full vector, tags included, so a tag-driven
+        # exposure reaches the genre axis the ranker probes.
+        "genres": [*cand.genres, *genre_vector(cand)],
     }
