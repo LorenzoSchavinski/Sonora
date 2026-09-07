@@ -222,6 +222,45 @@ def test_exposure_takes_the_worse_axis_and_clamps():
     assert score(RankerContext(artist_exposure={"slowdive": 20})) == pytest.approx(-0.10)
 
 
+def test_sentiment_scales_with_net_feedback_and_saturates_at_three():
+    def score(net):
+        return _score_of(
+            _candidate(genres=["indie"]),
+            _directives(),
+            RankerContext(artist_sentiments={"slowdive": net}),
+        )
+
+    assert score(3) == pytest.approx(0.20)    # 0.05 recency + 0.15·(3/3)
+    assert score(-3) == pytest.approx(-0.10)  # 0.05 − 0.15·(3/3)
+    assert score(1) == pytest.approx(0.10)    # 0.05 + 0.15·(1/3)
+
+
+def test_novelty_drops_liked_artists_but_keeps_disliked_ones_down():
+    """Under novelty a liked artist gets no lift — that is what the request
+    departs from — while a dislike still pushes the artist away."""
+    def score(net):
+        return _score_of(
+            _candidate(genres=["indie"]),
+            _directives(novelty=True),
+            RankerContext(artist_sentiments={"slowdive": net}),
+        )
+
+    assert score(3) == pytest.approx(0.05)    # 0.05 recency, sentiment zeroed
+    assert score(-3) == pytest.approx(-0.10)  # 0.05 − 0.15
+
+
+def test_sentiment_reads_the_other_script_of_the_same_artist():
+    """Feedback was recorded against the native-script credit; the romanized
+    spelling of the same artist must read the same verdict."""
+    score = _score_of(
+        _candidate(artist="Tokyo Tefutefu", genres=["indie"]),
+        _directives(),
+        RankerContext(artist_sentiments={normalize_dedup_key("TOKYOてふてふ"): 3}),
+    )
+    # 0.10·0.5 recency + 0.15·(3/3) sentiment
+    assert score == pytest.approx(0.20)
+
+
 def test_fresh_doubles_exposure_and_rewards_untouched_profile_genres():
     """Also covers that the bonus probes the candidate-side genre string
     (genre_exposure is keyed by candidate genres, e.g. 'indie rock' fuzzy-
@@ -287,10 +326,11 @@ def test_all_terms_combine_into_one_score():
             profile_genres=["rock"],
             core_artist_keys={"radiohead"},
             artist_exposure={"radiohead": 5},
+            artist_sentiments={"radiohead": 2},
         ),
     )
-    # 0.55·0.5 + 0.10·1.0 + 0.10·1.0 + 0.10·1.0 − 0.15·0.5
-    assert score == pytest.approx(0.50)
+    # 0.55·0.5 + 0.10·1.0 + 0.10·1.0 + 0.10·1.0 − 0.15·0.5 + 0.15·(2/3)
+    assert score == pytest.approx(0.60)
     assert candidate.score_band == "high"
 
 

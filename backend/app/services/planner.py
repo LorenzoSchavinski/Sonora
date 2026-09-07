@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +22,7 @@ from app.llm.prompts.planner_prompt import build_planner_prompt
 from app.llm.fallback_telemetry import record_fallback, reset_fallback_counts
 from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
 from app.services import profile_service
-from app.services.memory_service import MemoryService
+from app.services.memory_service import SENTIMENTS, MemoryService
 from app.services.request_telemetry import LLMStage, RequestRecord, llm_stage, served
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,7 @@ _LIMITS = {
     "exclude_genres": 10,
     "genres_wanted.values": 5,
     "countries.values": 3,
+    "track_feedback": 3,
 }
 
 # Fixed user-facing templates for the failure paths. Deterministic fallbacks
@@ -61,6 +63,15 @@ class ScopedValues:
     """A genres_wanted / countries flag: values plus the exclusive switch."""
     values: list[str] = field(default_factory=list)
     exclusive: bool = False
+
+
+@dataclass(frozen=True)
+class TrackFeedback:
+    """One reaction to an already-recommended track, named as the planner's
+    <recent_recommendations> block spelled it."""
+    artist: str
+    title: str
+    sentiment: str  # one of SENTIMENTS
 
 
 @dataclass
@@ -83,6 +94,8 @@ class PlanDecision:
     followup_question: str | None = None
     feedback_summary: str | None = None
     flags: PlanFlags = field(default_factory=PlanFlags)
+    # Reactions to earlier recommendations; a side channel that never moves the action.
+    track_feedback: tuple[TrackFeedback, ...] = ()
     # Set when a deterministic fallback replaced the LLM's answer:
     # "invalid_output" (unusable JSON after retry) | "provider_error" (outage).
     fallback_reason: str | None = None
@@ -144,9 +157,41 @@ def _scoped(raw, limit_key: str) -> ScopedValues:
     return ScopedValues(values=values, exclusive=exclusive)
 
 
+def _feedback_entry(raw) -> TrackFeedback | None:
+    """One track_feedback entry, or None when it is unusable."""
+    if not isinstance(raw, dict):
+        return None
+    artist, title, sentiment = raw.get("artist"), raw.get("title"), raw.get("sentiment")
+    if not all(isinstance(value, str) for value in (artist, title, sentiment)):
+        return None
+    if not artist.strip() or not title.strip() or sentiment not in SENTIMENTS:
+        return None
+    return TrackFeedback(artist=artist.strip(), title=title.strip(), sentiment=sentiment)
+
+
+def _track_feedback(raw) -> tuple[TrackFeedback, ...]:
+    """Parsed leniently, unlike the flags: a bad side field must not cost the
+    turn its whole plan through the invalid_output fallback."""
+    if not isinstance(raw, list):
+        logger.info("planner: track_feedback missing or not a list, dropped")
+        return ()
+    items: list[TrackFeedback] = []
+    for entry in raw:
+        item = _feedback_entry(entry)
+        if item is None:
+            logger.info("planner: malformed track_feedback entry dropped")
+            continue
+        items.append(item)
+    limit = _LIMITS["track_feedback"]
+    if len(items) > limit:
+        logger.info("planner: track_feedback over limit (%d > %d), truncated", len(items), limit)
+        items = items[:limit]
+    return tuple(items)
+
+
 def parse_plan(raw: str) -> PlanDecision:
-    """Parse the planner's raw text into a PlanDecision. JSON wrappers are
-    tolerated; anything off-schema raises for the caller's retry path."""
+    """Parse the planner's raw text into a PlanDecision. JSON wrappers are tolerated
+    and off-schema raises for the retry path; only track_feedback degrades to empty."""
     try:
         data = json.loads(extract_json_object(raw))
     except (json.JSONDecodeError, TypeError) as exc:
@@ -160,7 +205,9 @@ def parse_plan(raw: str) -> PlanDecision:
         raise ValueError(
             "planner output is missing fields: " + ", ".join(sorted(missing))
         )
-    extra = set(data) - required_fields
+    # track_feedback is in the schema but out of `required_fields`: it is parsed
+    # leniently below, so its absence is not a schema violation.
+    extra = set(data) - required_fields - {"track_feedback"}
     if extra:
         raise ValueError(
             "planner output has unexpected fields: " + ", ".join(sorted(extra))
@@ -192,6 +239,9 @@ def parse_plan(raw: str) -> PlanDecision:
     raw_flags = data["flags"]
     if not isinstance(raw_flags, dict):
         raise ValueError("planner output has no flags object")
+    # A planner that files the side field under flags must not lose its whole
+    # turn to the closed-world check below.
+    nested_feedback = raw_flags.pop("track_feedback", None)
     required_flags = (
         "similar_to_artists", "similar_to_songs", "more_by_artist",
         "exclude_artists", "exclude_genres", "genres_wanted", "countries",
@@ -234,6 +284,7 @@ def parse_plan(raw: str) -> PlanDecision:
         followup_question=followup,
         feedback_summary=feedback,
         flags=flags,
+        track_feedback=_track_feedback(data.get("track_feedback", nested_feedback)),
     )
 
 
@@ -280,6 +331,8 @@ def _report_decision(decision: PlanDecision, record: RequestRecord | None) -> No
     """Publish the action and which flags fired, names only, to the log and the
     record. Every return from `plan` passes through here, fallbacks included."""
     names = _active_flag_names(decision.flags)
+    if decision.track_feedback:
+        names.append("track_feedback")
     if record is not None:
         record.planner_action = decision.action
         record.planner_flags = names
@@ -322,6 +375,7 @@ async def plan(
     user_message: str,
     db: AsyncSession,
     record: RequestRecord | None = None,
+    recent_recommendations: Sequence[str] = (),
 ) -> PlanDecision:
     """Read context and extract intent. Never raises for LLM/provider/parse
     failures; db errors from the context reads still propagate."""
@@ -338,6 +392,7 @@ async def plan(
         user_message,
         [(m.role, m.content) for m in recent],
         _profile_summary(profile),
+        recent_recommendations,
     )
 
     last_failure = ""

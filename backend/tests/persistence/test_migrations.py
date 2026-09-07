@@ -1,9 +1,37 @@
 import asyncio
 
 from sqlalchemy import inspect, text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from app.database import upgrade_database
+from app import database
+from app.database import _FROZEN_0002_METADATA, upgrade_database
+
+
+async def _build_revision_0002(database_url: str) -> None:
+    """A database holding exactly the 0002 tables, stamped at 0002."""
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(_FROZEN_0002_METADATA.create_all)
+            await conn.execute(
+                text(
+                    "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL "
+                    "CONSTRAINT alembic_version_pkc PRIMARY KEY)"
+                )
+            )
+            await conn.execute(
+                text("INSERT INTO alembic_version (version_num) VALUES ('0002')")
+            )
+    finally:
+        await engine.dispose()
+
+
+async def _readiness(engine: AsyncEngine) -> dict[str, object]:
+    """schema_readiness against a caller-supplied engine, disposed afterwards."""
+    try:
+        return await database.schema_readiness()
+    finally:
+        await engine.dispose()
 
 
 async def _tables_and_revision(database_url: str) -> tuple[set[str], str]:
@@ -27,7 +55,7 @@ def test_fresh_database_reaches_head(tmp_path):
     upgrade_database(database_url=database_url)
 
     tables, revision = asyncio.run(_tables_and_revision(database_url))
-    assert revision == "0002"
+    assert revision == "0003"
     assert {
         "conversations",
         "messages",
@@ -37,4 +65,25 @@ def test_fresh_database_reaches_head(tmp_path):
         "feedback",
         "enrichment_cache",
         "persistence_jobs",
+        "profile_proposals",
     } <= tables
+
+
+def test_database_at_0002_upgrades_to_head(tmp_path, monkeypatch):
+    """A database stamped at 0002 reaches the head and reports itself ready."""
+    database_url = f"sqlite+aiosqlite:///{tmp_path / 'upgrade.db'}"
+    asyncio.run(_build_revision_0002(database_url))
+
+    upgrade_database(database_url=database_url)
+
+    tables, revision = asyncio.run(_tables_and_revision(database_url))
+    assert revision == "0003"
+    assert "profile_proposals" in tables
+    # schema_readiness reads the module-level engine, so point it at this file.
+    probe = create_async_engine(database_url)
+    monkeypatch.setattr(database, "engine", probe)
+    assert asyncio.run(_readiness(probe)) == {
+        "ready": True,
+        "status": "ready",
+        "revision": "0003",
+    }

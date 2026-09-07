@@ -916,6 +916,7 @@ def _candidate_to_item(cand: CandidateTrack, reason: str) -> dict:
         "preview_url": cand.preview_url,
         "external_url": cand.external_url,
         "source": cand.source,
+        "source_id": cand.source_id,
         "genres": list(cand.genres),
         "styles": list(cand.styles),
         "tags": list(cand.tags),

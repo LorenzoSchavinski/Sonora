@@ -126,7 +126,7 @@ async def route(
     truncations: int = 0,
 ) -> dict:
     """The real route, with the planner scripted to `decision`."""
-    async def plan(_session_id, _message, _db, record=None):
+    async def plan(_session_id, _message, _db, record=None, recent_recommendations=()):
         for role in fallback_roles:
             record_fallback(role)
         for _ in range(truncations):

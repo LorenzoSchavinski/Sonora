@@ -387,10 +387,11 @@ async def build_constraints(
         country_gate=codes if (flags.countries.exclusive and codes) else None,
         avoid=profile_avoid,
     )
-    # Both maps are read once per turn and travel in RankerContext. Sequential,
-    # not gathered: one AsyncSession cannot serve concurrent queries.
+    # All three maps are read once per turn and travel in RankerContext.
+    # Sequential, not gathered: one AsyncSession cannot serve concurrent queries.
     artist_exposure = await memory.artist_exposure(session_id)
     genre_exposure = await memory.genre_exposure(session_id)
+    artist_sentiments = await memory.artist_sentiments(session_id)
 
     # Two decisions, two names: more_by kills novelty outright, while an empty
     # profile only drops the scoring mechanisms and leaves the framing standing.
@@ -411,6 +412,7 @@ async def build_constraints(
         core_artist_keys=set(core_keys),
         artist_exposure=artist_exposure,
         genre_exposure=genre_exposure,
+        artist_sentiments=artist_sentiments,
         genres_wanted_active=bool(flags.genres_wanted.values),
     )
 

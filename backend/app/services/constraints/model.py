@@ -140,13 +140,15 @@ class RankerContext:
     core_artist_keys: set[str] = field(default_factory=set)     # profile core, normalized
     artist_exposure: dict[str, int] = field(default_factory=dict)  # artist_key → count
     genre_exposure: dict[str, int] = field(default_factory=dict)   # lowercased genre → count
+    artist_sentiments: dict[str, int] = field(default_factory=dict)  # artist_key → likes − dislikes
     # Drives the ranker's empty-vector rule: 0.5 neutral without genre intent,
     # 0.0 + unverified_genre with it.
     genres_wanted_active: bool = False
     # Cross-script companions, same contract as Gates'. An unattributable credit
-    # gets no core bonus and no exposure penalty.
+    # gets no core bonus, no exposure penalty and no sentiment nudge.
     _core_aliases: ArtistAliasIndex = field(init=False, repr=False, compare=False)
     _exposure_aliases: ArtistAliasIndex = field(init=False, repr=False, compare=False)
+    _sentiment_aliases: ArtistAliasIndex = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self._bind(())
@@ -161,6 +163,7 @@ class RankerContext:
         artists = [candidate.artist for candidate in candidates]
         self._core_aliases = ArtistAliasIndex(self.core_artist_keys, probes=artists)
         self._exposure_aliases = ArtistAliasIndex(self.artist_exposure, probes=artists)
+        self._sentiment_aliases = ArtistAliasIndex(self.artist_sentiments, probes=artists)
 
     def is_core_artist(self, artist: str) -> bool:
         """Profile-core membership under any spelling the bound batch can
@@ -171,6 +174,11 @@ class RankerContext:
         """Recommendation count for `artist` under the spelling it was persisted
         as. A credit the batch cannot attribute counts as unexposed."""
         return self.artist_exposure.get(self._exposure_aliases.canonical(artist), 0)
+
+    def sentiment_of(self, artist: str) -> int:
+        """Net feedback for `artist` under the spelling it was persisted as. A
+        credit the batch cannot attribute counts as unrated."""
+        return self.artist_sentiments.get(self._sentiment_aliases.canonical(artist), 0)
 
 
 @dataclass
