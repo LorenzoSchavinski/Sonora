@@ -66,7 +66,7 @@ class _FailingLLM:
 
 
 class _RewritingLLM:
-    async def generate_json(self, _messages, temperature):
+    async def generate_json(self, _messages, temperature, max_tokens=2048):
         return {"profile_text": "now likes jazz", "display_text": "jazz"}
 
 

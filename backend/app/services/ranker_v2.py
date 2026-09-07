@@ -1,6 +1,6 @@
 """Intent-sensitive closed-form scoring of gated candidates: genre, recency,
-locale and core terms minus exposure and penalties, under absolute weights
-that are never renormalized.
+locale, core and feedback terms minus exposure and penalties, under absolute
+weights that are never renormalized.
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ W_RECENCY = 0.10
 W_LOCALE = 0.10
 W_CORE = 0.10
 W_EXPOSURE = 0.15
+W_SENTIMENT = 0.15
 # Ranked slice handed to the responder. [TUNE]
 K_POOL = 15
 
@@ -31,6 +32,9 @@ _OLD_YEARS = 30
 # [TUNE]
 _ARTIST_EXPOSURE_SCALE = 10
 _GENRE_EXPOSURE_SCALE = 25
+# Net likes minus dislikes on one artist that saturates the sentiment term.
+# [TUNE]
+_SENTIMENT_SCALE = 3
 _FRESH_BONUS = 0.10
 _UNKNOWN_EXCLUSIVE_PENALTY = 0.30
 _UNKNOWN_GENRE_PENALTY = 0.05
@@ -126,6 +130,7 @@ def _score(
         + W_LOCALE * locale
         + (-W_CORE if directives.novelty else W_CORE) * core
         - exposure_weight * exposure
+        + W_SENTIMENT * _sentiment(candidate.artist, directives, context)
     )
     if directives.fresh and _unexposed_profile_match(vector, context):
         score += _FRESH_BONUS
@@ -206,6 +211,15 @@ def _exposure(
     return min(
         max(artist_recs / _ARTIST_EXPOSURE_SCALE, genre_recs / _GENRE_EXPOSURE_SCALE), 1.0
     )
+
+
+def _sentiment(artist: str, directives: RankerDirectives, context: RankerContext) -> float:
+    """Net feedback on the artist, saturating at ±_SENTIMENT_SCALE. Novelty drops
+    the positive side: liked artists are what the request departs from."""
+    net = context.sentiment_of(artist)
+    if directives.novelty and net > 0:
+        return 0.0
+    return max(-_SENTIMENT_SCALE, min(_SENTIMENT_SCALE, net)) / _SENTIMENT_SCALE
 
 
 def _unexposed_profile_match(vector: list[str], context: RankerContext) -> bool:

@@ -3,11 +3,12 @@ import logging
 from typing import Literal
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.session import get_session_id
 from app.database import get_db
 from app.llm.prompts.profile_prompt import (
     build_playlist_profile_prompt,
@@ -24,7 +25,9 @@ from app.services.playlist_import_service import (
     extract_tracks_from_playlist,
     format_tracks_for_prompt,
 )
+from app.services.profile_rewrite import rewrite_if_due, rewrite_response_fields
 from app.services.profile_service import ProfileConflictError, ProfileEditOutcome
+from app.services.proposal_service import ProposalService
 from app.services.request_telemetry import RequestRecord, persisting
 
 logger = logging.getLogger(__name__)
@@ -37,10 +40,6 @@ _PROFILE_LLM_FAILED = "Profile generation failed. Try again in a moment."
 _PLAYLIST_UNREACHABLE = "Could not load that playlist. Try again in a moment."
 _DATABASE_UNAVAILABLE = "Service temporarily unavailable. Try again in a moment."
 _INTERNAL_FAILURE = "Internal server error."
-
-
-def get_session_id(request: Request) -> str:
-    return request.state.session_id
 
 
 PreferredCatalog = Literal["deezer", "itunes", "youtube", "spotify"]
@@ -208,6 +207,7 @@ async def edit_profile(
     record = RequestRecord()
     try:
         profile = await profile_service.get_profile(db, session_id)
+        pending = None if profile is None else await ProposalService(db).pending(session_id)
     except HTTPException:
         raise
     except SQLAlchemyError as exc:
@@ -216,8 +216,16 @@ async def edit_profile(
         raise _internal_failure(exc) from exc
     if profile is None:
         raise HTTPException(status_code=404, detail="No profile for this session yet.")
+    if pending is not None:
+        # An edit bumps the version the pending proposal was prepared against,
+        # leaving its confirm to CAS-fail; the user resolves that one first.
+        raise HTTPException(
+            status_code=409,
+            detail={"pending_proposal": {"id": pending.id, "summary": pending.summary}},
+        )
 
     outcome = ProfileEditOutcome()
+    rewrite = None
     try:
         if payload.display_text is not None:
             profile = await profile_service.update_from_edit(
@@ -234,6 +242,21 @@ async def edit_profile(
             )
         if profile is None:
             raise HTTPException(status_code=404, detail="No profile for this session yet.")
+        if outcome.applied is not None:
+            # A hand-written edit counts toward the rewrite window exactly as an
+            # accepted chat proposal does.
+            await ProposalService(db).record_applied(
+                session_id,
+                kind="edit",
+                status="accepted",
+                values=outcome.applied.values,
+                expected_version=outcome.applied.expected_version,
+                summary=outcome.applied.summary,
+            )
+            rewrite = await rewrite_if_due(db, session_id, record)
+        # Profile row, recorded addition and any rewrite land together or not at all.
+        if persisting(record):
+            await db.commit()
     except HTTPException:
         raise
     except ProfileConflictError as exc:
@@ -246,4 +269,4 @@ async def edit_profile(
     return _serialize(profile) | {
         "edit_status": outcome.status,
         "degraded": outcome.degraded,
-    }
+    } | rewrite_response_fields(rewrite)

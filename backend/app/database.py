@@ -38,7 +38,7 @@ class Base(DeclarativeBase):
 
 
 SCHEMA_BASELINE = "0001"
-SCHEMA_HEAD = "0002"
+SCHEMA_HEAD = "0003"
 MIGRATION_COMMAND = "uv run python backend/alembic/migrate.py"
 
 
@@ -220,6 +220,44 @@ def _define_persistence_job_schema(metadata: MetaData) -> None:
     )
 
 
+def _define_profile_proposal_schema(metadata: MetaData) -> None:
+    Table(
+        "profile_proposals",
+        metadata,
+        Column("id", Integer(), nullable=False),
+        Column("session_id", String(length=64), nullable=False),
+        Column("kind", String(length=16), nullable=False),
+        Column(
+            "status",
+            String(length=16),
+            server_default=text("'pending'"),
+            nullable=False,
+        ),
+        Column("values", Text(), nullable=False),
+        Column("expected_version", Integer(), nullable=False),
+        Column("summary", Text(), nullable=False),
+        Column(
+            "created_at",
+            DateTime(timezone=True),
+            server_default=text("CURRENT_TIMESTAMP"),
+            nullable=False,
+        ),
+        Column("resolved_at", DateTime(timezone=True), nullable=True),
+        # Literals, not the model's constants: this snapshot describes revision
+        # 0003 on disk. They match app.models.profile_proposal exactly.
+        CheckConstraint(
+            "kind IN ('chat', 'edit', 'rewrite')",
+            name="ck_profile_proposals_kind",
+        ),
+        CheckConstraint(
+            "status IN ('accepted', 'applied', 'pending', 'rejected', 'superseded')",
+            name="ck_profile_proposals_status",
+        ),
+        Index("ix_profile_proposals_session_status", "session_id", "status"),
+        PrimaryKeyConstraint("id"),
+    )
+
+
 _FROZEN_0001_METADATA = MetaData()
 _define_baseline_schema(_FROZEN_0001_METADATA)
 
@@ -228,9 +266,15 @@ for _table in _FROZEN_0001_METADATA.tables.values():
     _table.to_metadata(_FROZEN_0002_METADATA)
 _define_persistence_job_schema(_FROZEN_0002_METADATA)
 
+_FROZEN_0003_METADATA = MetaData()
+for _table in _FROZEN_0002_METADATA.tables.values():
+    _table.to_metadata(_FROZEN_0003_METADATA)
+_define_profile_proposal_schema(_FROZEN_0003_METADATA)
+
 _SCHEMA_METADATA = {
     SCHEMA_BASELINE: _FROZEN_0001_METADATA,
-    SCHEMA_HEAD: _FROZEN_0002_METADATA,
+    "0002": _FROZEN_0002_METADATA,
+    SCHEMA_HEAD: _FROZEN_0003_METADATA,
 }
 
 
@@ -523,7 +567,7 @@ def upgrade_database(
             "migration required: alembic_version contains multiple revisions: "
             + ", ".join(revisions)
         )
-    if revisions[0] not in {SCHEMA_BASELINE, SCHEMA_HEAD}:
+    if revisions[0] not in _SCHEMA_METADATA:
         raise MigrationRequiredError(
             f"migration required: unsupported Alembic revision {revisions[0]!r}"
         )
