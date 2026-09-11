@@ -345,6 +345,19 @@ class PersistenceOutbox:
             job = await self._find_job(session, request_id)
             return job
 
+    async def last_job_unsettled(self, session_id: str) -> bool:
+        """Whether this session's newest job hasn't reached durable success, i.e.
+        writes a reader cannot rely on yet. A retried job that later succeeds no
+        longer counts, even if an older attempt for the same session failed."""
+        async with self._session_factory() as session:
+            newest_state = await session.scalar(
+                select(PersistenceJob.state)
+                .where(PersistenceJob.session_id == session_id)
+                .order_by(PersistenceJob.id.desc())
+                .limit(1)
+            )
+            return newest_state is not None and newest_state != "succeeded"
+
     async def claim_next(self) -> PersistenceJob | None:
         now = self._now()
         claimable = self._claimable(now)

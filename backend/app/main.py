@@ -14,8 +14,11 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.profile import get_session_id, router as profile_router
+from app.api.feedback import router as feedback_router
+from app.api.profile import router as profile_router
+from app.api.profile_confirm import router as profile_confirm_router
 from app.api.recommendations import router as recommendations_router
+from app.api.session import get_session_id
 from app.catalog import mb_lookup
 from app.catalog.enrichment_v2 import drain_refreshes
 from app.config import get_settings
@@ -215,7 +218,9 @@ async def session_middleware(request: Request, call_next):
 
 
 app.include_router(profile_router, prefix="/api")
+app.include_router(profile_confirm_router, prefix="/api")
 app.include_router(recommendations_router, prefix="/api")
+app.include_router(feedback_router, prefix="/api")
 
 _BASE = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=_BASE / "static"), name="static")

@@ -1,7 +1,7 @@
 """End-to-end v2 pipeline test harness. Dev/diagnostic tool, not part of the app.
 
 Run from the repo root:
-    uv run python backend/scripts/e2e_recommend_test.py [--profile N] [--keep] [--reps N]
+    uv run python backend/scripts/e2e_recommend_test.py [--profile N] [--keep] [--reps N] [--pause SECONDS]
 
 Interactively pick a stored profile (or pass --profile N to skip the prompt),
 then run a fixed battery of test messages through the real v2 pipeline, the
@@ -54,8 +54,6 @@ from app.services.persistence_handler import persist_response_job  # noqa: E402
 from app.services.planner import PlanFlags  # noqa: E402
 from app.services.persistence_outbox import PersistenceOutbox  # noqa: E402
 from app.services.request_telemetry import RequestRecord, emit_persistence_job  # noqa: E402
-
-_PROMPT_DELAY_S = 1.0  # courtesy pause between prompts — provider rate limits
 
 _FUNNEL_ORDER = [
     "proposed", "strict_resolved", "ambiguous", "hallucinated",
@@ -287,6 +285,11 @@ async def main() -> None:
         help="DEBUG-level logging: full LLM prompts/raw responses, bio/members "
              "gap-fill, seed MB resolution, and hint fan-out results",
     )
+    parser.add_argument(
+        "--pause", type=float, default=60.0,
+        help="seconds to sleep between consecutive turns, courtesy pause for "
+             "provider rate limits (not before the first turn, not after the last)",
+    )
     args = parser.parse_args()
     if args.reps < 1:
         parser.error("--reps must be at least 1")
@@ -327,9 +330,11 @@ async def main() -> None:
             for rep in range(1, args.reps + 1):
                 for i, (label, message) in enumerate(prompts):
                     # Before each prompt rather than after, so reps stay spaced
-                    # and no run ends on a pointless sleep.
+                    # and no run ends on a pointless sleep. Vercel and Groq free
+                    # tiers rate-limit per minute, so a default of 60s clears one.
                     if rep > 1 or i > 0:
-                        await asyncio.sleep(_PROMPT_DELAY_S)
+                        print(f"pausing {args.pause:g}s for provider rate limits")
+                        await asyncio.sleep(args.pause)
                     try:
                         await _run_prompt(
                             db,

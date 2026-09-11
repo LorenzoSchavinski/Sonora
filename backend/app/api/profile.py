@@ -3,17 +3,20 @@ import logging
 from typing import Literal
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.session import get_session_id
 from app.database import get_db
+from app.llm.base import LLMMessage
+from app.llm.fallback_telemetry import record_fallback
 from app.llm.prompts.profile_prompt import (
     build_playlist_profile_prompt,
     build_profile_generation_prompt,
 )
-from app.llm.roles import get_llm_for_role
+from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
 from app.models.profile import UserProfile
 from app.services import profile_service
 from app.services.memory_service import MemoryService
@@ -24,7 +27,9 @@ from app.services.playlist_import_service import (
     extract_tracks_from_playlist,
     format_tracks_for_prompt,
 )
+from app.services.profile_rewrite import rewrite_if_due, rewrite_response_fields
 from app.services.profile_service import ProfileConflictError, ProfileEditOutcome
+from app.services.proposal_service import ProposalService
 from app.services.request_telemetry import RequestRecord, persisting
 
 logger = logging.getLogger(__name__)
@@ -38,9 +43,8 @@ _PLAYLIST_UNREACHABLE = "Could not load that playlist. Try again in a moment."
 _DATABASE_UNAVAILABLE = "Service temporarily unavailable. Try again in a moment."
 _INTERNAL_FAILURE = "Internal server error."
 
-
-def get_session_id(request: Request) -> str:
-    return request.state.session_id
+_PROFILE_TEMPERATURE = 0.2
+_PROFILE_MAX_TOKENS = 4000
 
 
 PreferredCatalog = Literal["deezer", "itunes", "youtube", "spotify"]
@@ -70,6 +74,35 @@ def _internal_failure(exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail=_INTERNAL_FAILURE)
 
 
+async def _generate_profile(
+    messages: list[LLMMessage], source: Literal["text", "playlist"]
+) -> dict:
+    """Profile generation on the primary provider, then one attempt on the role's
+    configured fallback. A 502 means neither answered."""
+    try:
+        llm = get_llm_for_role("profile")
+        return await llm.generate_json(
+            messages, temperature=_PROFILE_TEMPERATURE, max_tokens=_PROFILE_MAX_TOKENS
+        )
+    except Exception as exc:
+        logger.exception("profile generation from %s failed", source)
+        primary_failure = exc
+
+    try:
+        # Acquisition inside the guard: a fallback naming a keyless provider
+        # fails like the outage it is.
+        llm = get_fallback_llm_for_role("profile")
+        if llm is not None:
+            record_fallback("profile")
+            logger.warning("profile generation falling back to its secondary provider")
+            return await llm.generate_json(
+                messages, temperature=_PROFILE_TEMPERATURE, max_tokens=_PROFILE_MAX_TOKENS
+            )
+    except Exception as exc:
+        logger.warning("profile fallback provider failed: %s", exc)
+    raise HTTPException(status_code=502, detail=_PROFILE_LLM_FAILED) from primary_failure
+
+
 class TextProfileRequest(BaseModel):
     description: str = Field(..., min_length=1)
 
@@ -94,14 +127,7 @@ async def generate_from_text(
     # switch the pipeline writes under, so every commit site checks it.
     record = RequestRecord()
     messages = build_profile_generation_prompt(payload.description)
-    try:
-        llm = get_llm_for_role("profile")
-        data = await llm.generate_json(messages, temperature=0.2, max_tokens=4000)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("profile generation from text failed")
-        raise HTTPException(status_code=502, detail=_PROFILE_LLM_FAILED) from exc
+    data = await _generate_profile(messages, "text")
 
     try:
         profile = await profile_service.save_profile(db, session_id, data)
@@ -149,15 +175,7 @@ async def generate_from_playlist(
 
     tracks_text = format_tracks_for_prompt(tracks)
     messages = build_playlist_profile_prompt(tracks_text)
-
-    try:
-        llm = get_llm_for_role("profile")
-        data = await llm.generate_json(messages, temperature=0.2, max_tokens=4000)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("profile generation from playlist failed")
-        raise HTTPException(status_code=502, detail=_PROFILE_LLM_FAILED) from exc
+    data = await _generate_profile(messages, "playlist")
 
     # One commit covers both writes: a failed seen-tracks insert must not leave
     # a committed profile whose source playlist is fully recommendable.
@@ -208,6 +226,7 @@ async def edit_profile(
     record = RequestRecord()
     try:
         profile = await profile_service.get_profile(db, session_id)
+        pending = None if profile is None else await ProposalService(db).pending(session_id)
     except HTTPException:
         raise
     except SQLAlchemyError as exc:
@@ -216,8 +235,16 @@ async def edit_profile(
         raise _internal_failure(exc) from exc
     if profile is None:
         raise HTTPException(status_code=404, detail="No profile for this session yet.")
+    if pending is not None:
+        # An edit bumps the version the pending proposal was prepared against,
+        # leaving its confirm to CAS-fail; the user resolves that one first.
+        raise HTTPException(
+            status_code=409,
+            detail={"pending_proposal": {"id": pending.id, "summary": pending.summary}},
+        )
 
     outcome = ProfileEditOutcome()
+    rewrite = None
     try:
         if payload.display_text is not None:
             profile = await profile_service.update_from_edit(
@@ -234,6 +261,21 @@ async def edit_profile(
             )
         if profile is None:
             raise HTTPException(status_code=404, detail="No profile for this session yet.")
+        if outcome.applied is not None:
+            # A hand-written edit counts toward the rewrite window exactly as an
+            # accepted chat proposal does.
+            await ProposalService(db).record_applied(
+                session_id,
+                kind="edit",
+                status="accepted",
+                values=outcome.applied.values,
+                expected_version=outcome.applied.expected_version,
+                summary=outcome.applied.summary,
+            )
+            rewrite = await rewrite_if_due(db, session_id, record)
+        # Profile row, recorded addition and any rewrite land together or not at all.
+        if persisting(record):
+            await db.commit()
     except HTTPException:
         raise
     except ProfileConflictError as exc:
@@ -246,4 +288,4 @@ async def edit_profile(
     return _serialize(profile) | {
         "edit_status": outcome.status,
         "degraded": outcome.degraded,
-    }
+    } | rewrite_response_fields(rewrite)

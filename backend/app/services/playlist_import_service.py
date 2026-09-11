@@ -647,22 +647,26 @@ def format_tracks_for_prompt(tracks: list[dict]) -> str:
         result += f"Top frequent artists: {', '.join(freq_lines)}\n\n"
     result += "Tracks:\n" + "\n".join(lines)
 
-    # Dev visibility on exactly what the profile LLM receives.
     total = len(deduped)
-    print(f"[playlist-import] starting profile LLM with {total} deduped tracks (raw={len(tracks)})", flush=True)
-    for idx, t in enumerate(deduped, start=1):
-        genres = t.get("genres") or []
-        tags = t.get("tags") or []
-        instruments = t.get("instruments") or []
-        country = t.get("country") or "-"
-        genres_str = ",".join(genres) if genres else "-"
-        tags_str = ",".join(tags) if tags else "-"
-        instruments_str = ",".join(instruments) if instruments else "-"
-        print(
-            f"[playlist-import] {idx}/{total} | {t.get('artist', '-')} — {t.get('title', '-')} | "
-            f"genres={genres_str} | tags={tags_str} | country={country} | instruments={instruments_str}",
-            flush=True,
-        )
-    print(f"[playlist-import] sending to LLM (chars={len(result)})", flush=True)
+    logger.info(
+        "playlist/profile prompt built: deduped=%d raw=%d chars=%d",
+        total,
+        len(tracks),
+        len(result),
+    )
+    # Per-track enrichment detail is debug-only: an import is up to 100 lines.
+    if logger.isEnabledFor(logging.DEBUG):
+        for idx, t in enumerate(deduped, start=1):
+            logger.debug(
+                "playlist/profile track %d/%d: %s — %s | genres=%s | tags=%s | country=%s | instruments=%s",
+                idx,
+                total,
+                t.get("artist", "-"),
+                t.get("title", "-"),
+                ",".join(t.get("genres") or []) or "-",
+                ",".join(t.get("tags") or []) or "-",
+                t.get("country") or "-",
+                ",".join(t.get("instruments") or []) or "-",
+            )
 
     return result

@@ -745,7 +745,7 @@ async def test_conflicting_plan_returns_ask_followup_envelope(
     await db.flush()
     conflicted = _decision(more_by_artist="Beatles", exclude_artists=["Beatles"])
 
-    async def fake_plan(session_id, message, _db, _record=None):
+    async def fake_plan(session_id, message, _db, _record=None, recent_recommendations=()):
         return conflicted
 
     monkeypatch.setattr(recommendations.planner, "plan", fake_plan)
@@ -755,7 +755,9 @@ async def test_conflicting_plan_returns_ask_followup_envelope(
     await outbox.drain(timeout=0.5)
 
     question = builder.CONFLICT_ARTIST_EN.format(artist="Beatles")
-    assert result == {"items": [], "summary": question, "source_counts": {}}
+    assert result == {
+        "items": [], "summary": question, "source_counts": {}, "profile_rewritten": False
+    }
     recent = await MemoryService(db).get_recent_messages(SESSION)
     assert [(m.role, m.content) for m in recent] == [
         ("user", payload.message),
@@ -771,7 +773,7 @@ async def test_constraints_reach_the_generator(db, catalog, monkeypatch):
     decision = _decision(genres_wanted=ScopedValues(values=["jazz"]))
     captured = {}
 
-    async def fake_plan(session_id, message, _db, _record=None):
+    async def fake_plan(session_id, message, _db, _record=None, recent_recommendations=()):
         return decision
 
     async def fake_generate(
