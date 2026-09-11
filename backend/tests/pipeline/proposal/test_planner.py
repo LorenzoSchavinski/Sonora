@@ -9,7 +9,8 @@ from app.llm.base import LLMResponse
 from app.llm.fallback_telemetry import fallback_counts
 from app.services import planner
 from app.services.memory_service import MemoryService
-from app.services.planner import ScopedValues, parse_plan
+from app.services.planner import ScopedValues, TrackFeedback, parse_plan
+from app.services.request_telemetry import RequestRecord
 
 
 def _payload(**overrides) -> str:
@@ -29,11 +30,18 @@ def _payload(**overrides) -> str:
         "action": "recommend",
         "followup_question": None,
         "feedback_summary": None,
+        "track_feedback": [],
         "flags": flags,
     }
     for key, value in overrides.items():
         target = flags if key in flags else data
         target[key] = value
+    return json.dumps(data)
+
+
+def _payload_without_track_feedback() -> str:
+    data = json.loads(_payload())
+    del data["track_feedback"]
     return json.dumps(data)
 
 
@@ -84,6 +92,82 @@ def test_parse_valid_full_payload():
 )
 def test_parse_plan_coercion(raw_factory, check):
     assert check(parse_plan(raw_factory()))
+
+
+def test_parse_track_feedback_entries():
+    raw = _payload(track_feedback=[
+        {"artist": "Slowdive", "title": "Alison", "sentiment": "positive"},
+        {"artist": "Duster", "title": "Constellations", "sentiment": "negative"},
+    ])
+    assert parse_plan(raw).track_feedback == (
+        TrackFeedback("Slowdive", "Alison", "positive"),
+        TrackFeedback("Duster", "Constellations", "negative"),
+    )
+
+
+@pytest.mark.parametrize(
+    "raw_factory,expected",
+    [
+        pytest.param(
+            _payload_without_track_feedback,
+            (),
+            id="missing_key_is_empty",
+        ),
+        pytest.param(
+            lambda: _payload(track_feedback="loved the second one"),
+            (),
+            id="non_list_is_empty",
+        ),
+        pytest.param(
+            lambda: _payload(track_feedback=[
+                {"artist": "Slowdive", "sentiment": "positive"},
+                {"artist": "Duster", "title": "Constellations", "sentiment": "negative"},
+            ]),
+            (TrackFeedback("Duster", "Constellations", "negative"),),
+            id="malformed_entry_dropped_valid_sibling_kept",
+        ),
+        pytest.param(
+            lambda: _payload(track_feedback=[
+                {"artist": "Slowdive", "title": "  ", "sentiment": "positive"},
+            ]),
+            (),
+            id="blank_title_is_dropped",
+        ),
+        pytest.param(
+            lambda: _payload(track_feedback=[
+                {"artist": "Slowdive", "title": "Alison", "sentiment": "mixed"},
+            ]),
+            (),
+            id="unknown_sentiment_is_dropped",
+        ),
+        pytest.param(
+            lambda: _payload(track_feedback=[
+                {"artist": f"Artist {n}", "title": f"Song {n}", "sentiment": "positive"}
+                for n in range(4)
+            ]),
+            tuple(TrackFeedback(f"Artist {n}", f"Song {n}", "positive") for n in range(3)),
+            id="over_limit_keeps_the_head",
+        ),
+    ],
+)
+def test_track_feedback_is_parsed_leniently(raw_factory, expected):
+    """The side field degrades on its own; the plan around it still stands."""
+    decision = parse_plan(raw_factory())
+    assert decision.track_feedback == expected
+    assert decision.action == "recommend"
+
+
+def test_track_feedback_nested_in_flags_is_read_not_refused():
+    """Misfiling the side field inside flags must not cost the turn its plan."""
+    data = json.loads(_payload_without_track_feedback())
+    data["flags"]["track_feedback"] = [
+        {"artist": "Slowdive", "title": "Alison", "sentiment": "positive"}
+    ]
+
+    decision = parse_plan(json.dumps(data))
+
+    assert decision.action == "recommend"
+    assert decision.track_feedback == (TrackFeedback("Slowdive", "Alison", "positive"),)
 
 
 @pytest.mark.parametrize("raw", [
@@ -137,6 +221,22 @@ class _FakeLLM:
         if isinstance(outcome, Exception):
             raise outcome
         return LLMResponse(content=outcome)
+
+
+async def test_track_feedback_is_reported_among_the_active_flags(db, monkeypatch):
+    """The action stays whatever the message asked for, so the flag list is
+    where a turn's telemetry shows feedback fired."""
+    raw = _payload(track_feedback=[
+        {"artist": "Slowdive", "title": "Alison", "sentiment": "positive"},
+    ])
+    monkeypatch.setattr(planner, "get_llm_for_role", lambda role: _FakeLLM([raw]))
+    record = RequestRecord()
+
+    decision = await planner.plan("plan-session-feedback", "adorei a última", db, record)
+
+    assert decision.action == "recommend"
+    assert decision.track_feedback == (TrackFeedback("Slowdive", "Alison", "positive"),)
+    assert record.planner_flags == ["track_feedback"]
 
 
 # -- provider fallback -----------------------------------------------------

@@ -5,12 +5,14 @@ title keys go through track_key on both writes and reads.
 import json
 import logging
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.catalog.text_normalize import track_key
+from app.catalog.text_normalize import normalize_dedup_key, track_key
 from app.models.conversation import Conversation, Message
 from app.models.feedback import Feedback
 from app.models.recommendation import Recommendation
@@ -26,6 +28,16 @@ EXPOSURE_WINDOW_DAYS = 90
 # The only verdicts Feedback.sentiment accepts; the blocklist keys off
 # "negative", so an unknown value would silently never reject anything.
 SENTIMENTS = frozenset({"positive", "negative"})
+
+
+@dataclass(frozen=True)
+class RecentRecommendation:
+    """One recommendation as a verdict addresses it: the row id to write the
+    verdict against, display fields to match on, message_id for its reply."""
+    id: int
+    artist: str
+    title: str
+    message_id: int | None
 
 
 def _utcnow() -> datetime:
@@ -47,6 +59,18 @@ def _clean_genres(genres) -> list[str]:
         if isinstance(genre, str) and (name := genre.strip().lower()):
             cleaned.setdefault(name)
     return list(cleaned)
+
+
+def _rated_track_line(artist: str, title: str, genres_json: str | None) -> str:
+    """One rated track as the profile rewrite reads it, genre bracket omitted
+    rather than left empty when the row stored none."""
+    try:
+        genres = json.loads(genres_json or "[]")
+    except ValueError:
+        genres = []
+    names = _clean_genres(genres)
+    label = f"{artist} — {title}"
+    return f"{label} [{', '.join(names)}]" if names else label
 
 
 def _stored_track_key(
@@ -156,6 +180,24 @@ class MemoryService:
             .limit(limit)
         )
         return [f"{artist} — {title}" for artist, title in result.all()]
+
+    async def recent_recommendations(
+        self, session_id: str, limit: int
+    ) -> tuple[RecentRecommendation, ...]:
+        """Newest-first recent recommendations, the pool a verdict named in chat
+        is resolved against."""
+        result = await self.db.execute(
+            select(
+                Recommendation.id,
+                Recommendation.artist,
+                Recommendation.title,
+                Recommendation.message_id,
+            )
+            .where(Recommendation.session_id == session_id)
+            .order_by(Recommendation.created_at.desc(), Recommendation.id.desc())
+            .limit(limit)
+        )
+        return tuple(RecentRecommendation(*row) for row in result.all())
 
     # -- blocklist / seen tracks -------------------------------------------
 
@@ -287,7 +329,87 @@ class MemoryService:
                 counts.update(g for g in genres if isinstance(g, str) and g)
         return dict(counts)
 
+    async def artist_sentiments(self, session_id: str) -> dict[str, int]:
+        """Likes minus dislikes per artist_key across this session's feedback,
+        counted per rated recommendation so repeated verdicts stack."""
+        result = await self.db.execute(
+            select(
+                Recommendation.artist,
+                Recommendation.artist_key,
+                Feedback.sentiment,
+            )
+            .join(Feedback, Feedback.recommendation_id == Recommendation.id)
+            .where(
+                Recommendation.session_id == session_id,
+                Feedback.session_id == session_id,
+            )
+        )
+        counts: Counter[str] = Counter()
+        for artist, artist_key, sentiment in result.all():
+            # Same identity rule as rejected_history: the display field wins
+            # because the stored key column may hold a legacy spelling.
+            stored_artist = artist.strip() if isinstance(artist, str) else ""
+            key = normalize_dedup_key(stored_artist or artist_key or "")
+            if key:
+                counts[key] += 1 if sentiment == "positive" else -1
+        return dict(counts)
+
     # -- feedback ----------------------------------------------------------
+
+    async def feedback_count_since(self, session_id: str, since: datetime | None) -> int:
+        """Verdicts this session recorded after `since`; all of them when None."""
+        statement = select(func.count()).select_from(Feedback).where(
+            Feedback.session_id == session_id
+        )
+        if since is not None:
+            statement = statement.where(Feedback.created_at > since)
+        return await self.db.scalar(statement) or 0
+
+    async def feedback_tracks_since(
+        self, session_id: str, since: datetime | None, limit: int = 30
+    ) -> tuple[list[str], list[str]]:
+        """(liked, disliked) track lines rated after `since`, newest first, capped."""
+        statement = (
+            select(
+                Recommendation.artist,
+                Recommendation.title,
+                Recommendation.genres,
+                Feedback.sentiment,
+            )
+            .join(Feedback, Feedback.recommendation_id == Recommendation.id)
+            .where(
+                Recommendation.session_id == session_id,
+                Feedback.session_id == session_id,
+            )
+            .order_by(Feedback.created_at.desc(), Feedback.id.desc())
+        )
+        if since is not None:
+            statement = statement.where(Feedback.created_at > since)
+        result = await self.db.execute(statement)
+
+        liked: list[str] = []
+        disliked: list[str] = []
+        for artist, title, genres_json, sentiment in result.all():
+            bucket = liked if sentiment == "positive" else disliked
+            if len(bucket) < limit:
+                bucket.append(_rated_track_line(artist, title, genres_json))
+        return liked, disliked
+
+    async def newest_recommendation(
+        self, session_id: str, source: str, source_id: str
+    ) -> Recommendation | None:
+        """The session's most recent recommendation of that catalog track."""
+        result = await self.db.execute(
+            select(Recommendation)
+            .where(
+                Recommendation.session_id == session_id,
+                Recommendation.source == source,
+                Recommendation.source_id == source_id,
+            )
+            .order_by(Recommendation.created_at.desc(), Recommendation.id.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
 
     async def record_feedback(
         self,
@@ -296,30 +418,35 @@ class MemoryService:
         sentiment: str,
         comment: str | None = None,
     ) -> Feedback:
-        """Upsert on (recommendation_id, session_id): resubmission updates, but
-        a negative verdict is immutable. Unwired — no endpoint calls this."""
+        """Upsert the verdict on (recommendation_id, session_id): a resubmission
+        replaces the stored sentiment and comment in either direction."""
         if sentiment not in SENTIMENTS:
             raise ValueError(f"sentiment must be one of {sorted(SENTIMENTS)}, got {sentiment!r}")
+        statement = sqlite_insert(Feedback).values(
+            session_id=session_id,
+            recommendation_id=recommendation_id,
+            sentiment=sentiment,
+            comment=comment,
+        )
+        await self.db.execute(
+            statement.on_conflict_do_update(
+                index_elements=[Feedback.recommendation_id, Feedback.session_id],
+                set_={
+                    "sentiment": statement.excluded.sentiment,
+                    "comment": statement.excluded.comment,
+                    # The timestamp tracks the verdict that stands, not the first.
+                    "created_at": _utcnow(),
+                },
+            )
+        )
+        # populate_existing: the upsert runs below the ORM, so a row already
+        # loaded in this session would otherwise read back its pre-upsert state.
         result = await self.db.execute(
-            select(Feedback).where(
+            select(Feedback)
+            .where(
                 Feedback.recommendation_id == recommendation_id,
                 Feedback.session_id == session_id,
             )
+            .execution_options(populate_existing=True)
         )
-        feedback = result.scalar_one_or_none()
-        if feedback is None:
-            feedback = Feedback(
-                session_id=session_id,
-                recommendation_id=recommendation_id,
-                sentiment=sentiment,
-                comment=comment,
-            )
-            self.db.add(feedback)
-        else:
-            if feedback.sentiment == "negative" and sentiment == "positive":
-                await self.db.flush()
-                return feedback
-            feedback.sentiment = sentiment
-            feedback.comment = comment
-        await self.db.flush()
-        return feedback
+        return result.scalar_one()

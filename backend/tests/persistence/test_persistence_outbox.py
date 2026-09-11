@@ -176,6 +176,48 @@ async def test_retry_exhaustion_fails_the_job(session_factory):
     assert calls == 2
 
 
+async def test_last_job_unsettled_true_when_newest_job_failed(session_factory):
+    """A newest job that reached a terminal failure still counts as unsettled:
+    its writes never landed, so a reader must keep withholding the pool."""
+
+    async def fail(_session, _job):
+        raise PermanentPersistenceError("bad payload")
+
+    outbox = PersistenceOutbox(
+        session_factory, fail, lambda _job: asyncio.sleep(0), settings=_settings()
+    )
+    await _enqueue(outbox, session_factory, "request-1", "session-1")
+
+    job = await outbox.process_next()
+
+    assert job is not None and job.state == "failed"
+    assert await outbox.last_job_unsettled("session-1") is True
+
+
+async def test_last_job_unsettled_false_when_newest_job_succeeded_despite_older_failure(
+    session_factory,
+):
+    """An older failed job for the session no longer withholds the pool once a
+    newer job for the same session has succeeded."""
+
+    async def persist(_session, job):
+        if job.request_id == "request-1":
+            raise PermanentPersistenceError("bad payload")
+
+    outbox = PersistenceOutbox(
+        session_factory, persist, lambda _job: asyncio.sleep(0), settings=_settings()
+    )
+    await _enqueue(outbox, session_factory, "request-1", "session-1")
+    first = await outbox.process_next()
+    assert first is not None and first.state == "failed"
+
+    await _enqueue(outbox, session_factory, "request-2", "session-1")
+    second = await outbox.process_next()
+    assert second is not None and second.state == "succeeded"
+
+    assert await outbox.last_job_unsettled("session-1") is False
+
+
 async def test_shutdown_is_bounded_and_retains_failed_jobs(session_factory):
     """The shutdown deadline fails what is left, and each failed job still gets
     its telemetry row."""

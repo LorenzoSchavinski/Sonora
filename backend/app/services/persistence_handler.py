@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import json
-import logging
 import math
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
-from sqlalchemy import select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,18 +15,13 @@ from app.models.enrichment_cache import (
     EnrichmentCache,
 )
 from app.models.persistence_job import PersistenceJob
-from app.models.profile import UserProfile
 from app.services.memory_service import MemoryService
 from app.services.persistence_outbox import MalformedPayloadError
-from app.services.profile_service import ProfileConflictError
 from app.services.request_telemetry import validate_durable_telemetry_payload
-
-logger = logging.getLogger(__name__)
 
 _V2_KINDS = frozenset(
     {"assistant_response", "assistant_recommendation_response", "user_message_only"}
 )
-_PROFILE_FIELDS = frozenset({"profile_text", "display_text", "taste_features"})
 _CACHE_RECORD_FIELDS = frozenset(
     {"genres", "tags", "country", "release_year", "instruments", "bpm"}
 )
@@ -89,32 +82,6 @@ def _recommendations(value: Any) -> list[dict[str, Any]]:
                 _string(raw[field], f"recommendations[{index}].{field}")
         normalized.append(dict(raw))
     return normalized
-
-
-def _profile_update(value: Any) -> dict[str, Any]:
-    if not isinstance(value, Mapping) or set(value) != {"expected_version", "values"}:
-        raise MalformedPayloadError("persistence profile_update has an invalid shape")
-    expected = value["expected_version"]
-    if isinstance(expected, bool) or not isinstance(expected, int) or expected < 1:
-        raise MalformedPayloadError("persistence profile_update expected_version is invalid")
-    values = value["values"]
-    if not isinstance(values, Mapping) or not values or not set(values) <= _PROFILE_FIELDS:
-        raise MalformedPayloadError("persistence profile_update values are invalid")
-    normalized: dict[str, str] = {}
-    for name, raw in values.items():
-        normalized[name] = _string(raw, f"profile_update.values.{name}")
-    if "taste_features" in normalized:
-        try:
-            decoded = json.loads(normalized["taste_features"])
-        except ValueError as exc:
-            raise MalformedPayloadError(
-                "persistence profile_update taste_features is invalid"
-            ) from exc
-        if not isinstance(decoded, dict):
-            raise MalformedPayloadError(
-                "persistence profile_update taste_features is not an object"
-            )
-    return {"expected_version": expected, "values": normalized}
 
 
 def _cache_payload(value: Any, index: int) -> dict[str, Any]:
@@ -204,7 +171,7 @@ def _v2_payload(job: PersistenceJob) -> dict[str, Any]:
         "evidence",
         "telemetry",
     }
-    optional = {"user_message", "profile_update", "assistant_message"}
+    optional = {"user_message", "assistant_message"}
     if set(payload) - required - optional or not required <= set(payload):
         raise MalformedPayloadError("persistence payload v2 has invalid fields")
     if type(payload["schema_version"]) is not int or payload["schema_version"] != 2:
@@ -217,16 +184,13 @@ def _v2_payload(job: PersistenceJob) -> dict[str, Any]:
     _string(payload["emission_id"], "emission_id", allow_empty=False)
 
     user_message = _message(payload["user_message"], "user_message") if "user_message" in payload else None
-    profile_update = (
-        _profile_update(payload["profile_update"]) if "profile_update" in payload else None
-    )
     assistant = (
         _message(payload["assistant_message"], "assistant_message")
         if "assistant_message" in payload
         else None
     )
     if kind == "user_message_only":
-        if user_message is None or assistant is not None or profile_update is not None:
+        if user_message is None or assistant is not None:
             raise MalformedPayloadError("user_message_only payload is incomplete")
         if payload["recommendations"]:
             raise MalformedPayloadError("user_message_only payload has recommendations")
@@ -251,7 +215,6 @@ def _v2_payload(job: PersistenceJob) -> dict[str, Any]:
     _clone_json(payload, "payload")
     return {
         "user_message": user_message,
-        "profile_update": profile_update,
         "assistant_message": assistant,
         "recommendations": recommendations,
         "enrichment_cache": cache,
@@ -264,23 +227,6 @@ def _validated_payload(job: PersistenceJob) -> dict[str, Any]:
     raise MalformedPayloadError(
         f"unsupported persistence payload schema {job.payload_schema_version}"
     )
-
-
-async def _apply_profile_update(
-    db: AsyncSession, session_id: str, profile_update: Mapping[str, Any]
-) -> None:
-    expected = profile_update["expected_version"]
-    values = dict(profile_update["values"])
-    result = await db.execute(
-        update(UserProfile)
-        .where(
-            UserProfile.session_id == session_id,
-            UserProfile.profile_version == expected,
-        )
-        .values(**values, profile_version=expected + 1)
-    )
-    if result.rowcount != 1:
-        raise ProfileConflictError(f"profile {session_id!r} changed during update")
 
 
 async def _upsert_cache(db: AsyncSession, entries: list[Mapping[str, Any]]) -> None:
@@ -308,36 +254,12 @@ async def _upsert_cache(db: AsyncSession, entries: list[Mapping[str, Any]]) -> N
         )
 
 
-async def _apply_profile_update_or_skip(
-    db: AsyncSession, job: PersistenceJob, profile_update: Mapping[str, Any]
-) -> None:
-    """Apply the profile update, or skip it on a version conflict: the user
-    already saw the reply, so the conversation still has to land."""
-    try:
-        await _apply_profile_update(db, job.session_id, profile_update)
-    except ProfileConflictError:
-        current_version = await db.scalar(
-            select(UserProfile.profile_version).where(
-                UserProfile.session_id == job.session_id
-            )
-        )
-        logger.warning(
-            "request %s: profile %r skipped, expected version %s but found %s",
-            job.request_id,
-            job.session_id,
-            profile_update["expected_version"],
-            current_version,
-        )
-
-
 async def persist_response_job(db: AsyncSession, job: PersistenceJob) -> None:
     """Validate and apply a response job without committing it."""
     values = _validated_payload(job)
     memory = MemoryService(db)
     if values["user_message"] is not None:
         await memory.save_user_message(job.session_id, values["user_message"]["content"])
-    if values["profile_update"] is not None:
-        await _apply_profile_update_or_skip(db, job, values["profile_update"])
     if values["assistant_message"] is not None:
         await memory.save_assistant_message(
             job.session_id,

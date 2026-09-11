@@ -1,26 +1,38 @@
-"""The recommend route's exception boundary: a database failure is the
-service's problem (503), not a client error like the blanket handler answers.
+"""The recommend route's exception boundary, the profile-proposal turn, and the
+chat verdicts that ride along any planned action.
 """
 import asyncio
 import json
 import logging
 from contextlib import nullcontext
+from datetime import timedelta
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from app.api import recommendations
-from app.api.recommendations import _DATABASE_FAILURE
+from app.api.recommendations import _DATABASE_FAILURE, PROFILE_PROPOSAL_EN
+from app.catalog.text_normalize import track_key
+from app.models.feedback import Feedback
+from app.models.persistence_job import PersistenceJob
 from app.models.profile import UserProfile
+from app.models.recommendation import Recommendation
+from app.services import profile_service
+from app.services.memory_service import MemoryService
+from app.services.persistence_outbox import utc_now
+from app.services.planner import PlanDecision, TrackFeedback
+from app.services.profile_service import ProfileUpdate
+from app.services.proposal_service import ProposalService
 from app.services.request_telemetry import RequestRecord
 
 
-class _Decision:
-    action = "recommend"
-    followup_question = None
-    feedback_summary = None
-    fallback_reason = None
+class _RewriteLLM:
+    """Profile-role stand-in serving the rewrite the trigger asks for."""
+
+    async def generate_json(self, messages, temperature, max_tokens=None) -> dict:
+        return {"profile_text": "now leans jazz", "display_text": "jazz"}
 
 
 def _returns(value):
@@ -28,6 +40,79 @@ def _returns(value):
         return value
 
     return call
+
+
+def _plans(monkeypatch, decision: PlanDecision) -> dict:
+    """Script the planner and capture the recommendation labels it was handed."""
+    captured = {}
+
+    async def plan(_session_id, _message, _db, record=None, recent_recommendations=()):
+        captured["recent_recommendations"] = recent_recommendations
+        return decision
+
+    monkeypatch.setattr(recommendations.planner, "plan", plan)
+    return captured
+
+
+def _says(monkeypatch, text: str) -> None:
+    async def respond(_message, _history, _record=None):
+        return text
+
+    monkeypatch.setattr(recommendations.responder, "respond_chitchat", respond)
+
+
+async def _profile(db, session_id: str) -> None:
+    db.add(UserProfile(session_id=session_id, profile_text="likes rock", display_text="rock"))
+    await db.flush()
+
+
+async def _seed(db, session_id: str, source_id: str, title: str) -> Recommendation:
+    """One already-delivered recommendation a chat verdict can name."""
+    artist_key, title_key = track_key("Rec Artist", title)
+    recommendation = Recommendation(
+        session_id=session_id,
+        source="deezer",
+        source_id=source_id,
+        title=title,
+        artist="Rec Artist",
+        title_key=title_key,
+        artist_key=artist_key,
+        external_url="https://example.com/t",
+    )
+    db.add(recommendation)
+    await db.flush()
+    return recommendation
+
+
+async def _queue_job(db, session_id: str) -> None:
+    """A reply enqueued but not drained. Committed so the outbox's own session
+    sees it, and dated ahead so the fixture's worker cannot claim it."""
+    db.add(
+        PersistenceJob(
+            request_id=f"pending-{session_id}",
+            session_id=session_id,
+            payload={},
+            next_attempt_at=utc_now() + timedelta(hours=1),
+        )
+    )
+    await db.commit()
+
+
+async def _verdicts(db, session_id: str) -> list[tuple[int, str]]:
+    result = await db.execute(
+        select(Feedback.recommendation_id, Feedback.sentiment)
+        .where(Feedback.session_id == session_id)
+        .order_by(Feedback.id)
+    )
+    return list(result.all())
+
+
+async def _chat(db, session_id: str, message: str) -> dict:
+    return await recommendations.recommend(
+        recommendations.RecommendationsRequest(message=message),
+        session_id=session_id,
+        db=db,
+    )
 
 
 async def _post(db) -> HTTPException:
@@ -86,7 +171,7 @@ async def test_enqueue_failure_returns_computed_reply_and_logs(
         "get_profile",
         _returns(UserProfile(session_id="session", profile_text="likes rock")),
     )
-    monkeypatch.setattr(recommendations.planner, "plan", _returns(_Decision()))
+    monkeypatch.setattr(recommendations.planner, "plan", _returns(PlanDecision()))
     monkeypatch.setattr(recommendations, "build_constraints", _returns(object()))
 
     class _UnavailableOutbox:
@@ -114,7 +199,7 @@ async def test_enqueue_failure_returns_computed_reply_and_logs(
             db=db,
         )
 
-    assert result == recommendations._envelope("reply")
+    assert result == recommendations._envelope("reply") | {"profile_rewritten": False}
     assert "durable persistence enqueue failed" not in json.dumps(result)
     assert record.persistence_state == "enqueue_failed"
     assert record.response_delivery == {
@@ -143,9 +228,9 @@ async def test_normal_recommendation_returns_after_enqueue_before_worker_persist
     db.add(UserProfile(session_id="durable-response", profile_text="likes rock"))
     await db.commit()
 
-    async def plan(_session_id, _message, _db, record=None):
+    async def plan(_session_id, _message, _db, record=None, recent_recommendations=()):
         record.planner_action = "recommend"
-        return _Decision()
+        return PlanDecision()
 
     async def generate(message, _limit, session_id, session, **kwargs):
         record = kwargs["record"]
@@ -204,3 +289,288 @@ async def test_normal_recommendation_returns_after_enqueue_before_worker_persist
     finally:
         release_worker.set()
         await outbox.drain(timeout=0.5)
+
+
+async def _stored_profile(session_factory, session_id: str) -> UserProfile:
+    async with session_factory() as session:
+        return await session.scalar(
+            select(UserProfile).where(UserProfile.session_id == session_id)
+        )
+
+
+async def test_update_profile_holds_a_proposal_and_leaves_the_profile(
+    db, session_factory, monkeypatch
+):
+    db.add(UserProfile(session_id="proposal-turn", profile_text="likes rock", display_text="rock"))
+    await db.commit()
+    monkeypatch.setattr(
+        recommendations.planner,
+        "plan",
+        _returns(PlanDecision(action="update_profile", feedback_summary="now into jazz")),
+    )
+    monkeypatch.setattr(
+        recommendations.profile_service,
+        "update_from_feedback",
+        _returns(
+            ProfileUpdate(
+                expected_version=1,
+                values=(("profile_text", "now likes jazz"), ("display_text", "jazz")),
+            )
+        ),
+    )
+
+    result = await recommendations.recommend(
+        recommendations.RecommendationsRequest(message="I'm into jazz now"),
+        session_id="proposal-turn",
+        db=db,
+    )
+
+    pending = await ProposalService(db).pending("proposal-turn")
+    assert pending is not None
+    assert result["items"] == []
+    assert result["proposal"] == {"id": pending.id, "summary": pending.summary}
+    assert result["summary"] == PROFILE_PROPOSAL_EN.format(summary=pending.summary)
+    # The display_text diff, not the planner's summary, is what the user confirms.
+    assert '+ "jazz"' in pending.summary and '- "rock"' in pending.summary
+    assert json.loads(pending.values) == {"profile_text": "now likes jazz", "display_text": "jazz"}
+    stored = await _stored_profile(session_factory, "proposal-turn")
+    assert (stored.profile_text, stored.display_text, stored.profile_version) == (
+        "likes rock", "rock", 1
+    )
+
+
+async def test_a_rewrite_that_leaves_display_text_alone_falls_back_to_the_planner(
+    db, monkeypatch
+):
+    """An empty display_text diff says nothing to confirm."""
+    db.add(UserProfile(session_id="same-display", profile_text="likes rock", display_text="rock"))
+    await db.commit()
+    monkeypatch.setattr(
+        recommendations.planner,
+        "plan",
+        _returns(PlanDecision(action="update_profile", feedback_summary="now into jazz")),
+    )
+    monkeypatch.setattr(
+        recommendations.profile_service,
+        "update_from_feedback",
+        _returns(
+            ProfileUpdate(
+                expected_version=1,
+                values=(("profile_text", "now likes jazz"), ("display_text", "rock")),
+            )
+        ),
+    )
+
+    result = await recommendations.recommend(
+        recommendations.RecommendationsRequest(message="I'm into jazz now"),
+        session_id="same-display",
+        db=db,
+    )
+
+    assert result["proposal"]["summary"] == "now into jazz"
+
+
+async def test_a_pending_proposal_blocks_the_turn_before_the_planner(db, monkeypatch):
+    db.add(UserProfile(session_id="blocked-turn", profile_text="likes rock"))
+    await db.flush()
+    pending = await ProposalService(db).propose(
+        "blocked-turn",
+        ProfileUpdate(expected_version=1, values=(("profile_text", "now likes jazz"),)),
+        kind="chat",
+        summary="jazz instead of rock",
+    )
+    await db.commit()
+    planner_calls = []
+
+    async def plan(*args, **kwargs):
+        planner_calls.append(args)
+        return PlanDecision()
+
+    monkeypatch.setattr(recommendations.planner, "plan", plan)
+
+    with pytest.raises(HTTPException) as raised:
+        await recommendations.recommend(
+            recommendations.RecommendationsRequest(message="something new"),
+            session_id="blocked-turn",
+            db=db,
+        )
+
+    assert raised.value.status_code == 409
+    assert raised.value.detail == {
+        "pending_proposal": {"id": pending.id, "summary": "jazz instead of rock"}
+    }
+    assert planner_calls == []
+
+
+# -- chat verdicts ---------------------------------------------------------
+
+
+async def test_the_planner_is_handed_the_sessions_recent_recommendations(db, monkeypatch):
+    await _profile(db, "labelled")
+    await _seed(db, "labelled", "d1", "First Song")
+    await _seed(db, "labelled", "d2", "Second Song")
+    captured = _plans(monkeypatch, PlanDecision(action="chitchat"))
+    _says(monkeypatch, "hey")
+
+    await _chat(db, "labelled", "hello")
+
+    labels = captured["recent_recommendations"]
+    # The block reads oldest first, in the display spelling a verdict names back.
+    assert len(labels) == 2
+    assert "First Song" in labels[0] and "Second Song" in labels[1]
+    assert all("Rec Artist" in label for label in labels)
+
+
+async def test_a_session_with_no_recommendations_hands_the_planner_nothing(db, monkeypatch):
+    await _profile(db, "unlabelled")
+    captured = _plans(monkeypatch, PlanDecision(action="chitchat"))
+    _says(monkeypatch, "hey")
+
+    await _chat(db, "unlabelled", "hello")
+
+    assert captured["recent_recommendations"] == []
+
+
+async def test_a_reply_still_in_the_outbox_withholds_the_pool_and_its_verdicts(db, monkeypatch):
+    """An undrained reply leaves the pool one reply behind, so every ordinal
+    would point at the wrong track: the block is withheld and nothing is rated."""
+    await _profile(db, "verdict-lagging")
+    await _seed(db, "verdict-lagging", "d1", "Loved Song")
+    await _queue_job(db, "verdict-lagging")
+    captured = _plans(
+        monkeypatch,
+        PlanDecision(
+            action="chitchat",
+            track_feedback=(
+                TrackFeedback(artist="Rec Artist", title="Loved Song", sentiment="positive"),
+            ),
+        ),
+    )
+    _says(monkeypatch, "noted")
+
+    await _chat(db, "verdict-lagging", "loved that one")
+
+    assert captured["recent_recommendations"] == []
+    assert await _verdicts(db, "verdict-lagging") == []
+
+
+async def test_an_outbox_check_failure_withholds_the_pool_but_still_answers(
+    db, monkeypatch, caplog
+):
+    """The outbox lookup itself can fail (unconfigured, or a query error); that
+    must never cost the reply, only the pool it would have handed the planner."""
+    await _profile(db, "outbox-down")
+    captured = _plans(monkeypatch, PlanDecision(action="chitchat"))
+    _says(monkeypatch, "hey")
+
+    def _unavailable(_db):
+        raise recommendations.PersistenceEnqueueError("persistence outbox is not configured")
+
+    monkeypatch.setattr(recommendations, "get_bound_outbox", _unavailable)
+
+    with caplog.at_level(logging.WARNING):
+        result = await _chat(db, "outbox-down", "hello")
+
+    assert captured["recent_recommendations"] == []
+    assert result == recommendations._envelope("hey") | {"profile_rewritten": False}
+
+
+async def test_a_verdict_on_a_chitchat_turn_is_recorded_and_the_reply_stands(db, monkeypatch):
+    await _profile(db, "verdict-chitchat")
+    recommendation = await _seed(db, "verdict-chitchat", "d1", "Loved Song")
+    _plans(
+        monkeypatch,
+        PlanDecision(
+            action="chitchat",
+            track_feedback=(
+                TrackFeedback(artist="Rec Artist", title="Loved Song", sentiment="positive"),
+            ),
+        ),
+    )
+    _says(monkeypatch, "glad you liked it")
+
+    result = await _chat(db, "verdict-chitchat", "loved that one")
+
+    assert await _verdicts(db, "verdict-chitchat") == [(recommendation.id, "positive")]
+    # The envelope is the chitchat reply plus the rewrite block, nothing else.
+    assert result == recommendations._envelope("glad you liked it") | {
+        "profile_rewritten": False
+    }
+
+
+async def test_a_verdict_on_a_recommend_turn_is_recorded_and_the_picks_stand(db, monkeypatch):
+    await _profile(db, "verdict-recommend")
+    recommendation = await _seed(db, "verdict-recommend", "d1", "Hated Song")
+    _plans(
+        monkeypatch,
+        PlanDecision(
+            track_feedback=(
+                TrackFeedback(artist="Rec Artist", title="Hated Song", sentiment="negative"),
+            ),
+        ),
+    )
+    monkeypatch.setattr(recommendations, "build_constraints", _returns(object()))
+    monkeypatch.setattr(
+        recommendations.recommendation_service,
+        "generate_recommendations",
+        _returns(
+            {
+                "items": [{"artist": "Björk", "title": "Jóga"}],
+                "summary": "here you go",
+                "source_counts": {},
+            }
+        ),
+    )
+
+    result = await _chat(db, "verdict-recommend", "not that one, give me another")
+
+    assert await _verdicts(db, "verdict-recommend") == [(recommendation.id, "negative")]
+    assert result["items"] == [{"artist": "Björk", "title": "Jóga"}]
+    assert result["profile_rewritten"] is False
+
+
+async def test_a_verdict_naming_an_unknown_track_records_nothing(db, monkeypatch):
+    await _profile(db, "verdict-unknown")
+    await _seed(db, "verdict-unknown", "d1", "Known Song")
+    _plans(
+        monkeypatch,
+        PlanDecision(
+            action="chitchat",
+            track_feedback=(
+                TrackFeedback(artist="Someone Else", title="Never Sent", sentiment="positive"),
+            ),
+        ),
+    )
+    _says(monkeypatch, "tell me more")
+
+    result = await _chat(db, "verdict-unknown", "loved the last one")
+
+    assert await _verdicts(db, "verdict-unknown") == []
+    assert result == recommendations._envelope("tell me more") | {"profile_rewritten": False}
+
+
+async def test_the_chat_verdict_that_fills_the_window_rewrites_the_profile(db, monkeypatch):
+    """The 30th verdict, spoken in chat, trips the rewrite in the same response."""
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: _RewriteLLM())
+    await _profile(db, "verdict-window")
+    memory = MemoryService(db)
+    for i in range(29):
+        prior = await _seed(db, "verdict-window", f"prior-{i}", f"Prior {i}")
+        await memory.record_feedback("verdict-window", prior.id, "positive")
+    await _seed(db, "verdict-window", "d30", "Thirtieth Song")
+    _plans(
+        monkeypatch,
+        PlanDecision(
+            action="chitchat",
+            track_feedback=(
+                TrackFeedback(artist="Rec Artist", title="Thirtieth Song", sentiment="positive"),
+            ),
+        ),
+    )
+    _says(monkeypatch, "noted")
+
+    result = await _chat(db, "verdict-window", "loved that one")
+
+    assert result["profile_rewritten"] is True
+    assert result["display_text"] == "jazz"
+    assert result["profile_version"] == 2
