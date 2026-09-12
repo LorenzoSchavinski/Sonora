@@ -208,7 +208,7 @@ async def _run_prompt(
             return
 
         if decision.action == "ask_followup":
-            print(f"  -> {decision.followup_question or planner.FALLBACK_FOLLOWUP_EN}")
+            print(f"  -> {decision.followup_question}")
             return
 
         if decision.action == "update_profile":

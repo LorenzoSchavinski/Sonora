@@ -114,6 +114,7 @@ async def test_partial_profile_update_preserves_existing_fields(db):
         db,
         SESSION,
         {"profile_text": "now likes jazz", "display_text": ""},
+        language="en",
     )
 
     assert profile.profile_text == "now likes jazz"
@@ -121,6 +122,65 @@ async def test_partial_profile_update_preserves_existing_fields(db):
     assert profile.taste_features == '{"genres": ["rock"]}'
     assert profile.preferred_catalog == "spotify"
     assert profile.profile_version == 5
+
+
+async def test_generating_a_profile_stores_and_returns_its_language(db, monkeypatch):
+    """The generation request names the language; it lands on the row and
+    the response carries it back."""
+    llm = _ScriptedLLM([_rewrite()])
+    monkeypatch.setattr(profile_api, "get_llm_for_role", lambda _role: llm)
+
+    result = await profile_api.generate_from_text(
+        profile_api.TextProfileRequest(description="curto rock", language="pt-BR"),
+        session_id=SESSION,
+        db=db,
+    )
+
+    assert result["language"] == "pt-BR"
+    assert "display_text is written in Brazilian Portuguese" in llm.prompts[0][0].content
+    profile = await profile_service.get_profile(db, SESSION)
+    assert profile.language == "pt-BR"
+
+
+async def test_a_language_only_edit_is_a_plain_column_write(db, monkeypatch):
+    """Switching the language says nothing about taste: no profile call, no
+    addition, and the response carries the new value."""
+    llm = _ScriptedLLM([])
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
+    db.add(UserProfile(session_id=SESSION, profile_text="likes rock", display_text="rock"))
+    await db.commit()
+
+    result = await profile_api.edit_profile(
+        profile_api.EditProfileRequest(language="pt-BR"),
+        session_id=SESSION,
+        db=db,
+    )
+
+    assert result["edit_status"] == "updated"
+    assert result["language"] == "pt-BR"
+    assert result["profile_version"] == 2
+    assert llm.calls == 0
+    assert await _proposal_count(db) == 0
+    profile = await profile_service.get_profile(db, SESSION)
+    assert profile.language == "pt-BR"
+
+
+async def test_an_edit_regenerates_the_summary_in_the_language_it_switches_to(
+    db, monkeypatch
+):
+    llm = _ScriptedLLM([_rewrite()])
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
+    db.add(UserProfile(session_id=SESSION, profile_text="likes rock", display_text="rock"))
+    await db.commit()
+
+    result = await profile_api.edit_profile(
+        profile_api.EditProfileRequest(display_text="now jazz only", language="pt-BR"),
+        session_id=SESSION,
+        db=db,
+    )
+
+    assert result["language"] == "pt-BR"
+    assert "display_text is written in Brazilian Portuguese" in llm.prompts[0][0].content
 
 
 async def test_profile_edit_applies_the_rewrite_and_bumps_the_version(
@@ -192,6 +252,30 @@ async def test_a_catalog_only_edit_records_no_addition(db):
     assert result["preferred_catalog"] == "deezer"
     assert result["profile_rewritten"] is False
     assert await _proposal_count(db) == 0
+
+
+async def test_a_disabled_catalog_is_refused_before_any_write(db, monkeypatch):
+    """A catalog outside CATALOG_PROVIDERS is never searched, so preferring it
+    would relink nothing; the edit is refused whole."""
+    monkeypatch.setattr(profile_api, "enabled_providers", lambda: ["deezer", "itunes"])
+    db.add(
+        UserProfile(
+            session_id=SESSION, profile_text="likes rock", preferred_catalog="deezer"
+        )
+    )
+    await db.commit()
+
+    with pytest.raises(HTTPException) as raised:
+        await profile_api.edit_profile(
+            profile_api.EditProfileRequest(preferred_catalog="spotify"),
+            session_id=SESSION,
+            db=db,
+        )
+
+    assert raised.value.status_code == 422
+    assert raised.value.detail["code"] == "catalog_disabled"
+    profile = await profile_service.get_profile(db, SESSION)
+    assert (profile.preferred_catalog, profile.profile_version) == ("deezer", 1)
 
 
 async def test_an_unchanged_edit_with_a_catalog_flip_records_no_addition(db):

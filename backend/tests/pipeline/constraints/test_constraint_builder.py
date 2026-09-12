@@ -26,6 +26,7 @@ from app.services.constraints.model import (
     ResolvedSong,
 )
 from app.services.memory_service import MemoryService
+from app.services import reply_text
 from app.services.planner import PlanDecision, PlanFlags, ScopedValues
 from app.services.request_telemetry import RequestRecord
 
@@ -151,7 +152,21 @@ async def test_canonical_artist_conflict_overrides(catalog, memory):
     )
     assert isinstance(out, ConflictOverride)
     assert out.reason == "artist_conflict"
-    assert out.followup_question == builder.CONFLICT_ARTIST_EN.format(artist="Beatles")
+    assert out.followup_question == reply_text.text("conflict_artist", "en").format(
+        artist="Beatles"
+    )
+
+
+async def test_an_artist_conflict_asks_in_the_profiles_language(catalog, memory):
+    catalog.artists["beatles"] = _artist_row("The Beatles", 1)
+    out = await build_constraints(
+        _decision(more_by_artist="Beatles", exclude_artists=["Beatles"]),
+        SESSION, memory, language="pt-BR",
+    )
+    assert isinstance(out, ConflictOverride)
+    assert out.followup_question == reply_text.text("conflict_artist", "pt-BR").format(
+        artist="Beatles"
+    )
 
 
 async def test_cross_script_artist_conflict_overrides(catalog, memory):
@@ -177,7 +192,9 @@ async def test_fuzzy_genre_conflict_overrides(catalog, memory):
     )
     assert isinstance(out, ConflictOverride)
     assert out.reason == "genre_conflict"
-    assert out.followup_question == builder.CONFLICT_GENRE_EN.format(genre="metalcore")
+    assert out.followup_question == reply_text.text("conflict_genre", "en").format(
+        genre="metalcore"
+    )
 
 
 async def test_no_conflict_composes_a_constraint_set(catalog, memory):
@@ -795,7 +812,7 @@ async def test_conflicting_plan_returns_ask_followup_envelope(
     result = await recommendations.recommend(payload, session_id=SESSION, db=db)
     await outbox.drain(timeout=0.5)
 
-    question = builder.CONFLICT_ARTIST_EN.format(artist="Beatles")
+    question = reply_text.text("conflict_artist", "en").format(artist="Beatles")
     assert result == {
         "items": [], "summary": question, "source_counts": {}, "profile_rewritten": False
     }
@@ -819,7 +836,8 @@ async def test_constraints_reach_the_generator(db, catalog, monkeypatch):
 
     async def fake_generate(
         message, limit, session_id, _db,
-        plan=None, constraints=None, record=None,
+        plan=None, constraints=None, record=None, preferred_catalog=None,
+        language=None,
     ):
         captured["plan"] = plan
         captured["constraints"] = constraints

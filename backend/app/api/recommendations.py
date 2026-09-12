@@ -27,6 +27,7 @@ from app.services.profile_rewrite import (
 from app.services.profile_service import ProfileConflictError
 from app.services.proposal_history import diff_lines
 from app.services.proposal_service import ProposalService, proposal_fields
+from app.services.reply_text import text
 from app.services.request_telemetry import RequestRecord, persisting
 from app.services.persistence_outbox import (
     PersistenceEnqueueError,
@@ -44,17 +45,6 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/recommendations", tags=["recommendations"])
 
-# Fixed reply templates for non-recommend actions. Deterministic fallbacks are
-# English; generated replies mirror the user's language.
-PROFILE_PROPOSAL_EN = (
-    "Here's the profile change I'd make:\n{summary}\n"
-    "Accept it to apply, or reject it to keep your profile as it is."
-)
-PROFILE_APOLOGY_EN = (
-    "I couldn't update your profile right now. Could you try again in a moment?"
-)
-PROFILE_NOTHING_NEW_EN = "Nothing new to remember there; your profile already covers it."
-CHITCHAT_FALLBACK_EN = "Hi! Tell me what you'd like to listen to and I'll recommend something."
 _PROVIDER_FAILURE = "Recommendation provider unavailable. Try again in a moment."
 _DATABASE_FAILURE = "Service temporarily unavailable. Try again in a moment."
 _INTERNAL_FAILURE = "Internal server error."
@@ -119,7 +109,7 @@ async def _reply(
     memory: MemoryService,
     db: AsyncSession,
     session_id: str,
-    text: str,
+    summary: str,
     record: RequestRecord,
     *,
     user_message: str | None = None,
@@ -144,7 +134,7 @@ async def _reply(
                         if user_message is not None
                         else {}
                     ),
-                    "assistant_message": {"content": text},
+                    "assistant_message": {"content": summary},
                     "recommendations": [],
                 },
                 outbox=outbox,
@@ -158,7 +148,7 @@ async def _reply(
             "(request_id=%s)",
             record.request_id,
         )
-    return _envelope(text)
+    return _envelope(summary)
 
 
 async def _chitchat_text(
@@ -166,6 +156,7 @@ async def _chitchat_text(
     memory: MemoryService,
     session_id: str,
     record: RequestRecord,
+    language: str,
 ) -> str:
     """Responder in chitchat mode.
 
@@ -181,13 +172,13 @@ async def _chitchat_text(
         # everywhere else it is recorded, history reads excluded.
         with record.stage("responder"):
             return await responder.respond_chitchat(
-                message, [(m.role, m.content) for m in recent], record
+                message, [(m.role, m.content) for m in recent], record, language=language
             )
     except ResponderFailure as exc:
         logger.warning("chitchat responder failed: %s", exc)
         # The listener gets a fixed greeting instead of a written reply.
         record.degraded = True
-        return CHITCHAT_FALLBACK_EN
+        return text("chitchat_fallback", language)
 
 
 async def _enqueue_failed_user_message(
@@ -279,7 +270,10 @@ async def recommend(
         # Emitted in the `finally`, not at any single exit: every planner action
         # owes exactly one row.
         try:
-            return await _planned_reply(message, payload.limit, session_id, db, record)
+            return await _planned_reply(
+                message, payload.limit, session_id, db, record,
+                profile.preferred_catalog, profile.language,
+            )
         except BaseException as exc:
             # A turn that crashed or was cancelled emits a row like any other;
             # without this it would count as completed, with partial timings.
@@ -325,11 +319,15 @@ async def _recommend(
     session_id: str,
     db: AsyncSession,
     record: RequestRecord,
+    preferred_catalog: str,
+    language: str,
 ) -> dict:
     """Constraint builder, then the v2 pipeline, for a planned recommend."""
     memory = MemoryService(db)
     with record.stage("constraint_builder"):
-        constraints = await build_constraints(decision, session_id, memory, record)
+        constraints = await build_constraints(
+            decision, session_id, memory, record, language=language
+        )
     # The builder's conflict override is authoritative: same ask_followup
     # envelope and persist path, and telemetry records the answered action.
     if isinstance(constraints, ConflictOverride):
@@ -346,6 +344,7 @@ async def _recommend(
     return await recommendation_service.generate_recommendations(
         message, limit, session_id, db,
         plan=decision, constraints=constraints, record=record,
+        preferred_catalog=preferred_catalog, language=language,
     )
 
 
@@ -379,6 +378,8 @@ async def _planned_reply(
     session_id: str,
     db: AsyncSession,
     record: RequestRecord,
+    preferred_catalog: str,
+    language: str,
 ) -> dict:
     """The message-carrying route: plan, then the pipeline or a fixed reply."""
     memory = MemoryService(db)
@@ -414,11 +415,13 @@ async def _planned_reply(
     )
 
     if decision.action == "recommend":
-        reply = await _recommend(decision, message, limit, session_id, db, record)
+        reply = await _recommend(
+            decision, message, limit, session_id, db, record, preferred_catalog, language
+        )
         return reply | rewrite_fields
 
     if decision.action == "ask_followup":
-        question = decision.followup_question or planner.FALLBACK_FOLLOWUP_EN
+        question = decision.followup_question or text("fallback_followup", language)
         reply = await _reply(
             memory,
             db,
@@ -443,7 +446,7 @@ async def _planned_reply(
                 memory,
                 db,
                 session_id,
-                PROFILE_APOLOGY_EN if updated is None else PROFILE_NOTHING_NEW_EN,
+                text("profile_apology" if updated is None else "profile_nothing_new", language),
                 record,
                 user_message=message,
             )
@@ -464,7 +467,7 @@ async def _planned_reply(
             memory,
             db,
             session_id,
-            PROFILE_PROPOSAL_EN.format(summary=proposal.summary),
+            text("profile_proposal", language).format(summary=proposal.summary),
             record,
             user_message=message,
         )
@@ -479,17 +482,17 @@ async def _planned_reply(
             memory,
             db,
             session_id,
-            planner.OUTAGE_APOLOGY_EN,
+            text("outage_apology", language),
             record,
             user_message=message,
         )
         return reply | rewrite_fields
-    text = await _chitchat_text(message, memory, session_id, record)
+    chitchat = await _chitchat_text(message, memory, session_id, record, language)
     reply = await _reply(
         memory,
         db,
         session_id,
-        text,
+        chitchat,
         record,
         user_message=message,
     )

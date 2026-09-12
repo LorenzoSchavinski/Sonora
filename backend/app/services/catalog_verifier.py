@@ -255,6 +255,31 @@ def _borrow_preview(
     winner.preview_url = min(donors, key=borrow_rank).preview_url
 
 
+def _relink_preferred(
+    winner: CandidateTrack,
+    rows: Sequence[_Match],
+    fold_keys: AbstractSet[tuple[str, str]],
+    preferred: str | None,
+) -> None:
+    """Point the winner at the preferred provider's row for the SAME track; the
+    winner keeps its metadata and clip, so the preview borrow still runs after."""
+    if preferred is None or winner.source == preferred:
+        return
+    same_track = set(fold_keys) | {track_key(winner.artist, winner.title)}
+    for match in rows:
+        row = match.candidate
+        if (
+            row.source == preferred
+            and _has_value(row.external_url)
+            and _has_value(row.source_id)
+            and track_key(_candidate_artist(row), row.title) in same_track
+        ):
+            winner.external_url = row.external_url
+            winner.source = row.source
+            winner.source_id = row.source_id
+            return
+
+
 def _has_usable_url(candidate: CandidateTrack) -> bool:
     return bool(bounded_url(candidate.external_url) or bounded_url(candidate.preview_url))
 
@@ -473,6 +498,7 @@ async def verify_proposals(
     per_name_limit: int = 5,
     record: RequestRecord | None = None,
     storefront_country: str | None = None,
+    preferred: str | None = None,
 ) -> VerificationBatch:
     # Built before the fan-out: the storefront-bound iTunes adapter reports a
     # dead hint into it while the searches run.
@@ -574,7 +600,9 @@ async def verify_proposals(
         folded_keys.setdefault(key, {key}).add(resolved_key)
 
     for key in accepted_order:
-        _borrow_preview(accepted[key].candidate, folded_rows[key], folded_keys[key])
+        winner = accepted[key].candidate
+        _relink_preferred(winner, folded_rows[key], folded_keys[key], preferred)
+        _borrow_preview(winner, folded_rows[key], folded_keys[key])
 
     batch = VerificationBatch(
         candidates=[accepted[key].candidate for key in accepted_order],

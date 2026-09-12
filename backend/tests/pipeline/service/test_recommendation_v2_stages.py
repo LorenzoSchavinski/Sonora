@@ -114,7 +114,7 @@ class _V2Run:
 
         async def verify(
             _proposals, _providers, *, per_name_limit, record=None,
-            storefront_country=None,
+            storefront_country=None, preferred=None,
         ):
             self.calls.append("verify")
             return VerificationBatch(
@@ -134,7 +134,8 @@ class _V2Run:
             return kept, {"artist_block": len(candidates) - len(kept)}
 
         async def respond_v2(
-            _message, _plan, _constraints, pool, _limit, *, gate_batch, record
+            _message, _plan, _constraints, pool, _limit, *, gate_batch, record,
+            language="en",
         ):
             self.calls.append("respond")
             self.responder_saw.extend(pool)
@@ -332,7 +333,7 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
 
     async def fake_verify(
         _proposals, _provider_order, *, per_name_limit, record=None,
-        storefront_country=None,
+        storefront_country=None, preferred=None,
     ):
         return VerificationBatch(
             candidates=[], counts=VerificationCounts(search_error=1)
@@ -341,7 +342,8 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
     pools_seen: list[list] = []
 
     async def fake_respond_v2(
-        _message, _plan, _constraints, pool, _limit, *, gate_batch, record
+        _message, _plan, _constraints, pool, _limit, *, gate_batch, record,
+        language="en",
     ):
         pools_seen.append(list(pool))
         return recommendation_service._V2Response(
@@ -400,7 +402,7 @@ async def test_empty_proposer_batch_skips_verification(db, monkeypatch):
     calls: list[dict] = []
 
     async def fake_respond_no_candidates(
-        _message, facts, *, technical_failure=False, record=None
+        _message, facts, *, technical_failure=False, record=None, language="en"
     ):
         calls.append({"facts": list(facts), "technical_failure": technical_failure})
         return "não achei nada dessa vez"
@@ -457,7 +459,7 @@ async def test_storefront_hint_follows_the_focus_artist_or_defaults_to_none(
 
     async def fake_verify(
         _proposals, _provider_order, *, per_name_limit, record=None,
-        storefront_country=None,
+        storefront_country=None, preferred=None,
     ):
         storefronts.append(storefront_country)
         return VerificationBatch(
@@ -465,7 +467,8 @@ async def test_storefront_hint_follows_the_focus_artist_or_defaults_to_none(
         )
 
     async def fake_respond_v2(
-        _message, _plan, _constraints, pool, _limit, *, gate_batch, record
+        _message, _plan, _constraints, pool, _limit, *, gate_batch, record,
+        language="en",
     ):
         return recommendation_service._V2Response(
             picks=[], summary="ok", counts={"delivered": 0}

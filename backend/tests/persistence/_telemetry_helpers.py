@@ -82,7 +82,8 @@ def fake_v2_stages(monkeypatch) -> None:
         )
 
     async def verify(
-        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None
+        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None,
+        preferred=None,
     ):
         return VerificationBatch(
             candidates=verified,

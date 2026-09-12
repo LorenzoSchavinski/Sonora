@@ -6,14 +6,15 @@ The retry/backoff/fallback chain itself is `responder._call`'s contract and is
 covered row by row in `tests/pipeline/delivery/test_responder.py` and
 `tests/llm/test_llm_base.py`. This file only owns the call shape
 (`_chitchat_text` -> `respond_chitchat`) and the one degrade path unique to
-chitchat: `ResponderFailure` -> `CHITCHAT_FALLBACK_EN`.
+chitchat: `ResponderFailure` -> the fixed greeting in the profile's language.
 """
 import pytest
 
-from app.api.recommendations import CHITCHAT_FALLBACK_EN, _chitchat_text
+from app.api.recommendations import _chitchat_text
 from app.llm.base import LLMResponse
 from app.services import responder
 from app.services.memory_service import MemoryService
+from app.services.reply_text import text
 from app.services.request_telemetry import RequestRecord
 
 SESSION = "sess-chitchat"
@@ -66,28 +67,32 @@ def fallback_llm(monkeypatch):
     return install
 
 
-async def _reply(db, message: str = "oi", record: RequestRecord | None = None) -> str:
+async def _reply(
+    db, message: str = "oi", record: RequestRecord | None = None, language: str = "en"
+) -> str:
     return await _chitchat_text(
-        message, MemoryService(db), SESSION, record or RequestRecord()
+        message, MemoryService(db), SESSION, record or RequestRecord(), language
     )
 
 
 async def test_plain_text_reply_uses_the_chitchat_params_and_no_schema(primary_llm, db):
     fake = primary_llm(["  Oi! Como posso ajudar?  "])
 
-    assert await _reply(db) == "Oi! Como posso ajudar?"
+    assert await _reply(db, language="pt-BR") == "Oi! Como posso ajudar?"
 
     call = fake.calls[0]
     assert (call["temperature"], call["max_tokens"]) == (0.7, 256)
     assert call["response_format"] is None
+    assert "Write the message in Brazilian Portuguese" in call["messages"][0].content
 
 
+@pytest.mark.parametrize("language", ["en", "pt-BR"])
 async def test_greeting_only_after_retry_and_fallback_both_fail(
-    primary_llm, fallback_llm, db
+    primary_llm, fallback_llm, db, language
 ):
     primary = primary_llm([_StatusError(429), _StatusError(503)])
     fallback = fallback_llm([_StatusError(503)])
 
-    assert await _reply(db) == CHITCHAT_FALLBACK_EN
+    assert await _reply(db, language=language) == text("chitchat_fallback", language)
     assert len(primary.calls) == 2
     assert len(fallback.calls) == 1

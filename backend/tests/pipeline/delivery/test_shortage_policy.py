@@ -151,7 +151,7 @@ class _FakeResponder:
 
         async def respond(user_message, flags, grounding, pool, k_deliver,
                           *, focus_artist=None, novelty=False, profile=None,
-                          shortage=None, record=None):
+                          shortage=None, record=None, language="en"):
             self.respond_calls.append({
                 "pool": list(pool),
                 "k_deliver": k_deliver,
@@ -168,7 +168,7 @@ class _FakeResponder:
             return self.payload
 
         async def respond_no_candidates(
-            user_message, facts, *, technical_failure=False, record=None
+            user_message, facts, *, technical_failure=False, record=None, language="en"
         ):
             self.no_candidates_calls.append({
                 "facts": list(facts),
@@ -201,7 +201,7 @@ async def _run(constraints, pool, funnel, limit=5):
     # bands rather than the pool being a slice of a wider batch.
     return await recommendation_service._respond_v2(
         "recommend something", PlanDecision(), constraints, pool, limit,
-        gate_batch=pool, record=RequestRecord(funnel=funnel),
+        gate_batch=pool, record=RequestRecord(funnel=funnel), language="en",
     )
 
 
@@ -444,7 +444,8 @@ async def test_proposer_failure_reports_its_funnel_counter_and_marks_the_record(
         raise ProposerFailure("provider_error")
 
     async def verify(
-        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None
+        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None,
+        preferred=None,
     ):
         raise AssertionError("verification must not run without proposals")
 
@@ -651,7 +652,8 @@ async def test_discography_outage_is_not_an_artist_without_recordings(db, monkey
         raise MusicBrainzUnavailable("musicbrainz pool unavailable")
 
     async def verify(
-        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None
+        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None,
+        preferred=None,
     ):
         return VerificationBatch(candidates=[], counts=VerificationCounts())
 
@@ -687,7 +689,8 @@ async def test_cleaned_to_zero_reaches_the_responder_as_its_own_cause(db, monkey
         return ProposalBatch(tracks=[], raw_count=4, blocklisted=4, malformed=0)
 
     async def verify(
-        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None
+        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None,
+        preferred=None,
     ):
         return VerificationBatch(candidates=[], counts=VerificationCounts())
 
@@ -724,7 +727,8 @@ async def test_a_served_fallback_grounds_a_focus_mb_could_not(db, monkeypatch):
         )
 
     async def verify(
-        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None
+        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None,
+        preferred=None,
     ):
         return VerificationBatch(candidates=[], counts=VerificationCounts())
 
@@ -760,7 +764,8 @@ async def test_an_unreachable_fallback_is_not_an_unknown_artist(db, monkeypatch)
         )
 
     async def verify(
-        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None
+        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None,
+        preferred=None,
     ):
         return VerificationBatch(candidates=[], counts=VerificationCounts())
 
@@ -811,7 +816,7 @@ async def test_a_repair_that_delivers_nothing_reenters_the_no_candidates_path(
     # responder's pick and the backfill has nothing left to offer.
     result = await recommendation_service._respond_v2(
         "more by Björk", PlanDecision(), _constraints(focus=focus), pool, 5,
-        gate_batch=pool, record=RequestRecord(funnel=funnel),
+        gate_batch=pool, record=RequestRecord(funnel=funnel), language="en",
     )
 
     assert result.picks == []
@@ -917,7 +922,8 @@ async def test_post_rank_zero_path_routes_into_no_candidates(db, monkeypatch):
         return _proposal_batch(ProposedTrack(artist="Radiohead", title="Idioteque"))
 
     async def verify(
-        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None
+        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None,
+        preferred=None,
     ):
         return VerificationBatch(
             candidates=[_candidate("Radiohead", "Idioteque")],
