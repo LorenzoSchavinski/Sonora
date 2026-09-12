@@ -55,7 +55,7 @@ def test_fresh_database_reaches_head(tmp_path):
     upgrade_database(database_url=database_url)
 
     tables, revision = asyncio.run(_tables_and_revision(database_url))
-    assert revision == "0003"
+    assert revision == "0004"
     assert {
         "conversations",
         "messages",
@@ -77,7 +77,7 @@ def test_database_at_0002_upgrades_to_head(tmp_path, monkeypatch):
     upgrade_database(database_url=database_url)
 
     tables, revision = asyncio.run(_tables_and_revision(database_url))
-    assert revision == "0003"
+    assert revision == "0004"
     assert "profile_proposals" in tables
     # schema_readiness reads the module-level engine, so point it at this file.
     probe = create_async_engine(database_url)
@@ -85,5 +85,5 @@ def test_database_at_0002_upgrades_to_head(tmp_path, monkeypatch):
     assert asyncio.run(_readiness(probe)) == {
         "ready": True,
         "status": "ready",
-        "revision": "0003",
+        "revision": "0004",
     }

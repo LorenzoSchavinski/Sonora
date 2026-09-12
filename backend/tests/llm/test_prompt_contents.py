@@ -6,7 +6,9 @@ vocabulary's lowercase constraint.
 Assertions are on content fragments rather than whole sentences, over the real
 builder on stubbed lookups.
 """
+import json
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 import pytest
 
@@ -28,6 +30,7 @@ from app.llm.prompts.taste_vocab import (
     INSTRUMENTS_CSV,
 )
 from app.models.profile import UserProfile
+from app.models.profile_proposal import ProfileProposal
 from app.services.candidate_roles import EXPLICIT_GENRE_MATCH
 from app.services.constraints import ConstraintSet, build_constraints
 from app.services.constraints import hints, seed_resolution
@@ -414,6 +417,41 @@ async def test_proposer_prompt_content(case, db, catalog, memory):
     _assert_content(case, text, PROPOSER_INVARIANTS)
 
 
+async def test_proposer_prompt_lists_confirmed_changes_inside_the_listener_profile(
+    db, catalog, memory
+):
+    """Accepted "+ / -" lines render under the profile lists, marked as newer
+    than them and as winning on conflict; with none accepted the sub block is
+    absent rather than empty."""
+    db.add(UserProfile(session_id=SESSION, taste_features=PROFILE_FEATURES))
+    await db.flush()
+    decision = PlanDecision()
+    heading = "Recent confirmed changes (+ added, - removed)"
+
+    before = build_proposer_prompt(decision, await build_constraints(decision, SESSION, memory))
+    assert heading not in before
+
+    db.add(
+        ProfileProposal(
+            session_id=SESSION, kind="chat", status="accepted", values="{}",
+            expected_version=1, summary="+ jazz\n- rock",
+            diff=json.dumps({"added": ["jazz"], "removed": ["rock"]}),
+            resolved_at=datetime.now(timezone.utc),
+        )
+    )
+    await db.flush()
+
+    text = build_proposer_prompt(decision, await build_constraints(decision, SESSION, memory))
+    assert "not yet folded into the lists above; where they conflict, these win" in text
+    assert "    + jazz\n    - rock" in text
+    assert (
+        text.index("Listener profile")
+        < text.index('genres they listen to: "j-rock"')
+        < text.index(heading)
+        < text.index("Propose tracks that fit this taste")
+    )
+
+
 @pytest.mark.parametrize("case", _params(RESPONDER_CASES))
 async def test_responder_prompt_content(case, db, catalog, memory):
     decision, constraints = await _build(case, db, memory)
@@ -439,12 +477,33 @@ def test_profile_prompts_hold_english_regardless_of_the_users_language():
     display_text stay in English regardless — the rule is stated as a fixed
     system instruction, not inferred from the user's own message language."""
     generation = build_profile_generation_prompt("gosto de rock e j-pop")[0].content
-    feedback = build_profile_update_prompt_feedback(
-        "likes rock", {}, "agora curto jazz", "agora eu curto jazz"
-    )[0].content
+    feedback = build_profile_update_prompt_feedback("rock", "agora eu curto jazz")[0].content
 
     assert "in English" in generation
     assert "The user may write in Portuguese; the profile stays in English." in feedback
+
+
+def test_profile_feedback_prompt_asks_for_added_and_removed_lines_only():
+    """A chat proposal is a cheap call over the shown summary: no full profile,
+    no features, and an answer shaped as the lines it adds and removes."""
+    system, user = (m.content for m in build_profile_update_prompt_feedback(
+        "likes rock\nno pagode", "agora eu curto jazz"
+    ))
+
+    assert '"added"' in system and '"removed"' in system
+    assert "VERBATIM" in system
+    assert _block(user, "current_display_text") == ["likes rock", "no pagode"]
+    assert _block(user, "user_message") == ["agora eu curto jazz"]
+    assert "<current_profile>" not in user and "<current_features>" not in user
+
+
+def test_profile_feedback_prompt_asks_for_the_genres_the_message_rejects():
+    """The hard gate reads taste_features["avoid"], so a rejection has to come
+    back as a genre name, not only as a summary line."""
+    system = build_profile_update_prompt_feedback("likes rock", "odeio pagode")[0].content
+
+    assert '"avoid_genres"' in system
+    assert "canonical lowercase English genre names" in system
 
 
 # -- profile rewrite: the JSON contract and the history blocks -----------------
@@ -483,15 +542,25 @@ def test_profile_rewrite_prompt_forbids_unevidenced_nationality_labels():
 
 def test_profile_rewrite_prompt_carries_only_the_most_recent_history():
     """Older entries are dropped rather than crowding the profile out of context."""
-    changes = [f"change {i}" for i in range(20)]
+    changes = [f"+ change {i}" for i in range(20)]
     liked = [f"liked {i}" for i in range(40)]
     disliked = [f"disliked {i}" for i in range(40)]
 
     user = build_profile_rewrite_prompt("likes rock", {}, changes, liked, disliked)[1].content
 
-    assert _block(user, "accepted_changes") == [f"{n}. change {n + 9}" for n in range(1, 11)]
+    assert _block(user, "accepted_changes") == changes[-10:]
     assert _block(user, "liked_tracks") == liked[:30]
     assert _block(user, "disliked_tracks") == disliked[:30]
+
+
+def test_profile_rewrite_prompt_renders_accepted_changes_as_their_lines():
+    """A change is its "+ / -" block, verbatim and unnumbered, so the model
+    reads added and removed summary lines rather than a list of statements."""
+    user = build_profile_rewrite_prompt(
+        "likes rock", {}, ["+ jazz\n- rock", 'ADDED:\n+ "blues"'], [], []
+    )[1].content
+
+    assert _block(user, "accepted_changes") == ["+ jazz", "- rock", "ADDED:", '+ "blues"']
 
 
 # -- taste vocabulary: the lowercase constraint --------------------------------
@@ -555,6 +624,22 @@ def test_planner_prompt_lists_recent_recommendations_in_the_order_given():
         "1. Ride — Vapour Trail",
         "2. Grouper — Heavy Water",
     ]
+
+
+def test_planner_prompt_routes_bare_taste_statements_to_the_profile():
+    """A durable taste statement with no request is a profile update in both
+    languages, unknown words included; asking for songs stays a recommendation."""
+    system = build_planner_prompt("me recomenda algo", [], "")[0].content
+
+    for cue in (
+        '"I like X"', '"I love X"', '"I hate X"', '"I don\'t like X"',
+        '"eu gosto de X"', '"adoro X"', '"odeio X"', '"não curto X"',
+        '"lembra que..."', '"anota que..."', '"write that down"', '"remember that"',
+    ):
+        assert cue in system, f"missing update_profile cue {cue!r}"
+    assert "an unknown X never blocks the action" in system
+    assert 'stays "recommend" even when it carries a taste statement' in system
+    assert 'A music request is ALWAYS action="recommend"' in system
 
 
 def test_planner_prompt_omits_the_recommendations_block_when_there_are_none():

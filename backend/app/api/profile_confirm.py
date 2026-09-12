@@ -5,6 +5,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.profile import _version_conflict
 from app.api.session import get_session_id
 from app.database import get_db
 from app.models.profile_proposal import ProfileProposal
@@ -63,7 +64,7 @@ async def confirm_proposal(
     except ProposalNotFound as exc:
         raise HTTPException(status_code=404, detail="No pending proposal with that id.") from exc
     except ProfileConflictError as exc:
-        raise HTTPException(status_code=409, detail="Profile was updated elsewhere.") from exc
+        raise _version_conflict(session_id) from exc
     except SQLAlchemyError as exc:
         logger.warning("profile confirm database unavailable: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail=_DATABASE_UNAVAILABLE) from exc

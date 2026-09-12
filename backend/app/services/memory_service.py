@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.catalog.text_normalize import normalize_dedup_key, track_key
 from app.models.conversation import Conversation, Message
-from app.models.feedback import Feedback
+from app.models.feedback import SENTIMENTS, Feedback
 from app.models.recommendation import Recommendation
 from app.models.seen_track import SeenTrack
 
@@ -25,9 +25,6 @@ logger = logging.getLogger(__name__)
 DECAY_MONTHS = 6
 # Exposure counts only consider this trailing window. [TUNE]
 EXPOSURE_WINDOW_DAYS = 90
-# The only verdicts Feedback.sentiment accepts; the blocklist keys off
-# "negative", so an unknown value would silently never reject anything.
-SENTIMENTS = frozenset({"positive", "negative"})
 
 
 @dataclass(frozen=True)
@@ -342,6 +339,7 @@ class MemoryService:
             .where(
                 Recommendation.session_id == session_id,
                 Feedback.session_id == session_id,
+                Feedback.sentiment.in_(SENTIMENTS),
             )
         )
         counts: Counter[str] = Counter()
@@ -359,7 +357,8 @@ class MemoryService:
     async def feedback_count_since(self, session_id: str, since: datetime | None) -> int:
         """Verdicts this session recorded after `since`; all of them when None."""
         statement = select(func.count()).select_from(Feedback).where(
-            Feedback.session_id == session_id
+            Feedback.session_id == session_id,
+            Feedback.sentiment.in_(SENTIMENTS),
         )
         if since is not None:
             statement = statement.where(Feedback.created_at > since)
@@ -380,6 +379,7 @@ class MemoryService:
             .where(
                 Recommendation.session_id == session_id,
                 Feedback.session_id == session_id,
+                Feedback.sentiment.in_(SENTIMENTS),
             )
             .order_by(Feedback.created_at.desc(), Feedback.id.desc())
         )

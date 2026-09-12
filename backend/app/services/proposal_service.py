@@ -1,5 +1,6 @@
 """Profile changes held until the user accepts, edits, or rejects them."""
 import json
+from collections.abc import Sequence
 from datetime import datetime, timezone
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
@@ -17,6 +18,7 @@ from app.services.profile_service import (
     ProfileUpdate,
     _apply_update,
     _canonical_taste_features,
+    _diff_lines,
     get_profile,
 )
 from app.services.request_telemetry import RequestRecord
@@ -65,8 +67,17 @@ class EditedValues(BaseModel):
         return self
 
 
+def _avoid_list(taste_features: object) -> list[str]:
+    """The avoid list held in a stored taste_features JSON string."""
+    features = json.loads(taste_features) if isinstance(taste_features, str) else {}
+    return _diff_lines(features.get("avoid"))
+
+
 def _merge_edited(
-    values: dict[str, object], edited: EditedValues, profile: UserProfile
+    values: dict[str, object],
+    edited: EditedValues,
+    profile: UserProfile,
+    proposed_avoid: Sequence[str],
 ) -> dict[str, object]:
     merged = dict(values)
     if edited.display_text is not None:
@@ -77,6 +88,9 @@ def _merge_edited(
         # lists; an empty base would erase the ones the edit does not name.
         stored = merged.get("taste_features", profile.taste_features)
         features = json.loads(stored) if isinstance(stored, str) else {}
+        if "avoid" in lists:
+            # The rejection the user just stated survives their rewrite of the list.
+            lists["avoid"] = list(dict.fromkeys([*lists["avoid"], *proposed_avoid]))
         merged["taste_features"] = json.dumps(
             _canonical_taste_features({**features, **lists})
         )
@@ -85,6 +99,28 @@ def _merge_edited(
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _line_diff(before: str, after: str) -> dict[str, list[str]]:
+    """The display_text lines an accept adds and removes, as the log claims them."""
+    old = list(dict.fromkeys(line.strip() for line in before.splitlines() if line.strip()))
+    new = list(dict.fromkeys(line.strip() for line in after.splitlines() if line.strip()))
+    return {
+        "added": [line for line in new if line not in old],
+        "removed": [line for line in old if line not in new],
+    }
+
+
+def proposal_fields(proposal: ProfileProposal) -> dict:
+    """The proposal as the client sees it; a recorded edit carries no diff."""
+    diff = json.loads(proposal.diff) if proposal.diff else {}
+    return {
+        "id": proposal.id,
+        "summary": proposal.summary,
+        "added": diff.get("added", []),
+        "removed": diff.get("removed", []),
+        "avoid_genres": diff.get("avoid_genres", []),
+    }
 
 
 class ProposalService:
@@ -125,6 +161,11 @@ class ProposalService:
             values=json.dumps(dict(update_.values)),
             expected_version=update_.expected_version,
             summary=summary,
+            diff=json.dumps({
+                "added": list(update_.added),
+                "removed": list(update_.removed),
+                "avoid_genres": list(update_.avoid_genres),
+            }),
         )
         self.db.add(proposal)
         await self.db.flush()
@@ -186,7 +227,23 @@ class ProposalService:
             )
         values = json.loads(proposal.values)
         if edited is not None:
-            values = _merge_edited(values, edited, profile)
+            stored_diff = json.loads(proposal.diff) if proposal.diff else {}
+            before_avoid = _avoid_list(profile.taste_features)
+            values = _merge_edited(
+                values, edited, profile, stored_diff.get("avoid_genres", [])
+            )
+            # The stored diff is the LLM's; the edit may have dropped lines of it.
+            before = profile.display_text or ""
+            proposal.diff = json.dumps(
+                _line_diff(before, values.get("display_text", before))
+                | {
+                    "avoid_genres": [
+                        genre
+                        for genre in _avoid_list(values.get("taste_features"))
+                        if genre not in before_avoid
+                    ]
+                }
+            )
         await _apply_update(self.db, profile, values, record, commit=False)
         proposal.status = "accepted"
         proposal.resolved_at = _utc_now()

@@ -197,6 +197,9 @@ class ProposerDirectives:
     profile_genres: list[str] = field(default_factory=list)
     profile_core_artists: list[str] = field(default_factory=list)
     profile_instruments: list[str] = field(default_factory=list)
+    # "+ / -" lines of chat proposals accepted since the last rewrite: confirmed
+    # taste the lists above have not absorbed yet, so they win on conflict.
+    recent_feedback: list[str] = field(default_factory=list)
 
 
 @dataclass

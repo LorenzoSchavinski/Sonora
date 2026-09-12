@@ -57,6 +57,9 @@ class ProfileProposal(Base):
     # The profile_version the values were prepared against; the CAS on accept.
     expected_version: Mapped[int] = mapped_column(Integer, nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
+    # JSON {"added": [...], "removed": [...]}: the display_text lines a chat
+    # proposal changes. Null for recorded edits and rewrites.
+    diff: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=_utc_now,

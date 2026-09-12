@@ -77,8 +77,7 @@ _VERIFY_CONCURRENCY = 10
 # Rows kept per provider for the lost-proposal diagnostic.
 _DEBUG_ROWS_PER_PROVIDER = 3
 
-# Preview borrow preference: Deezer clips play everywhere, iTunes .p.m4a/.m4p
-# clips are FairPlay-encrypted and fail silently in Chrome.
+# Deezer first: iTunes search API caps around 20 calls/min per IP, Deezer allows far more.
 _PREVIEW_BORROW_ORDER = ("deezer", "itunes")
 
 _METADATA_FIELDS = (

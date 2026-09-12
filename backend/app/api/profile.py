@@ -29,7 +29,7 @@ from app.services.playlist_import_service import (
 )
 from app.services.profile_rewrite import rewrite_if_due, rewrite_response_fields
 from app.services.profile_service import ProfileConflictError, ProfileEditOutcome
-from app.services.proposal_service import ProposalService
+from app.services.proposal_service import ProposalService, proposal_fields
 from app.services.request_telemetry import RequestRecord, persisting
 
 logger = logging.getLogger(__name__)
@@ -69,9 +69,31 @@ def _database_failure(exc: SQLAlchemyError) -> HTTPException:
     return HTTPException(status_code=503, detail=_DATABASE_UNAVAILABLE)
 
 
+def _version_conflict(session_id: str) -> HTTPException:
+    """The 409 every router answers a ProfileConflictError with."""
+    logger.warning("profile version conflict for session %s", session_id)
+    return HTTPException(
+        status_code=409,
+        detail={"code": "version_conflict", "message": "Profile was updated elsewhere."},
+    )
+
+
 def _internal_failure(exc: Exception) -> HTTPException:
     logger.exception("profile request failed: %s", type(exc).__name__)
     return HTTPException(status_code=500, detail=_INTERNAL_FAILURE)
+
+
+async def _refuse_pending_proposal(db: AsyncSession, session_id: str) -> None:
+    """409 while a proposal awaits the user: a profile write would bump the
+    version it was prepared against and leave its confirm to CAS-fail."""
+    try:
+        pending = await ProposalService(db).pending(session_id)
+    except SQLAlchemyError as exc:
+        raise _database_failure(exc) from exc
+    if pending is not None:
+        raise HTTPException(
+            status_code=409, detail={"pending_proposal": proposal_fields(pending)}
+        )
 
 
 async def _generate_profile(
@@ -126,6 +148,7 @@ async def generate_from_text(
     # These routes emit no telemetry row, but they hold the same no_persist
     # switch the pipeline writes under, so every commit site checks it.
     record = RequestRecord()
+    await _refuse_pending_proposal(db, session_id)
     messages = build_profile_generation_prompt(payload.description)
     data = await _generate_profile(messages, "text")
 
@@ -136,7 +159,7 @@ async def generate_from_text(
     except HTTPException:
         raise
     except ProfileConflictError as exc:
-        raise HTTPException(status_code=409, detail="Profile was updated elsewhere.") from exc
+        raise _version_conflict(session_id) from exc
     except SQLAlchemyError as exc:
         raise _database_failure(exc) from exc
     except Exception as exc:
@@ -154,6 +177,7 @@ async def generate_from_playlist(
     record = RequestRecord()
     if not payload.url.strip():
         raise HTTPException(status_code=400, detail="URL required")
+    await _refuse_pending_proposal(db, session_id)
     try:
         tracks, truncated = await extract_tracks_from_playlist(payload.url)
     except PlaylistProviderError as exc:
@@ -188,7 +212,7 @@ async def generate_from_playlist(
     except HTTPException:
         raise
     except ProfileConflictError as exc:
-        raise HTTPException(status_code=409, detail="Profile was updated elsewhere.") from exc
+        raise _version_conflict(session_id) from exc
     except SQLAlchemyError as exc:
         raise _database_failure(exc) from exc
     except Exception as exc:
@@ -226,7 +250,6 @@ async def edit_profile(
     record = RequestRecord()
     try:
         profile = await profile_service.get_profile(db, session_id)
-        pending = None if profile is None else await ProposalService(db).pending(session_id)
     except HTTPException:
         raise
     except SQLAlchemyError as exc:
@@ -235,13 +258,7 @@ async def edit_profile(
         raise _internal_failure(exc) from exc
     if profile is None:
         raise HTTPException(status_code=404, detail="No profile for this session yet.")
-    if pending is not None:
-        # An edit bumps the version the pending proposal was prepared against,
-        # leaving its confirm to CAS-fail; the user resolves that one first.
-        raise HTTPException(
-            status_code=409,
-            detail={"pending_proposal": {"id": pending.id, "summary": pending.summary}},
-        )
+    await _refuse_pending_proposal(db, session_id)
 
     outcome = ProfileEditOutcome()
     rewrite = None
@@ -279,7 +296,7 @@ async def edit_profile(
     except HTTPException:
         raise
     except ProfileConflictError as exc:
-        raise HTTPException(status_code=409, detail="Profile was updated elsewhere.") from exc
+        raise _version_conflict(session_id) from exc
     except SQLAlchemyError as exc:
         raise _database_failure(exc) from exc
     except Exception as exc:
