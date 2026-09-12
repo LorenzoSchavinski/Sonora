@@ -13,12 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from app.api import recommendations
-from app.api.recommendations import (
-    _DATABASE_FAILURE,
-    PROFILE_APOLOGY_EN,
-    PROFILE_NOTHING_NEW_EN,
-    PROFILE_PROPOSAL_EN,
-)
+from app.api.recommendations import _DATABASE_FAILURE
 from app.catalog.text_normalize import track_key
 from app.models.feedback import Feedback
 from app.models.persistence_job import PersistenceJob
@@ -30,6 +25,7 @@ from app.services.persistence_outbox import utc_now
 from app.services.planner import PlanDecision, TrackFeedback
 from app.services.profile_service import ProfileConflictError, ProfileUpdate
 from app.services.proposal_service import ProposalService
+from app.services.reply_text import text
 from app.services.request_telemetry import RequestRecord
 
 
@@ -59,9 +55,9 @@ def _plans(monkeypatch, decision: PlanDecision) -> dict:
     return captured
 
 
-def _says(monkeypatch, text: str) -> None:
-    async def respond(_message, _history, _record=None):
-        return text
+def _says(monkeypatch, reply: str) -> None:
+    async def respond(_message, _history, _record=None, *, language="en"):
+        return reply
 
     monkeypatch.setattr(recommendations.responder, "respond_chitchat", respond)
 
@@ -343,7 +339,7 @@ async def test_update_profile_holds_a_proposal_and_leaves_the_profile(
         "removed": ["rock"],
         "avoid_genres": [],
     }
-    assert result["summary"] == PROFILE_PROPOSAL_EN.format(summary="+ jazz\n- rock")
+    assert result["summary"] == text("profile_proposal", "en").format(summary="+ jazz\n- rock")
     assert json.loads(pending.values) == {"display_text": "jazz"}
     assert json.loads(pending.diff) == {
         "added": ["jazz"],
@@ -390,25 +386,55 @@ async def test_a_rejection_rides_in_the_proposal_summary_and_its_avoid_genres(db
 
     assert result["proposal"]["summary"] == "+ no pagode\navoid: pagode, sertanejo"
     assert result["proposal"]["avoid_genres"] == ["pagode", "sertanejo"]
-    assert result["summary"] == PROFILE_PROPOSAL_EN.format(
+    assert result["summary"] == text("profile_proposal", "en").format(
         summary="+ no pagode\navoid: pagode, sertanejo"
     )
 
 
+async def test_the_proposal_reply_speaks_the_profiles_language(db, monkeypatch):
+    """A pt-BR profile gets the fixed proposal wording in Portuguese; the
+    summary lines inside it are whatever the profile service produced."""
+    db.add(
+        UserProfile(
+            session_id="pt-turn", profile_text="likes rock", display_text="rock", language="pt-BR"
+        )
+    )
+    await db.commit()
+    monkeypatch.setattr(
+        recommendations.planner,
+        "plan",
+        _returns(PlanDecision(action="update_profile", feedback_summary="curte jazz")),
+    )
+    monkeypatch.setattr(
+        recommendations.profile_service,
+        "update_from_feedback",
+        _returns(
+            ProfileUpdate(
+                expected_version=1, values=(("display_text", "jazz"),), added=("jazz",)
+            )
+        ),
+    )
+
+    result = await _chat(db, "pt-turn", "agora curto jazz")
+
+    assert result["summary"] == text("profile_proposal", "pt-BR").format(summary="+ jazz")
+    assert result["summary"].startswith("Essa é a mudança")
+
+
 @pytest.mark.parametrize(
-    "update,text,degraded",
+    "update,key,degraded",
     [
-        pytest.param(None, PROFILE_APOLOGY_EN, True, id="no_provider_answered"),
+        pytest.param(None, "profile_apology", True, id="no_provider_answered"),
         pytest.param(
             ProfileUpdate(expected_version=1, values=()),
-            PROFILE_NOTHING_NEW_EN,
+            "profile_nothing_new",
             False,
             id="nothing_durable_to_change",
         ),
     ],
 )
 async def test_an_update_profile_turn_with_nothing_to_propose_replies_without_a_proposal(
-    db, monkeypatch, update, text, degraded
+    db, monkeypatch, update, key, degraded
 ):
     """A provider outage is the apology and marks the turn degraded; a provider
     that answered with no change is a plain reply and nothing is wrong."""
@@ -425,7 +451,7 @@ async def test_an_update_profile_turn_with_nothing_to_propose_replies_without_a_
 
     result = await _chat(db, "nothing-turn", "remember that I like rock")
 
-    assert result == recommendations._envelope(text) | {"profile_rewritten": False}
+    assert result == recommendations._envelope(text(key, "en")) | {"profile_rewritten": False}
     assert record.degraded is degraded
     assert await ProposalService(db).pending("nothing-turn") is None
 

@@ -40,6 +40,7 @@ from app.services.fuzzy_genre import genres_overlap
 from app.services.memory_service import MemoryService
 from app.services.planner import PlanDecision
 from app.services.proposal_history import recent_chat_feedback
+from app.services.reply_text import text
 from app.services.request_telemetry import RequestRecord, substage
 
 logger = logging.getLogger(__name__)
@@ -62,17 +63,6 @@ def _ordered_degradation(*sources: list[str]) -> list[str]:
         for tag in source
     ]
     return [fact.tag for fact in sorted(facts, key=lambda fact: fact.tag)]
-
-# Conflict question templates, English and parameterized; the LLM output
-# elsewhere is what mirrors the user's language.
-CONFLICT_ARTIST_EN = (
-    "You asked for more music by {artist}, but also asked to exclude that "
-    "artist. Could you clarify which you prefer?"
-)
-CONFLICT_GENRE_EN = (
-    "You asked for the genre {genre}, but also asked to exclude it. "
-    "Could you clarify which you prefer?"
-)
 
 
 def _key(artist: ResolvedArtist) -> str:
@@ -174,6 +164,8 @@ async def build_constraints(
     session_id: str,
     memory: MemoryService,
     record: RequestRecord | None = None,
+    *,
+    language: str = "en",
 ) -> ConstraintSet | ConflictOverride:
     if decision.action != "recommend":
         raise ValueError(
@@ -248,7 +240,9 @@ async def build_constraints(
             degraded.append(f"seed_unresolved:{focus.query}")
         if any(_same_artist(focus, ex) for ex in excludes):
             return ConflictOverride(
-                followup_question=CONFLICT_ARTIST_EN.format(artist=flags.more_by_artist),
+                followup_question=text("conflict_artist", language).format(
+                    artist=flags.more_by_artist
+                ),
                 reason="artist_conflict",
             )
     else:
@@ -271,7 +265,7 @@ async def build_constraints(
         for excluded in flags.exclude_genres:
             if genres_overlap(genre, excluded):
                 return ConflictOverride(
-                    followup_question=CONFLICT_GENRE_EN.format(genre=genre),
+                    followup_question=text("conflict_genre", language).format(genre=genre),
                     reason="genre_conflict",
                 )
 

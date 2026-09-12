@@ -1,6 +1,6 @@
 """Responder LLM call: generation with a typed failure. Three modes share one
 call path, differing only in a `_CallSpec`, and every non-usable outcome raises
-the same ResponderFailure for the wiring to map to its English fallback.
+the same ResponderFailure for the wiring to map to its fixed fallback.
 """
 from __future__ import annotations
 
@@ -271,6 +271,7 @@ async def respond(
     profile: ResponderDirectives | None = None,
     shortage: ShortageFacts | None = None,
     record: RequestRecord | None = None,
+    language: str = "en",
 ) -> dict:
     """Recommend mode: the payload {"message", "picks"} with a non-blank message.
     Repairing the picks is output_validation's job, never re-asked here."""
@@ -284,6 +285,7 @@ async def respond(
         novelty=novelty,
         profile=profile,
         shortage=shortage,
+        language=language,
     )
     payload, from_fallback = await _call(messages, _payload_spec(k_deliver), record)
     # Acceptance is both halves of the contract, not the parse: the message is
@@ -304,11 +306,12 @@ async def respond_no_candidates(
     *,
     technical_failure: bool = False,
     record: RequestRecord | None = None,
+    language: str = "en",
 ) -> str:
     """No-candidates mode: the reply message itself, picks schema-pinned to [].
     `technical_failure` switches it from "nothing matched" to "our side broke"."""
     messages = build_no_candidates_prompt(
-        user_message, facts, technical_failure=technical_failure
+        user_message, facts, technical_failure=technical_failure, language=language
     )
     payload, from_fallback = await _call(messages, _no_candidates_spec(), record)
     _validate_picks(payload, allow_empty=True)
@@ -326,11 +329,15 @@ async def respond_chitchat(
     user_message: str,
     recent_messages: list[tuple[str, str]],
     record: RequestRecord | None = None,
+    *,
+    language: str = "en",
 ) -> str:
     """Chitchat mode: the plain-text reply. Raises ResponderFailure like the
     other modes — the route answers that with its fixed greeting."""
     reply, from_fallback = await _call(
-        build_chitchat_prompt(user_message, recent_messages), _CHITCHAT_SPEC, record
+        build_chitchat_prompt(user_message, recent_messages, language),
+        _CHITCHAT_SPEC,
+        record,
     )
     # _parse_text already rejected an empty completion, so this is acceptance.
     served(record, "responder", by_fallback=from_fallback)

@@ -1,7 +1,7 @@
 """Prompt-content contract: for each planner flag, an assertion that the flag
 changes the rendered proposer or responder prompt; plus the profile prompts'
-English-only rule, the full rewrite's history blocks, and the taste
-vocabulary's lowercase constraint.
+language rules, the reply prompts' language line, the full rewrite's history
+blocks, and the taste vocabulary's lowercase constraint.
 
 Assertions are on content fragments rather than whole sentences, over the real
 builder on stubbed lookups.
@@ -13,14 +13,20 @@ from datetime import datetime, timezone
 import pytest
 
 from app.catalog.search.candidate import CandidateTrack
+from app.llm.prompts.chitchat_prompt import build_chitchat_prompt
 from app.llm.prompts.planner_prompt import build_planner_prompt
 from app.llm.prompts.profile_prompt import (
+    build_playlist_profile_prompt,
     build_profile_generation_prompt,
     build_profile_rewrite_prompt,
+    build_profile_update_prompt_edit,
     build_profile_update_prompt_feedback,
 )
 from app.llm.prompts.proposer_prompt import build_proposer_prompt
-from app.llm.prompts.responder_prompt import build_responder_prompt
+from app.llm.prompts.responder_prompt import (
+    build_no_candidates_prompt,
+    build_responder_prompt,
+)
 from app.llm.prompts.taste_vocab import (
     ALL_GENRES,
     ALL_INSTRUMENTS,
@@ -34,6 +40,7 @@ from app.models.profile_proposal import ProfileProposal
 from app.services.candidate_roles import EXPLICIT_GENRE_MATCH
 from app.services.constraints import ConstraintSet, build_constraints
 from app.services.constraints import hints, seed_resolution
+from app.services.constraints.model import GroundingContext
 from app.services.memory_service import MemoryService
 from app.services.planner import PlanDecision, PlanFlags, ScopedValues
 
@@ -265,7 +272,7 @@ PROPOSER_CASES = (
 # -- responder ----------------------------------------------------------------
 
 # The per-request essentials whatever the flags: the candidate id and the
-# evidence it carries, the pick restriction, and the mirror-language rule.
+# evidence it carries, the pick restriction, and the reply-language rule.
 RESPONDER_INVARIANTS = (
     USER_MESSAGE,
     "CANDIDATES (ranked, best first):",
@@ -275,7 +282,7 @@ RESPONDER_INVARIANTS = (
     "[band:high]",
     f"[roles:{EXPLICIT_GENRE_MATCH}]",
     "Pick ONLY ids",
-    "language of the listener's request",
+    "Write the message and every justification in English.",
 )
 
 RESPONDER_CASES = (
@@ -470,17 +477,76 @@ async def test_responder_prompt_content(case, db, catalog, memory):
     _assert_content(case, text, RESPONDER_INVARIANTS)
 
 
-# -- profile prompts: the English-only rule ------------------------------------
+# -- profile prompts: profile_text English, display_text in the profile language
+
+LANGUAGE_NAMES = [
+    pytest.param("en", "English", id="en"),
+    pytest.param("pt-BR", "Brazilian Portuguese", id="pt-BR"),
+]
+
+PROFILE_PROMPT_BUILDERS = [
+    pytest.param(
+        lambda language: build_profile_generation_prompt("gosto de rock", language),
+        id="generation",
+    ),
+    pytest.param(
+        lambda language: build_playlist_profile_prompt("1. A — T", language),
+        id="playlist",
+    ),
+    pytest.param(
+        lambda language: build_profile_update_prompt_edit("likes rock", {}, "+ jazz", language),
+        id="edit",
+    ),
+    pytest.param(
+        lambda language: build_profile_update_prompt_feedback("rock", "curto jazz", language),
+        id="feedback",
+    ),
+    pytest.param(
+        lambda language: build_profile_rewrite_prompt("likes rock", {}, [], [], [], language),
+        id="rewrite",
+    ),
+]
+
 
 def test_profile_prompts_hold_english_regardless_of_the_users_language():
-    """The user may address the assistant in Portuguese; profile_text and
-    display_text stay in English regardless — the rule is stated as a fixed
-    system instruction, not inferred from the user's own message language."""
+    """The user may address the assistant in Portuguese; profile_text stays in
+    English regardless — the rule is stated as a fixed system instruction, not
+    inferred from the user's own message language."""
     generation = build_profile_generation_prompt("gosto de rock e j-pop")[0].content
     feedback = build_profile_update_prompt_feedback("rock", "agora eu curto jazz")[0].content
 
-    assert "in English" in generation
+    assert "profile_text stays in English" in generation
     assert "The user may write in Portuguese; the profile stays in English." in feedback
+
+
+@pytest.mark.parametrize("build", PROFILE_PROMPT_BUILDERS)
+@pytest.mark.parametrize("language,name", LANGUAGE_NAMES)
+def test_profile_prompts_write_display_text_in_the_profile_language(build, language, name):
+    """Every prompt that emits display_text (or its lines) names the language
+    once, as one rule, and never leaves an English-only display_text behind."""
+    system = build(language)[0].content
+
+    assert f"display_text is written in {name}" in system
+
+
+@pytest.mark.parametrize("language,name", LANGUAGE_NAMES)
+def test_reply_prompts_write_in_the_profile_language(language, name):
+    """The responder, the no-candidates reply, chitchat and the planner's
+    user-facing fields all take the language from the profile, never from the
+    message."""
+    grounding = GroundingContext(seed_artists=[], seed_songs=[], hints=[])
+    recommend = build_responder_prompt(
+        USER_MESSAGE, PlanFlags(), grounding, _candidates(), K_DELIVER, language=language
+    )[0].content
+    empty = build_no_candidates_prompt(USER_MESSAGE, ["fact"], language=language)[0].content
+    chitchat = build_chitchat_prompt("oi", [], language)[0].content
+    planner = build_planner_prompt(USER_MESSAGE, [], "", language=language)[0].content
+
+    assert f"Write the message and every justification in {name}." in recommend
+    assert f"Write the message in {name}." in empty
+    assert f"Write the message in {name}," in chitchat
+    assert f"followup_question and feedback_summary are written in {name}." in planner
+    assert "listener's language" not in recommend + empty + chitchat
 
 
 def test_profile_feedback_prompt_asks_for_added_and_removed_lines_only():

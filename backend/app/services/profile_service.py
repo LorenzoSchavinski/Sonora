@@ -66,7 +66,7 @@ class AppliedEdit:
 class ProfileEditOutcome:
     status: ProfileEditStatus | None = None
     # Set only when a display_text edit was actually written; None for unchanged
-    # edits, catalog-only flips, and no-persist requests.
+    # edits, preference-only flips, and no-persist requests.
     applied: AppliedEdit | None = None
 
     @property
@@ -227,6 +227,9 @@ async def save_profile(
     db: AsyncSession,
     session_id: str,
     data: Mapping[str, object],
+    *,
+    language: str,
+    preferred_catalog: str | None = None,
 ) -> UserProfile:
     """Insert or update the session's profile from an LLM-generated dict.
     Commit is the caller's, so paired writes can share one transaction."""
@@ -235,6 +238,9 @@ async def save_profile(
     if isinstance(features, dict):
         _warn_off_vocabulary(session_id, features)
     values = _accepted_values(data)
+    values["language"] = language
+    if preferred_catalog is not None:
+        values["preferred_catalog"] = preferred_catalog
     if profile is None:
         profile = UserProfile(
             session_id=session_id,
@@ -250,6 +256,18 @@ async def save_profile(
     return await _apply_update(db, profile, values, None, commit=False)
 
 
+def _preference_changes(
+    profile: UserProfile, preferred_catalog: str | None, language: str | None
+) -> dict[str, object]:
+    """The playback catalog and language values that differ from the profile's."""
+    wanted = {"preferred_catalog": preferred_catalog, "language": language}
+    return {
+        name: value
+        for name, value in wanted.items()
+        if value is not None and value != getattr(profile, name)
+    }
+
+
 async def update_from_edit(
     db: AsyncSession,
     session_id: str,
@@ -257,6 +275,7 @@ async def update_from_edit(
     record: RequestRecord | None = None,
     *,
     preferred_catalog: str | None = None,
+    language: str | None = None,
     outcome: ProfileEditOutcome | None = None,
 ) -> UserProfile | None:
     """Reconcile profile_text and features against the user's display_text edit,
@@ -268,28 +287,18 @@ async def update_from_edit(
 
     old_display = profile.display_text or ""
     edit_diff = _diff_display_text(old_display, edited_display)
-    if edit_diff == _NO_CHANGES and preferred_catalog is None:
+    preferences = _preference_changes(profile, preferred_catalog, language)
+    if edit_diff == _NO_CHANGES:
         # Whitespace-only edits diff to nothing, so the rewrite would only
         # overwrite display_text and bump profile_version for zero change.
-        if outcome is not None:
-            outcome.status = "unchanged"
-        return profile
-
-    if edit_diff == _NO_CHANGES:
-        if preferred_catalog == profile.preferred_catalog:
+        if not preferences:
             if outcome is not None:
                 outcome.status = "unchanged"
             return profile
         if outcome is not None:
-            # A catalog flip is not a taste addition, so it leaves no applied edit.
+            # A preference flip is not a taste addition, so it leaves no applied edit.
             outcome.status = "updated"
-        return await _apply_update(
-            db,
-            profile,
-            {"preferred_catalog": preferred_catalog},
-            record,
-            commit=False,
-        )
+        return await _apply_update(db, profile, preferences, record, commit=False)
 
     try:
         features_dict = json.loads(profile.taste_features) if profile.taste_features else {}
@@ -300,6 +309,7 @@ async def update_from_edit(
         profile.profile_text,
         features_dict,
         edit_diff,
+        language or profile.language,
     )
 
     try:
@@ -308,9 +318,7 @@ async def update_from_edit(
     except Exception as e:
         logger.warning(f"Update LLM failed: {e}")
         # Keep the user's edit, leave profile_text and features unchanged.
-        values: dict[str, object] = {"display_text": edited_display}
-        if preferred_catalog is not None:
-            values["preferred_catalog"] = preferred_catalog
+        values: dict[str, object] = {"display_text": edited_display, **preferences}
         expected_version = profile.profile_version
         result = await _apply_update(db, profile, values, record, commit=False)
         if outcome is not None:
@@ -338,8 +346,7 @@ async def update_from_edit(
         values["display_text"] = edited_display
     if isinstance(new_features, dict):
         values["taste_features"] = json.dumps(_canonical_taste_features(new_features))
-    if preferred_catalog is not None:
-        values["preferred_catalog"] = preferred_catalog
+    values.update(preferences)
 
     expected_version = profile.profile_version
     result = await _apply_update(db, profile, values, record, commit=False)
@@ -354,32 +361,29 @@ async def update_from_edit(
     return result
 
 
-async def update_preferred_catalog(
+async def update_preferences(
     db: AsyncSession,
     session_id: str,
-    preferred_catalog: str,
     record: RequestRecord | None = None,
     outcome: ProfileEditOutcome | None = None,
+    *,
+    preferred_catalog: str | None = None,
+    language: str | None = None,
 ) -> UserProfile | None:
-    """Switch the playback catalog and nothing else. Commit is the caller's, so
-    the edit route runs on one transaction whichever branch it takes."""
+    """Switch the playback catalog and/or language and nothing else. Commit is
+    the caller's, so the edit route runs on one transaction whichever branch it takes."""
     profile = await get_profile(db, session_id)
     if profile is None:
         return None
-    if profile.preferred_catalog == preferred_catalog:
+    preferences = _preference_changes(profile, preferred_catalog, language)
+    if not preferences:
         if outcome is not None:
             outcome.status = "unchanged"
         return profile
     if outcome is not None:
-        # A catalog flip is not a taste addition, so it leaves no applied edit.
+        # A preference flip is not a taste addition, so it leaves no applied edit.
         outcome.status = "updated"
-    return await _apply_update(
-        db,
-        profile,
-        {"preferred_catalog": preferred_catalog},
-        record,
-        commit=False,
-    )
+    return await _apply_update(db, profile, preferences, record, commit=False)
 
 
 def _diff_lines(raw: object) -> list[str]:
@@ -449,13 +453,14 @@ async def update_from_feedback(
             UserProfile.display_text,
             UserProfile.taste_features,
             UserProfile.profile_version,
+            UserProfile.language,
         ).where(UserProfile.session_id == session_id)
     )
     row = result.one_or_none()
     if row is None:
         return None
-    display_text, taste_features, expected_version = row
-    messages = build_profile_update_prompt_feedback(display_text, raw_message)
+    display_text, taste_features, expected_version, language = row
+    messages = build_profile_update_prompt_feedback(display_text, raw_message, language)
 
     data = None
     from_fallback = False
@@ -542,12 +547,13 @@ async def rewrite_profile(
             UserProfile.profile_text,
             UserProfile.taste_features,
             UserProfile.profile_version,
+            UserProfile.language,
         ).where(UserProfile.session_id == session_id)
     )
     row = result.one_or_none()
     if row is None:
         return None
-    profile_text, taste_features, expected_version = row
+    profile_text, taste_features, expected_version, language = row
 
     messages = build_profile_rewrite_prompt(
         profile_text,
@@ -555,6 +561,7 @@ async def rewrite_profile(
         accepted_changes,
         liked,
         disliked,
+        language,
     )
 
     data = None

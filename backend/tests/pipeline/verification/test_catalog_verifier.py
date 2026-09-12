@@ -642,6 +642,114 @@ async def test_a_linkless_clipless_winner_borrows_instead_of_being_dropped(monke
     assert delivered.external_url is None
 
 
+# --- preferred catalog relink -------------------------------------------------
+
+_SPOTIFY_TRACK = "https://spotify.example/track"
+
+
+@pytest.mark.parametrize(
+    "preferred,expected_link",
+    [
+        pytest.param("spotify", ("spotify", "s1", _SPOTIFY_TRACK), id="preferred_row_supplies_the_link"),
+        pytest.param(None, ("deezer", "d1", "https://deezer.example/track"), id="no_preference_is_a_no_op"),
+    ],
+)
+async def test_preferred_catalog_relinks_the_winner_and_keeps_its_clip(
+    monkeypatch, preferred, expected_link
+):
+    monkeypatch.setitem(
+        catalog_verifier._SEARCH_ADAPTERS,
+        "deezer",
+        _adapter_for([_candidate(
+            "deezer", "d1", "Creep",
+            preview_url=_DEEZER_CLIP, external_url="https://deezer.example/track",
+        )]),
+    )
+    monkeypatch.setitem(
+        catalog_verifier._SEARCH_ADAPTERS,
+        "spotify",
+        _adapter_for([_candidate(
+            "spotify", "s1", "Creep", preview_url=None, external_url=_SPOTIFY_TRACK,
+        )]),
+    )
+
+    batch = await verify_proposals(
+        [ProposedTrack(artist="Radiohead", title="Creep")],
+        ["deezer", "spotify"],
+        preferred=preferred,
+    )
+
+    (delivered,) = batch.candidates
+    assert (delivered.source, delivered.source_id, delivered.external_url) == expected_link
+    assert delivered.preview_url == _DEEZER_CLIP
+
+
+async def test_preferred_row_for_another_track_key_does_not_relink(monkeypatch):
+    """Two prefix-tier rows match the proposal but carry different track keys:
+    the preferred one is another track, so the winner keeps its own link."""
+    monkeypatch.setitem(
+        catalog_verifier._SEARCH_ADAPTERS,
+        "deezer",
+        _adapter_for([_candidate(
+            "deezer", "d1", "Idioteque Live", external_url="https://deezer.example/track",
+        )]),
+    )
+    monkeypatch.setitem(
+        catalog_verifier._SEARCH_ADAPTERS,
+        "spotify",
+        _adapter_for([_candidate(
+            "spotify", "s1", "Idioteque Reprise", external_url=_SPOTIFY_TRACK,
+        )]),
+    )
+
+    batch = await verify_proposals(
+        [ProposedTrack(artist="Radiohead", title="Idioteque")],
+        ["deezer", "spotify"],
+        preferred="spotify",
+    )
+
+    (delivered,) = batch.candidates
+    assert (delivered.source, delivered.source_id) == ("deezer", "d1")
+    assert delivered.external_url == "https://deezer.example/track"
+
+
+async def test_preview_is_still_borrowed_after_the_relink(monkeypatch):
+    """A clip-less winner relinked to a clip-less preferred row still gets the
+    Deezer clip: the borrow runs after the relink."""
+    monkeypatch.setitem(
+        catalog_verifier._SEARCH_ADAPTERS,
+        "youtube",
+        _adapter_for([_candidate(
+            "youtube", "y1", "Creep",
+            preview_url=None, external_url="https://youtube.example/watch",
+        )]),
+    )
+    monkeypatch.setitem(
+        catalog_verifier._SEARCH_ADAPTERS,
+        "spotify",
+        _adapter_for([_candidate(
+            "spotify", "s1", "Creep", preview_url=None, external_url=_SPOTIFY_TRACK,
+        )]),
+    )
+    monkeypatch.setitem(
+        catalog_verifier._SEARCH_ADAPTERS,
+        "deezer",
+        _adapter_for([_candidate("deezer", "d1", "Creep", preview_url=_DEEZER_CLIP)]),
+    )
+
+    batch = await verify_proposals(
+        [ProposedTrack(artist="Radiohead", title="Creep")],
+        ["youtube", "spotify", "deezer"],
+        preferred="spotify",
+    )
+
+    (delivered,) = batch.candidates
+    assert (delivered.source, delivered.source_id, delivered.external_url) == (
+        "spotify", "s1", _SPOTIFY_TRACK
+    )
+    assert delivered.preview_url == _DEEZER_CLIP
+
+
 # --- verification losses on the more_by path ----------------------------------
 
 

@@ -279,7 +279,8 @@ async def _run_v2(
         return await propose(None, None)
 
     async def verify(
-        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None
+        _proposals, _providers, *, per_name_limit, record=None, storefront_country=None,
+        preferred=None,
     ):
         return VerificationBatch(
             candidates=verified,

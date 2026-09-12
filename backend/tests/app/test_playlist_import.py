@@ -14,6 +14,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.api import profile as profile_api
+from app.models.profile import UserProfile
 from app.services import playlist_import_service as pis
 
 SESSION = "playlist-import"
@@ -91,10 +92,11 @@ async def test_ssrf_redirect_off_the_host_allowlist_is_rejected_before_its_get(m
 async def test_spotify_caps_a_long_playlist_at_100(monkeypatch, no_enrichment):
     _install_http(monkeypatch, lambda request: httpx.Response(200, text=_spotify_html(105)))
 
-    tracks, truncated = await pis.extract_tracks_from_playlist("https://open.spotify.com/playlist/abc123")
+    tracks, truncated, source = await pis.extract_tracks_from_playlist("https://open.spotify.com/playlist/abc123")
 
     assert len(tracks) == 100
     assert truncated is True
+    assert source == "spotify"
 
 
 class _FakeYTMusic:
@@ -110,10 +112,37 @@ class _FakeYTMusic:
 async def test_youtube_caps_a_long_playlist_at_100(monkeypatch, no_enrichment):
     monkeypatch.setattr("ytmusicapi.YTMusic", _FakeYTMusic)
 
-    tracks, truncated = await pis.extract_tracks_from_playlist("https://music.youtube.com/playlist?list=PL123")
+    tracks, truncated, source = await pis.extract_tracks_from_playlist("https://music.youtube.com/playlist?list=PL123")
 
     assert len(tracks) == 100
     assert truncated is True
+    assert source == "youtube"
+
+
+class _ProfileLLM:
+    async def generate_json(self, messages, temperature, max_tokens=None):
+        return {"profile_text": "likes A", "display_text": "A"}
+
+
+async def test_the_playlist_source_becomes_the_preferred_catalog(db, monkeypatch):
+    """The import overrides whatever catalog the profile held before."""
+    async def extract(_url):
+        tracks = [{"title": f"T{i}", "artist": "A"} for i in range(3)]
+        return tracks, False, "youtube"
+
+    monkeypatch.setattr(profile_api, "extract_tracks_from_playlist", extract)
+    monkeypatch.setattr(profile_api, "get_llm_for_role", lambda _role: _ProfileLLM())
+    db.add(UserProfile(session_id=SESSION, profile_text="likes rock", preferred_catalog="spotify"))
+    await db.commit()
+
+    result = await profile_api.generate_from_playlist(
+        profile_api.PlaylistProfileRequest(url="https://music.youtube.com/playlist?list=PL1"),
+        session_id=SESSION,
+        db=db,
+    )
+
+    assert result["preferred_catalog"] == "youtube"
+    assert result["profile_version"] == 2
 
 
 async def test_playlist_not_found_maps_to_a_sanitized_400(db, monkeypatch):

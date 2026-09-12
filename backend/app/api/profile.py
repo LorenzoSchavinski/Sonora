@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.session import get_session_id
+from app.catalog.search.providers import enabled_providers
 from app.database import get_db
 from app.llm.base import LLMMessage
 from app.llm.fallback_telemetry import record_fallback
@@ -17,7 +18,7 @@ from app.llm.prompts.profile_prompt import (
     build_profile_generation_prompt,
 )
 from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
-from app.models.profile import UserProfile
+from app.models.profile import Language, UserProfile
 from app.services import profile_service
 from app.services.memory_service import MemoryService
 from app.services.playlist_import_service import (
@@ -61,6 +62,7 @@ def _serialize(profile: UserProfile) -> dict:
         "taste_features": taste_features,
         "profile_version": profile.profile_version,
         "preferred_catalog": profile.preferred_catalog,
+        "language": profile.language,
     }
 
 
@@ -127,15 +129,18 @@ async def _generate_profile(
 
 class TextProfileRequest(BaseModel):
     description: str = Field(..., min_length=1)
+    language: Language = "en"
 
 
 class PlaylistProfileRequest(BaseModel):
     url: str = Field(..., min_length=1)
+    language: Language = "en"
 
 
 class EditProfileRequest(BaseModel):
     display_text: str | None = Field(None, min_length=1)
     preferred_catalog: PreferredCatalog | None = None
+    language: Language | None = None
 
 
 @router.post("/generate-from-text")
@@ -149,11 +154,13 @@ async def generate_from_text(
     # switch the pipeline writes under, so every commit site checks it.
     record = RequestRecord()
     await _refuse_pending_proposal(db, session_id)
-    messages = build_profile_generation_prompt(payload.description)
+    messages = build_profile_generation_prompt(payload.description, payload.language)
     data = await _generate_profile(messages, "text")
 
     try:
-        profile = await profile_service.save_profile(db, session_id, data)
+        profile = await profile_service.save_profile(
+            db, session_id, data, language=payload.language
+        )
         if persisting(record):
             await db.commit()
     except HTTPException:
@@ -179,7 +186,7 @@ async def generate_from_playlist(
         raise HTTPException(status_code=400, detail="URL required")
     await _refuse_pending_proposal(db, session_id)
     try:
-        tracks, truncated = await extract_tracks_from_playlist(payload.url)
+        tracks, truncated, source = await extract_tracks_from_playlist(payload.url)
     except PlaylistProviderError as exc:
         logger.warning("playlist provider failed: %s", type(exc).__name__)
         raise HTTPException(status_code=502, detail=_PLAYLIST_UNREACHABLE) from exc
@@ -198,13 +205,16 @@ async def generate_from_playlist(
         raise HTTPException(status_code=400, detail="Playlist too short. At least 3 tracks required.")
 
     tracks_text = format_tracks_for_prompt(tracks)
-    messages = build_playlist_profile_prompt(tracks_text)
+    messages = build_playlist_profile_prompt(tracks_text, payload.language)
     data = await _generate_profile(messages, "playlist")
 
     # One commit covers both writes: a failed seen-tracks insert must not leave
     # a committed profile whose source playlist is fully recommendable.
     try:
-        profile = await profile_service.save_profile(db, session_id, data)
+        # The playlist's own catalog becomes the playback preference.
+        profile = await profile_service.save_profile(
+            db, session_id, data, language=payload.language, preferred_catalog=source
+        )
         # The imported playlist counts as already heard.
         await MemoryService(db).add_seen_tracks(session_id, tracks, source="playlist_import")
         if persisting(record):
@@ -244,8 +254,23 @@ async def edit_profile(
     session_id: str = Depends(get_session_id),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    if payload.display_text is None and payload.preferred_catalog is None:
+    if (
+        payload.display_text is None
+        and payload.preferred_catalog is None
+        and payload.language is None
+    ):
         raise HTTPException(status_code=400, detail="Nothing to update.")
+    if (
+        payload.preferred_catalog is not None
+        and payload.preferred_catalog not in enabled_providers()
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "catalog_disabled",
+                "message": f"Catalog {payload.preferred_catalog} is not enabled.",
+            },
+        )
 
     record = RequestRecord()
     try:
@@ -270,11 +295,17 @@ async def edit_profile(
                 payload.display_text,
                 record,
                 preferred_catalog=payload.preferred_catalog,
+                language=payload.language,
                 outcome=outcome,
             )
-        elif payload.preferred_catalog is not None:
-            profile = await profile_service.update_preferred_catalog(
-                db, session_id, payload.preferred_catalog, record, outcome
+        else:
+            profile = await profile_service.update_preferences(
+                db,
+                session_id,
+                record,
+                outcome,
+                preferred_catalog=payload.preferred_catalog,
+                language=payload.language,
             )
         if profile is None:
             raise HTTPException(status_code=404, detail="No profile for this session yet.")
