@@ -39,8 +39,8 @@ _RETRY_BACKOFF_SECONDS = 0.2
 # The empty diff: every changed line was blank/whitespace-only.
 _NO_CHANGES = "No changes detected."
 
-# The provider default the incremental profile updates run on.
-_DEFAULT_MAX_TOKENS = 2048
+# A chat proposal is a few summary lines, so it gets a short leash.
+_FEEDBACK_MAX_TOKENS = 512
 # A full rewrite emits every field from scratch, so it needs more room.
 _REWRITE_MAX_TOKENS = 4096
 
@@ -76,10 +76,20 @@ class ProfileEditOutcome:
 
 @dataclass(frozen=True)
 class ProfileUpdate:
-    """A sparse profile rewrite, held as a proposal until the caller applies it."""
+    """A sparse profile rewrite, held as a proposal until the caller applies it.
+    added/removed are the display_text lines a chat proposal changes;
+    avoid_genres are the rejections it appends to taste_features["avoid"]."""
 
     expected_version: int
     values: tuple[tuple[str, str], ...]
+    added: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+    avoid_genres: tuple[str, ...] = ()
+
+    @property
+    def is_noop(self) -> bool:
+        """The LLM answered and found nothing durable to change."""
+        return not self.values
 
 
 class ProfileConflictError(Exception):
@@ -372,8 +382,40 @@ async def update_preferred_catalog(
     )
 
 
+def _diff_lines(raw: object) -> list[str]:
+    """One string list, cleaned: strings only, stripped, blank-free,
+    deduplicated in order; any other shape degrades to empty."""
+    if not isinstance(raw, list):
+        return []
+    lines = (item.strip() for item in raw if isinstance(item, str))
+    return list(dict.fromkeys(line for line in lines if line))
+
+
+def _stored_features(taste_features: str | None) -> dict:
+    """A profile's taste_features column as a dict; anything else reads as empty."""
+    try:
+        features = json.loads(taste_features) if taste_features else {}
+    except ValueError:
+        return {}
+    return features if isinstance(features, dict) else {}
+
+
+def _new_avoid_genres(raw: object, current_avoid: list[str]) -> list[str]:
+    """The answer's rejected genres, minus the ones the profile already avoids."""
+    known = {term.lower() for term in current_avoid}
+    genres = (line.lower() for line in _diff_lines(raw))
+    return list(dict.fromkeys(genre for genre in genres if genre not in known))
+
+
+def _require_json_object(data: object) -> dict:
+    """Valid JSON that isn't an object (e.g. a bare list) is a failed attempt too."""
+    if not isinstance(data, dict):
+        raise ValueError(f"expected a JSON object, got {type(data).__name__}")
+    return data
+
+
 async def _fallback_rewrite(
-    messages: list[LLMMessage], stage: LLMStage, max_tokens: int = _DEFAULT_MAX_TOKENS
+    messages: list[LLMMessage], stage: LLMStage, max_tokens: int
 ) -> dict | None:
     """One attempt on the profile role's configured fallback provider, after the
     primary has spent both of its own."""
@@ -394,17 +436,17 @@ async def _fallback_rewrite(
 async def update_from_feedback(
     db: AsyncSession,
     session_id: str,
-    feedback_summary: str,
     raw_message: str,
     record: RequestRecord | None = None,
 ) -> ProfileUpdate | None:
     """Conversational profile update: the planner routed a durable taste
-    statement here. None means no rewrite landed and the profile is untouched."""
+    statement here. Touches display_text and the avoid list. None means no
+    provider answered; a no-op update means one did and found nothing to change."""
     # Scalar columns, not the ORM entity: preparation must not let profile
     # normalization or a deferred write change the caller's object.
     result = await db.execute(
         select(
-            UserProfile.profile_text,
+            UserProfile.display_text,
             UserProfile.taste_features,
             UserProfile.profile_version,
         ).where(UserProfile.session_id == session_id)
@@ -412,20 +454,8 @@ async def update_from_feedback(
     row = result.one_or_none()
     if row is None:
         return None
-    profile_text, taste_features, expected_version = row
-
-    try:
-        features_dict = json.loads(taste_features) if taste_features else {}
-    except ValueError:
-        features_dict = {}
-    if isinstance(features_dict, dict):
-        features_dict = _canonical_taste_features(features_dict)
-    messages = build_profile_update_prompt_feedback(
-        profile_text,
-        features_dict,
-        feedback_summary,
-        raw_message,
-    )
+    display_text, taste_features, expected_version = row
+    messages = build_profile_update_prompt_feedback(display_text, raw_message)
 
     data = None
     from_fallback = False
@@ -434,7 +464,9 @@ async def update_from_feedback(
         try:
             stage.attempts += 1
             llm = get_llm_for_role("profile")
-            data = await llm.generate_json(messages, temperature=0.4)
+            data = _require_json_object(await llm.generate_json(
+                messages, temperature=0.4, max_tokens=_FEEDBACK_MAX_TOKENS
+            ))
             break
         except Exception as e:
             logger.warning(f"Feedback update LLM attempt {attempt} failed: {e}")
@@ -449,35 +481,47 @@ async def update_from_feedback(
             # A refusal answers the same way next time.
             break
     if data is None:
-        data = await _fallback_rewrite(messages, stage)
+        data = await _fallback_rewrite(messages, stage, _FEEDBACK_MAX_TOKENS)
         from_fallback = data is not None
     if not isinstance(data, dict):
         return None
-
-    raw_profile_text = data.get("profile_text")
-    new_profile_text = raw_profile_text.strip() if isinstance(raw_profile_text, str) else ""
-    if not new_profile_text:
-        # An empty profile_text is not a successful update: it would bump
-        # profile_version and claim a rewrite that changed nothing.
-        return None
-    raw_display_text = data.get("display_text")
-    new_display_text = raw_display_text.strip() if isinstance(raw_display_text, str) else ""
-    new_features = data.get("taste_features")
-
-    # Past both gates, so this rewrite is the one that lands.
     served(record, "profile", by_fallback=from_fallback)
 
-    values: dict[str, object] = {"profile_text": new_profile_text}
-    if new_display_text:
-        values["display_text"] = new_display_text
-    if isinstance(new_features, dict):
-        values["taste_features"] = json.dumps(_canonical_taste_features(new_features))
+    current = list(dict.fromkeys(line for line in (l.strip() for l in display_text.splitlines()) if line))
+    added = [line for line in _diff_lines(data.get("added")) if line not in current]
+    # A removal that names no shown line would claim a change the user cannot see.
+    named = _diff_lines(data.get("removed"))
+    removed = [line for line in named if line in current]
+    if len(removed) < len(named):
+        logger.warning(
+            "Feedback update for session %s dropped removals naming no shown line: %s",
+            session_id, [line for line in named if line not in current],
+        )
+    features = _stored_features(taste_features)
+    current_avoid = _diff_lines(features.get("avoid"))
+    avoid_genres = _new_avoid_genres(data.get("avoid_genres"), current_avoid)
 
+    values: list[tuple[str, str]] = []
+    if added or removed:
+        kept = [line for line in current if line not in removed]
+        values.append(("display_text", "\n".join(kept + added)))
+    if avoid_genres:
+        # Written here rather than left to the periodic rewrite, so the hard gate
+        # enforces the rejection from the next turn on.
+        values.append((
+            "taste_features",
+            json.dumps(
+                _canonical_taste_features({**features, "avoid": current_avoid + avoid_genres})
+            ),
+        ))
     # Building this proposal stays pure for normal and no_persist requests alike;
     # the caller decides whether and when to apply it.
     return ProfileUpdate(
         expected_version=expected_version,
-        values=tuple(values.items()),
+        values=tuple(values),
+        added=tuple(added),
+        removed=tuple(removed),
+        avoid_genres=tuple(avoid_genres),
     )
 
 
@@ -505,15 +549,9 @@ async def rewrite_profile(
         return None
     profile_text, taste_features, expected_version = row
 
-    try:
-        features_dict = json.loads(taste_features) if taste_features else {}
-    except ValueError:
-        features_dict = {}
-    if not isinstance(features_dict, dict):
-        features_dict = {}
     messages = build_profile_rewrite_prompt(
         profile_text,
-        _canonical_taste_features(features_dict),
+        _canonical_taste_features(_stored_features(taste_features)),
         accepted_changes,
         liked,
         disliked,
@@ -526,9 +564,9 @@ async def rewrite_profile(
         try:
             stage.attempts += 1
             llm = get_llm_for_role("profile")
-            data = await llm.generate_json(
+            data = _require_json_object(await llm.generate_json(
                 messages, temperature=0.4, max_tokens=_REWRITE_MAX_TOKENS
-            )
+            ))
             break
         except Exception as e:
             logger.warning(f"Profile rewrite LLM attempt {attempt} failed: {e}")

@@ -15,7 +15,7 @@ from app.models.profile_proposal import ProfileProposal
 from app.services import profile_service
 from app.services.memory_service import MemoryService
 from app.services.profile_service import ProfileUpdate
-from app.services.proposal_service import ProposalService
+from app.services.proposal_service import ProposalService, proposal_fields
 
 SESSION = "confirm-session"
 
@@ -147,7 +147,8 @@ async def test_reject_leaves_the_profile_untouched(db, session_factory):
 
 
 async def test_accepting_the_fifth_change_rewrites_the_profile(db, monkeypatch):
-    """With four changes and ten verdicts banked, this accept fills the window."""
+    """Four changes and ten verdicts are banked; this accept's own addition is the
+    5th accepted change, tripping the 30-verdicts-or-5-accepted-changes window."""
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: _RewriteLLM())
     proposal = await _seed(db)
     await _bank_window(db, accepted=4, verdicts=10)
@@ -235,6 +236,96 @@ async def test_edits_merge_onto_the_profile_when_the_proposal_kept_its_features(
     }
 
 
+async def test_an_edited_accept_records_the_lines_the_user_kept(db, session_factory):
+    """The proposal's diff is the LLM's; once the user edits the text, the log
+    must claim only what actually changed against the profile."""
+    db.add(UserProfile(session_id=SESSION, profile_text="likes rock", display_text="rock\nno pagode"))
+    await db.flush()
+    proposal = await ProposalService(db).propose(
+        SESSION,
+        ProfileUpdate(
+            expected_version=1,
+            values=(("display_text", "no pagode\njazz\nblues"),),
+            added=("jazz", "blues"),
+            removed=("rock",),
+        ),
+        kind="chat",
+        summary="+ jazz\n+ blues\n- rock",
+    )
+    await db.commit()
+
+    body = await _confirm(
+        db, proposal.id, accept=True, edited={"display_text": "rock \nno pagode\n jazz "}
+    )
+
+    assert body["display_text"] == "rock \nno pagode\n jazz"
+    resolved = await _stored(session_factory, ProfileProposal)
+    assert json.loads(resolved.diff) == {
+        "added": ["jazz"],
+        "removed": [],
+        "avoid_genres": [],
+    }
+
+
+async def _seed_rejection(db) -> ProfileProposal:
+    """A profile avoiding ambient, plus a pending proposal rejecting pagode."""
+    db.add(
+        UserProfile(
+            session_id=SESSION,
+            profile_text="likes rock",
+            display_text="rock",
+            taste_features='{"avoid": ["ambient"]}',
+        )
+    )
+    await db.flush()
+    proposal = await ProposalService(db).propose(
+        SESSION,
+        ProfileUpdate(
+            expected_version=1,
+            values=(
+                ("display_text", "rock\nno pagode"),
+                ("taste_features", '{"avoid": ["ambient", "pagode"]}'),
+            ),
+            added=("no pagode",),
+            avoid_genres=("pagode",),
+        ),
+        kind="chat",
+        summary="+ no pagode\navoid: pagode",
+    )
+    await db.commit()
+    return proposal
+
+
+async def test_accepting_a_rejection_lands_in_the_avoid_list(db, session_factory):
+    """The hard gate reads the stored avoid list, so the accept must write it."""
+    proposal = await _seed_rejection(db)
+    assert proposal_fields(proposal)["avoid_genres"] == ["pagode"]
+
+    await _confirm(db, proposal.id, accept=True)
+
+    stored = await _stored(session_factory, UserProfile)
+    assert json.loads(stored.taste_features) == {"avoid": ["ambient", "pagode"]}
+
+
+async def test_an_edited_avoid_list_keeps_the_rejection_and_recomputes_the_diff(
+    db, session_factory
+):
+    """A user rewriting the avoid list on accept does not undo the rejection they
+    just stated, and the log claims only what the profile did not already avoid."""
+    proposal = await _seed_rejection(db)
+
+    await _confirm(db, proposal.id, accept=True, edited={"avoid": ["sertanejo"]})
+
+    stored = await _stored(session_factory, UserProfile)
+    assert json.loads(stored.taste_features) == {"avoid": ["sertanejo", "pagode"]}
+    resolved = await _stored(session_factory, ProfileProposal)
+    assert json.loads(resolved.diff) == {
+        "added": ["no pagode"],
+        "removed": [],
+        "avoid_genres": ["sertanejo", "pagode"],
+    }
+
+
 def test_edits_outside_the_editable_fields_are_rejected_by_validation():
     """Handler-direct stand-in for the 422 FastAPI answers to this body."""
     with pytest.raises(ValidationError):
@@ -264,6 +355,10 @@ async def test_a_profile_changed_since_the_proposal_conflicts(db):
         await _confirm(db, proposal.id, accept=True)
 
     assert raised.value.status_code == 409
+    assert raised.value.detail == {
+        "code": "version_conflict",
+        "message": "Profile was updated elsewhere.",
+    }
 
 
 async def test_a_resolved_proposal_cannot_be_confirmed_again(db):

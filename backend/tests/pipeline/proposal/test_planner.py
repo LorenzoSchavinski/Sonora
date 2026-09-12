@@ -209,14 +209,16 @@ class _RateLimitError(Exception):
 
 class _FakeLLM:
     """Scripted provider: each outcome is an exception to raise or a content
-    string to return."""
+    string to return; prompts are kept for content assertions."""
 
     def __init__(self, outcomes: list):
         self._outcomes = list(outcomes)
         self.calls = 0
+        self.prompts: list = []
 
     async def generate(self, messages, temperature, max_tokens, *, response_format=None):
         self.calls += 1
+        self.prompts.append(messages)
         outcome = self._outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome

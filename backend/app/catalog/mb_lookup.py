@@ -165,7 +165,10 @@ def pool_status() -> dict[str, Any]:
     if _pool is not None:
         return {"status": "up", "size": _pool.get_size()}
     if _init_failed_at is not None:
-        return {"status": "init_failed"}
+        # The failure is temporary: say when the next lookup will retry the pool.
+        elapsed = time.monotonic() - _init_failed_at
+        retry_in = max(0.0, _POOL_INIT_RETRY_COOLDOWN_S - elapsed)
+        return {"status": "init_failed", "retry_in": round(retry_in, 1)}
     return {"status": "not_started"}
 
 

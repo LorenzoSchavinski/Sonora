@@ -2,7 +2,9 @@
 catalog and Last.fm/Deezer contract faked at the constraints modules' import
 sites."""
 import asyncio
+import json
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -12,6 +14,7 @@ from app.catalog.text_normalize import normalize_dedup_key, track_key
 from app.llm.prompts import responder_prompt
 from app.llm.prompts.proposer_prompt import build_proposer_prompt
 from app.models.profile import UserProfile
+from app.models.profile_proposal import ProfileProposal
 from app.services import shortage_causes
 from app.services.constraints import ConflictOverride, ConstraintSet, build_constraints
 from app.services.constraints import builder, hints, seed_resolution
@@ -651,6 +654,44 @@ async def test_bare_request_grounds_the_proposer_in_the_profile(db, catalog, mem
     assert "Listener profile" not in empty_text
     assert "genres they listen to" not in empty_text
     assert "Retrieval: no seed context is available; use explicit intent only." in empty_text
+
+
+async def _proposal(db, kind: str, status: str, summary: str, at: datetime, diff=None) -> None:
+    db.add(
+        ProfileProposal(
+            session_id=SESSION, kind=kind, status=status, values="{}", expected_version=1,
+            summary=summary, diff=json.dumps(diff) if diff else None, resolved_at=at,
+        )
+    )
+    await db.flush()
+
+
+async def test_accepted_chat_changes_ride_with_the_profile_until_a_rewrite_folds_them(
+    db, catalog, memory
+):
+    """A chat proposal moves display_text and the avoid list, so its "+ / -" lines
+    and its rejected genres reach the proposer beside the lagging profile lists.
+    A rewrite anchors older ones off; a hand edit already reconciled the profile
+    and a rejection changed nothing. Novelty drops them with the rest of the
+    profile grounding."""
+    await _store_profile(db)
+    assert (await build_constraints(_decision(), SESSION, memory)).proposer.recent_feedback == []
+
+    now = datetime.now(timezone.utc)
+    await _proposal(db, "chat", "accepted", "+ old", now - timedelta(days=2), {"added": ["old"], "removed": []})
+    await _proposal(db, "rewrite", "applied", "rewritten", now - timedelta(days=1))
+    await _proposal(
+        db, "chat", "accepted", "+ jazz\n- rock\navoid: pagode", now,
+        {"added": ["jazz"], "removed": ["rock"], "avoid_genres": ["pagode"]},
+    )
+    await _proposal(db, "edit", "accepted", 'ADDED:\n+ "blues"', now)
+    await _proposal(db, "chat", "rejected", "+ pagode", now, {"added": ["pagode"], "removed": []})
+
+    out = await build_constraints(_decision(), SESSION, memory)
+    assert out.proposer.recent_feedback == ["+ jazz", "- rock", "- pagode (avoid)"]
+
+    novelty_out = await build_constraints(_decision(wants_novelty=True), SESSION, memory)
+    assert novelty_out.proposer.recent_feedback == []
 
 
 async def test_seed_grounding_falls_back_to_or_replaces_the_profile(db, catalog, memory):

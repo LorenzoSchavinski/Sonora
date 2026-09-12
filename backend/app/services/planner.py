@@ -21,8 +21,9 @@ from app.llm.base import (
 from app.llm.prompts.planner_prompt import build_planner_prompt
 from app.llm.fallback_telemetry import record_fallback, reset_fallback_counts
 from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
+from app.models.feedback import SENTIMENTS
 from app.services import profile_service
-from app.services.memory_service import SENTIMENTS, MemoryService
+from app.services.memory_service import MemoryService
 from app.services.request_telemetry import LLMStage, RequestRecord, llm_stage, served
 
 logger = logging.getLogger(__name__)

@@ -13,7 +13,12 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from app.api import recommendations
-from app.api.recommendations import _DATABASE_FAILURE, PROFILE_PROPOSAL_EN
+from app.api.recommendations import (
+    _DATABASE_FAILURE,
+    PROFILE_APOLOGY_EN,
+    PROFILE_NOTHING_NEW_EN,
+    PROFILE_PROPOSAL_EN,
+)
 from app.catalog.text_normalize import track_key
 from app.models.feedback import Feedback
 from app.models.persistence_job import PersistenceJob
@@ -23,7 +28,7 @@ from app.services import profile_service
 from app.services.memory_service import MemoryService
 from app.services.persistence_outbox import utc_now
 from app.services.planner import PlanDecision, TrackFeedback
-from app.services.profile_service import ProfileUpdate
+from app.services.profile_service import ProfileConflictError, ProfileUpdate
 from app.services.proposal_service import ProposalService
 from app.services.request_telemetry import RequestRecord
 
@@ -314,7 +319,9 @@ async def test_update_profile_holds_a_proposal_and_leaves_the_profile(
         _returns(
             ProfileUpdate(
                 expected_version=1,
-                values=(("profile_text", "now likes jazz"), ("display_text", "jazz")),
+                values=(("display_text", "jazz"),),
+                added=("jazz",),
+                removed=("rock",),
             )
         ),
     )
@@ -328,27 +335,36 @@ async def test_update_profile_holds_a_proposal_and_leaves_the_profile(
     pending = await ProposalService(db).pending("proposal-turn")
     assert pending is not None
     assert result["items"] == []
-    assert result["proposal"] == {"id": pending.id, "summary": pending.summary}
-    assert result["summary"] == PROFILE_PROPOSAL_EN.format(summary=pending.summary)
-    # The display_text diff, not the planner's summary, is what the user confirms.
-    assert '+ "jazz"' in pending.summary and '- "rock"' in pending.summary
-    assert json.loads(pending.values) == {"profile_text": "now likes jazz", "display_text": "jazz"}
+    # The lines added and removed, not the planner's summary, are what the user confirms.
+    assert result["proposal"] == {
+        "id": pending.id,
+        "summary": "+ jazz\n- rock",
+        "added": ["jazz"],
+        "removed": ["rock"],
+        "avoid_genres": [],
+    }
+    assert result["summary"] == PROFILE_PROPOSAL_EN.format(summary="+ jazz\n- rock")
+    assert json.loads(pending.values) == {"display_text": "jazz"}
+    assert json.loads(pending.diff) == {
+        "added": ["jazz"],
+        "removed": ["rock"],
+        "avoid_genres": [],
+    }
     stored = await _stored_profile(session_factory, "proposal-turn")
     assert (stored.profile_text, stored.display_text, stored.profile_version) == (
         "likes rock", "rock", 1
     )
 
 
-async def test_a_rewrite_that_leaves_display_text_alone_falls_back_to_the_planner(
-    db, monkeypatch
-):
-    """An empty display_text diff says nothing to confirm."""
-    db.add(UserProfile(session_id="same-display", profile_text="likes rock", display_text="rock"))
+async def test_a_rejection_rides_in_the_proposal_summary_and_its_avoid_genres(db, monkeypatch):
+    """The gate enforces taste_features["avoid"], so the rejected genres are part
+    of what the user confirms, on their own line."""
+    db.add(UserProfile(session_id="avoid-turn", profile_text="likes rock", display_text="rock"))
     await db.commit()
     monkeypatch.setattr(
         recommendations.planner,
         "plan",
-        _returns(PlanDecision(action="update_profile", feedback_summary="now into jazz")),
+        _returns(PlanDecision(action="update_profile", feedback_summary="no pagode")),
     )
     monkeypatch.setattr(
         recommendations.profile_service,
@@ -356,18 +372,85 @@ async def test_a_rewrite_that_leaves_display_text_alone_falls_back_to_the_planne
         _returns(
             ProfileUpdate(
                 expected_version=1,
-                values=(("profile_text", "now likes jazz"), ("display_text", "rock")),
+                values=(
+                    ("display_text", "rock\nno pagode"),
+                    ("taste_features", '{"avoid": ["pagode", "sertanejo"]}'),
+                ),
+                added=("no pagode",),
+                avoid_genres=("pagode", "sertanejo"),
             )
         ),
     )
 
     result = await recommendations.recommend(
-        recommendations.RecommendationsRequest(message="I'm into jazz now"),
-        session_id="same-display",
+        recommendations.RecommendationsRequest(message="odeio pagode e sertanejo"),
+        session_id="avoid-turn",
         db=db,
     )
 
-    assert result["proposal"]["summary"] == "now into jazz"
+    assert result["proposal"]["summary"] == "+ no pagode\navoid: pagode, sertanejo"
+    assert result["proposal"]["avoid_genres"] == ["pagode", "sertanejo"]
+    assert result["summary"] == PROFILE_PROPOSAL_EN.format(
+        summary="+ no pagode\navoid: pagode, sertanejo"
+    )
+
+
+@pytest.mark.parametrize(
+    "update,text,degraded",
+    [
+        pytest.param(None, PROFILE_APOLOGY_EN, True, id="no_provider_answered"),
+        pytest.param(
+            ProfileUpdate(expected_version=1, values=()),
+            PROFILE_NOTHING_NEW_EN,
+            False,
+            id="nothing_durable_to_change",
+        ),
+    ],
+)
+async def test_an_update_profile_turn_with_nothing_to_propose_replies_without_a_proposal(
+    db, monkeypatch, update, text, degraded
+):
+    """A provider outage is the apology and marks the turn degraded; a provider
+    that answered with no change is a plain reply and nothing is wrong."""
+    record = RequestRecord()
+    monkeypatch.setattr(recommendations, "RequestRecord", lambda: record)
+    db.add(UserProfile(session_id="nothing-turn", profile_text="likes rock", display_text="rock"))
+    await db.commit()
+    monkeypatch.setattr(
+        recommendations.planner,
+        "plan",
+        _returns(PlanDecision(action="update_profile", feedback_summary="likes rock")),
+    )
+    monkeypatch.setattr(recommendations.profile_service, "update_from_feedback", _returns(update))
+
+    result = await _chat(db, "nothing-turn", "remember that I like rock")
+
+    assert result == recommendations._envelope(text) | {"profile_rewritten": False}
+    assert record.degraded is degraded
+    assert await ProposalService(db).pending("nothing-turn") is None
+
+
+async def test_a_version_conflict_answers_409_with_a_code(db, monkeypatch, caplog):
+    """The body names the conflict so the app can reload the profile, and the
+    session is logged so the race can be traced."""
+    db.add(UserProfile(session_id="conflict-turn", profile_text="likes rock"))
+    await db.commit()
+
+    async def plan(*_args, **_kwargs):
+        raise ProfileConflictError("profile 'conflict-turn' changed during update")
+
+    monkeypatch.setattr(recommendations.planner, "plan", plan)
+
+    with caplog.at_level(logging.WARNING, logger="app.api.profile"):
+        with pytest.raises(HTTPException) as raised:
+            await _chat(db, "conflict-turn", "I'm into jazz now")
+
+    assert raised.value.status_code == 409
+    assert raised.value.detail == {
+        "code": "version_conflict",
+        "message": "Profile was updated elsewhere.",
+    }
+    assert "profile version conflict for session conflict-turn" in caplog.text
 
 
 async def test_a_pending_proposal_blocks_the_turn_before_the_planner(db, monkeypatch):
@@ -397,7 +480,13 @@ async def test_a_pending_proposal_blocks_the_turn_before_the_planner(db, monkeyp
 
     assert raised.value.status_code == 409
     assert raised.value.detail == {
-        "pending_proposal": {"id": pending.id, "summary": "jazz instead of rock"}
+        "pending_proposal": {
+            "id": pending.id,
+            "summary": "jazz instead of rock",
+            "added": [],
+            "removed": [],
+            "avoid_genres": [],
+        }
     }
     assert planner_calls == []
 

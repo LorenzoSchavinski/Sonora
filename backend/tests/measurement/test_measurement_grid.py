@@ -100,7 +100,7 @@ def test_the_shipped_grid_loads_and_every_expect_block_is_sound():
     paths have to keep matching PlanFlags."""
     cases = load_cases()
     groups = Counter(case.group for case in cases)
-    assert groups == {"grid": 16, "contradictory": 4}
+    assert groups == {"grid": 16, "contradictory": 4, "taste_statement": 3}
     assert len({case.tag for case in cases}) == len(cases)
     validate(cases)
 

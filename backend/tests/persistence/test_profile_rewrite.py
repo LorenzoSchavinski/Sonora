@@ -1,5 +1,6 @@
-"""The auto-applied rewrite trigger: which window trips it, what anchors the
-next one, and what a single run writes.
+"""The auto-applied rewrite trigger: which window trips it (five accepted
+changes or thirty verdicts, each on its own), what anchors the next one, and
+what a single run writes.
 """
 import json
 from datetime import datetime, timedelta, timezone
@@ -62,6 +63,7 @@ async def _accept(
     summary: str,
     resolved_at: datetime | None = None,
     kind: str = "chat",
+    diff: dict | None = None,
 ) -> None:
     """One addition already accepted, as the window counts it."""
     db.add(
@@ -72,6 +74,7 @@ async def _accept(
             values=json.dumps({"profile_text": summary}),
             expected_version=1,
             summary=summary,
+            diff=json.dumps(diff) if diff else None,
             resolved_at=resolved_at or datetime.now(timezone.utc),
         )
     )
@@ -122,37 +125,27 @@ async def _rate(
     await db.flush()
 
 
-async def test_four_accepted_changes_do_not_trip_the_paired_trigger(db):
+async def test_four_accepted_changes_and_verdicts_short_of_the_wall_do_not_trip(db):
     for i in range(4):
         await _accept(db, f"change {i}")
-    await _rate(db, 10)
+    await _rate(db, 29)
 
     assert await ProfileRewriter(db).should_rewrite(SESSION) is False
 
 
-async def test_nine_verdicts_do_not_trip_the_paired_trigger(db):
+async def test_five_accepted_changes_trip_the_trigger_on_their_own(db):
     for i in range(5):
         await _accept(db, f"change {i}")
-    await _rate(db, 9)
-
-    assert await ProfileRewriter(db).should_rewrite(SESSION) is False
-
-
-async def test_five_accepted_changes_and_ten_verdicts_trip_the_trigger(db):
-    for i in range(5):
-        await _accept(db, f"change {i}")
-    await _rate(db, 10)
 
     assert await ProfileRewriter(db).should_rewrite(SESSION) is True
 
 
-async def test_direct_edits_count_toward_the_paired_trigger(db):
+async def test_direct_edits_count_toward_the_changes_trigger(db):
     """A hand edit moves the profile as much as an accepted proposal does."""
     for i in range(3):
         await _accept(db, f"change {i}")
     for i in range(2):
         await _accept(db, f"edit {i}", kind="edit")
-    await _rate(db, 10)
 
     assert await ProfileRewriter(db).should_rewrite(SESSION) is True
 
@@ -162,7 +155,6 @@ async def test_an_edit_counts_once_toward_the_threshold(db):
     for i in range(3):
         await _accept(db, f"change {i}")
     await _accept(db, "edited by hand", kind="edit")
-    await _rate(db, 10)
     rewriter = ProfileRewriter(db)
 
     assert await rewriter.should_rewrite(SESSION) is False
@@ -274,6 +266,23 @@ async def test_run_applies_the_rewrite_and_records_the_new_anchor(db, monkeypatc
     assert "Rated Artist — Hated 0" in prompt
 
 
+async def test_run_hands_the_rewrite_the_accepted_lines_and_edit_summaries(db, monkeypatch):
+    """A chat proposal reaches the prompt as its "+ / -" lines; a hand edit,
+    which stores no diff, as the summary it was recorded with."""
+    llm = _ScriptedLLM([{"profile_text": "now leans jazz", "display_text": "jazz"}])
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
+    await _profile(db)
+    await _accept(db, "+ jazz\n- rock", diff={"added": ["jazz"], "removed": ["rock"]})
+    await _accept(db, 'ADDED:\n+ "blues"', kind="edit")
+    await _rate(db, 1)
+
+    await ProfileRewriter(db).run(SESSION)
+
+    user = llm.prompts[0][1].content
+    block = user.split("<accepted_changes>\n", 1)[1].split("\n</accepted_changes>", 1)[0]
+    assert block == '+ jazz\n- rock\nADDED:\n+ "blues"'
+
+
 async def test_a_failed_rewrite_leaves_the_profile_and_the_window_alone(db, monkeypatch):
     """A like must not fail because the profile provider is down."""
     monkeypatch.setattr(
@@ -291,6 +300,25 @@ async def test_a_failed_rewrite_leaves_the_profile_and_the_window_alone(db, monk
     stored = await profile_service.get_profile(db, SESSION)
     assert (stored.profile_text, stored.profile_version) == ("likes rock", 1)
     assert await db.scalar(select(func.count()).select_from(ProfileProposal)) == 0
+
+
+async def test_a_non_object_answer_falls_back_to_the_secondary_provider(db, monkeypatch):
+    """Valid JSON that isn't an object (a bare list) counts as a failed attempt,
+    so the fallback provider still gets a turn."""
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: _ScriptedLLM([[]]))
+    monkeypatch.setattr(
+        profile_service,
+        "get_fallback_llm_for_role",
+        lambda _role: _ScriptedLLM(
+            [{"profile_text": "now leans jazz", "display_text": "jazz"}]
+        ),
+    )
+    await _profile(db)
+    await _rate(db, 30)
+
+    outcome = await ProfileRewriter(db).run(SESSION)
+
+    assert (outcome.applied, outcome.display_text) == (True, "jazz")
 
 
 async def test_a_profile_edited_mid_rewrite_leaves_the_rewrite_unapplied(db, monkeypatch):

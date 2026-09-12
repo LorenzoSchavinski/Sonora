@@ -379,7 +379,7 @@ class _JsonLLM:
     def __init__(self, payload: dict):
         self._payload = payload
 
-    async def generate_json(self, _messages, temperature) -> dict:
+    async def generate_json(self, _messages, temperature, max_tokens=None) -> dict:
         return self._payload
 
 
@@ -387,13 +387,7 @@ def _stub_profile_llm(monkeypatch) -> None:
     monkeypatch.setattr(
         profile_service,
         "get_llm_for_role",
-        lambda _role: _JsonLLM(
-            {
-                "profile_text": "now likes jazz",
-                "display_text": "jazz",
-                "taste_features": {"genres": ["Jazz"], "instruments": ["Piano"]},
-            }
-        ),
+        lambda _role: _JsonLLM({"added": ["jazz"], "removed": ["rock"]}),
     )
 
 
@@ -421,16 +415,11 @@ async def test_no_persist_prepares_without_mutating_the_profile(
     record = RequestRecord(arms=requested(NO_PERSIST))
     loaded = await profile_service.get_profile(db, SESSION)
 
-    updated = await profile_service.update_from_feedback(
-        db, SESSION, "curto jazz", "curto jazz", record
-    )
+    updated = await profile_service.update_from_feedback(db, SESSION, "curto jazz", record)
 
     assert updated is not None
-    assert dict(updated.values) == {
-        "profile_text": "now likes jazz",
-        "display_text": "jazz",
-        "taste_features": '{"genres": ["jazz"], "instruments": ["piano"]}',
-    }
+    assert dict(updated.values) == {"display_text": "jazz"}
+    assert (updated.added, updated.removed) == (("jazz",), ("rock",))
     assert loaded.profile_text == "likes rock"
     assert loaded.display_text == "rock"
     assert loaded.taste_features == '{"genres": ["rock"]}'

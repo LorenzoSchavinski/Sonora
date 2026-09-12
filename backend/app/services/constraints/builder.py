@@ -39,6 +39,7 @@ from app.services.constraints.seed_resolution import (
 from app.services.fuzzy_genre import genres_overlap
 from app.services.memory_service import MemoryService
 from app.services.planner import PlanDecision
+from app.services.proposal_history import recent_chat_feedback
 from app.services.request_telemetry import RequestRecord, substage
 
 logger = logging.getLogger(__name__)
@@ -430,6 +431,9 @@ async def build_constraints(
         and focus is None
         and (not target_genres or bool(flags.genres_wanted.values))
     )
+    recent_feedback = (
+        await recent_chat_feedback(memory.db, session_id) if profile_background else []
+    )
     proposer = ProposerDirectives(
         active_blocklist=await memory.active_blocklist(session_id),
         profile_grounded_only=all_seeds_unresolved
@@ -445,6 +449,7 @@ async def build_constraints(
             _uniq(profile_core_artists) if profile_background else []
         ),
         profile_instruments=_uniq(profile_instruments) if profile_background else [],
+        recent_feedback=recent_feedback,
     )
 
     # The reply writer gets the taste whenever there is one, unlike the proposer's

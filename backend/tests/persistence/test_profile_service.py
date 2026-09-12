@@ -2,6 +2,8 @@
 the version conflict between concurrent editors, the pending-proposal block, and
 NO_PERSIST.
 """
+import json
+import logging
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
@@ -234,7 +236,13 @@ async def test_a_pending_proposal_blocks_a_display_text_edit(db, monkeypatch):
 
     assert raised.value.status_code == 409
     assert raised.value.detail == {
-        "pending_proposal": {"id": pending.id, "summary": _PENDING_SUMMARY}
+        "pending_proposal": {
+            "id": pending.id,
+            "summary": _PENDING_SUMMARY,
+            "added": [],
+            "removed": [],
+            "avoid_genres": [],
+        }
     }
     assert llm.calls == 0
     profile = await profile_service.get_profile(db, SESSION)
@@ -262,11 +270,75 @@ async def test_a_pending_proposal_blocks_a_catalog_only_edit(db):
 
     assert raised.value.status_code == 409
     assert raised.value.detail == {
-        "pending_proposal": {"id": pending.id, "summary": _PENDING_SUMMARY}
+        "pending_proposal": {
+            "id": pending.id,
+            "summary": _PENDING_SUMMARY,
+            "added": [],
+            "removed": [],
+            "avoid_genres": [],
+        }
     }
     profile = await profile_service.get_profile(db, SESSION)
     assert (profile.preferred_catalog, profile.profile_version) == ("spotify", 1)
     assert await _proposal_count(db) == 1
+
+
+async def test_a_pending_proposal_blocks_regenerating_the_profile_from_text(db, monkeypatch):
+    """A regenerated profile would strand the proposal exactly as an edit would,
+    so the request is refused before it spends a profile call."""
+    llm = _ScriptedLLM([])
+    monkeypatch.setattr(profile_api, "get_llm_for_role", lambda _role: llm)
+    db.add(UserProfile(session_id=SESSION, profile_text="likes rock", display_text="rock"))
+    await db.flush()
+    pending = await _hold_proposal(db)
+    await db.commit()
+
+    with pytest.raises(HTTPException) as raised:
+        await profile_api.generate_from_text(
+            profile_api.TextProfileRequest(description="I like jazz"),
+            session_id=SESSION,
+            db=db,
+        )
+
+    assert raised.value.status_code == 409
+    assert raised.value.detail == {
+        "pending_proposal": {
+            "id": pending.id,
+            "summary": _PENDING_SUMMARY,
+            "added": [],
+            "removed": [],
+            "avoid_genres": [],
+        }
+    }
+    assert llm.calls == 0
+    profile = await profile_service.get_profile(db, SESSION)
+    assert (profile.profile_text, profile.profile_version) == ("likes rock", 1)
+
+
+async def test_a_pending_proposal_blocks_regenerating_the_profile_from_a_playlist(
+    db, monkeypatch
+):
+    """Refused before the playlist is fetched: no network, no profile call."""
+    async def fetch(_url):
+        raise AssertionError("playlist fetched despite a pending proposal")
+
+    monkeypatch.setattr(profile_api, "extract_tracks_from_playlist", fetch)
+    db.add(UserProfile(session_id=SESSION, profile_text="likes rock", display_text="rock"))
+    await db.flush()
+    pending = await _hold_proposal(db)
+    await db.commit()
+
+    with pytest.raises(HTTPException) as raised:
+        await profile_api.generate_from_playlist(
+            profile_api.PlaylistProfileRequest(url="https://open.spotify.com/playlist/abc"),
+            session_id=SESSION,
+            db=db,
+        )
+
+    assert raised.value.status_code == 409
+    assert raised.value.detail["pending_proposal"]["id"] == pending.id
+    profile = await profile_service.get_profile(db, SESSION)
+    assert (profile.profile_text, profile.profile_version) == ("likes rock", 1)
 
 
 @pytest.mark.parametrize("accept", [False, True])
@@ -295,7 +367,8 @@ async def test_an_edit_goes_through_once_the_proposal_is_resolved(db, monkeypatc
 
 
 async def test_an_edit_that_fills_the_window_rewrites_the_profile(db, monkeypatch):
-    """With four changes and ten verdicts banked, this edit fills the window."""
+    """Four changes and ten verdicts are banked; this edit's own addition is the
+    5th accepted change, tripping the 30-verdicts-or-5-accepted-changes window."""
     llm = _ScriptedLLM(
         [_rewrite(), {"profile_text": "reconciled taste", "display_text": "jazz and blues"}]
     )
@@ -342,6 +415,175 @@ async def test_profile_edit_falls_back_to_the_raw_diff_when_the_llm_fails(
     assert len(recorded) == 1
     assert (recorded[0].kind, recorded[0].status) == ("edit", "accepted")
     assert '+ "now jazz only"' in recorded[0].summary
+
+
+async def test_a_chat_proposal_moves_only_the_display_text_lines(db, monkeypatch):
+    """The prompt answers with lines: additions are cleaned and appended, a
+    removal must name a shown line exactly, and the rest of the profile stays."""
+    llm = _ScriptedLLM([{"added": ["  jazz ", "jazz", ""], "removed": ["rock", "not shown"]}])
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
+    db.add(
+        UserProfile(
+            session_id=SESSION,
+            profile_text="likes rock",
+            display_text="rock\nno pagode",
+            taste_features='{"genres": ["rock"]}',
+        )
+    )
+    await db.commit()
+
+    update = await profile_service.update_from_feedback(db, SESSION, "agora curto jazz")
+
+    assert update.expected_version == 1
+    assert dict(update.values) == {"display_text": "no pagode\njazz"}
+    assert (update.added, update.removed) == (("jazz",), ("rock",))
+    # The call reads the shown summary and the message, never the full profile.
+    prompt = "\n".join(message.content for message in llm.prompts[0])
+    assert "rock\nno pagode" in prompt and "agora curto jazz" in prompt
+    assert "likes rock" not in prompt
+
+
+async def test_a_chat_proposal_with_no_usable_line_is_a_noop_not_a_failure(db, monkeypatch):
+    """Nothing added and a removal naming no shown line leave nothing to confirm,
+    but the provider did answer, so the call is served rather than failed."""
+    monkeypatch.setattr(
+        profile_service,
+        "get_llm_for_role",
+        lambda _role: _ScriptedLLM([{"added": [], "removed": ["not shown"]}]),
+    )
+    db.add(UserProfile(session_id=SESSION, profile_text="likes rock", display_text="rock"))
+    await db.commit()
+    record = RequestRecord()
+
+    update = await profile_service.update_from_feedback(db, SESSION, "oi", record)
+
+    assert update.is_noop
+    assert update.expected_version == 1
+    assert record.llm["profile"].served_model is not None
+
+
+async def test_a_chat_proposal_falls_back_when_the_primary_answers_a_non_object(
+    db, monkeypatch
+):
+    """Valid JSON that isn't an object (a bare list) counts as a failed attempt,
+    so the fallback provider still gets a turn."""
+    primary = _ScriptedLLM([[]])
+    fallback = _ScriptedLLM([{"added": ["jazz"], "removed": []}])
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: primary)
+    monkeypatch.setattr(profile_service, "get_fallback_llm_for_role", lambda _role: fallback)
+    db.add(UserProfile(session_id=SESSION, profile_text="likes rock", display_text="rock"))
+    await db.commit()
+
+    update = await profile_service.update_from_feedback(db, SESSION, "agora curto jazz")
+
+    assert update.added == ("jazz",)
+    assert primary.calls == 1
+
+
+async def test_a_chat_proposal_is_none_when_no_provider_answers(db, monkeypatch):
+    monkeypatch.setattr(
+        profile_service, "get_llm_for_role", lambda _role: _ScriptedLLM([RuntimeError("down")])
+    )
+    monkeypatch.setattr(profile_service, "get_fallback_llm_for_role", lambda _role: None)
+    db.add(UserProfile(session_id=SESSION, profile_text="likes rock", display_text="rock"))
+    await db.commit()
+
+    assert await profile_service.update_from_feedback(db, SESSION, "curto jazz") is None
+
+
+async def test_a_chat_proposal_strips_lines_and_drops_what_it_cannot_apply(
+    db, monkeypatch, caplog
+):
+    """Removals match shown lines whitespace-insensitively; an addition already
+    shown is not added twice; a removal naming nothing shown is dropped and
+    logged, without costing the valid parts."""
+    llm = _ScriptedLLM(
+        [{"added": ["no pagode", " jazz "], "removed": ["  rock", "not shown"]}]
+    )
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
+    db.add(
+        UserProfile(session_id=SESSION, profile_text="likes rock", display_text="rock \n no pagode")
+    )
+    await db.commit()
+
+    with caplog.at_level(logging.WARNING, logger="app.services.profile_service"):
+        update = await profile_service.update_from_feedback(db, SESSION, "agora curto jazz")
+
+    assert (update.added, update.removed) == (("jazz",), ("rock",))
+    assert dict(update.values) == {"display_text": "no pagode\njazz"}
+    assert "dropped removals naming no shown line: ['not shown']" in caplog.text
+
+
+async def test_a_chat_proposal_dedupes_blank_and_repeated_shown_lines(db, monkeypatch):
+    """A dirty display_text (blank lines, a repeated line) still removes cleanly
+    and does not carry the mess into the rewritten column."""
+    llm = _ScriptedLLM([{"added": [], "removed": ["likes rock"]}])
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
+    db.add(
+        UserProfile(
+            session_id=SESSION,
+            profile_text="likes jazz and rock",
+            display_text="likes jazz\n\nlikes jazz\nlikes rock",
+        )
+    )
+    await db.commit()
+
+    update = await profile_service.update_from_feedback(db, SESSION, "não curto mais rock")
+
+    assert dict(update.values) == {"display_text": "likes jazz"}
+
+
+async def test_a_chat_proposal_appends_the_rejected_genres_to_the_avoid_list(db, monkeypatch):
+    """The hard gate reads taste_features["avoid"], so a rejection is proposed as
+    a features write instead of waiting for the periodic rewrite."""
+    llm = _ScriptedLLM([{
+        "added": ["no pagode"],
+        "removed": [],
+        "avoid_genres": ["Pagode", "pagode", "ambient", ""],
+    }])
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
+    db.add(
+        UserProfile(
+            session_id=SESSION,
+            profile_text="likes rock",
+            display_text="rock",
+            taste_features='{"genres": ["rock"], "avoid": ["ambient"]}',
+        )
+    )
+    await db.commit()
+
+    update = await profile_service.update_from_feedback(db, SESSION, "odeio pagode")
+
+    assert update.avoid_genres == ("pagode",)
+    values = dict(update.values)
+    assert values["display_text"] == "rock\nno pagode"
+    assert json.loads(values["taste_features"]) == {
+        "genres": ["rock"],
+        "avoid": ["ambient", "pagode"],
+    }
+
+
+async def test_a_chat_proposal_rejecting_an_already_avoided_genre_is_a_noop(db, monkeypatch):
+    """The avoid list would not move, so there is nothing for the user to confirm."""
+    monkeypatch.setattr(
+        profile_service,
+        "get_llm_for_role",
+        lambda _role: _ScriptedLLM([{"added": [], "removed": [], "avoid_genres": ["Pagode"]}]),
+    )
+    db.add(
+        UserProfile(
+            session_id=SESSION,
+            profile_text="likes rock",
+            display_text="rock",
+            taste_features='{"avoid": ["pagode"]}',
+        )
+    )
+    await db.commit()
+
+    update = await profile_service.update_from_feedback(db, SESSION, "odeio pagode")
+
+    assert update.is_noop
+    assert update.avoid_genres == ()
 
 
 async def test_concurrent_profile_updates_do_not_lose_version(db):
@@ -413,6 +655,24 @@ async def test_full_rewrite_proposes_the_new_profile_against_the_read_version(
     assert stored.profile_version == 3
 
 
+async def test_full_rewrite_falls_back_when_the_primary_answers_a_non_object(
+    db, monkeypatch
+):
+    """Valid JSON that isn't an object (a bare list) counts as a failed attempt,
+    so the fallback provider still gets a turn."""
+    primary = _ScriptedLLM([[]])
+    fallback = _ScriptedLLM([{"profile_text": "now leans jazz", "display_text": "jazz"}])
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: primary)
+    monkeypatch.setattr(profile_service, "get_fallback_llm_for_role", lambda _role: fallback)
+    db.add(UserProfile(session_id=SESSION, profile_text="likes rock"))
+    await db.commit()
+
+    proposal = await profile_service.rewrite_profile(db, SESSION, ["curto jazz"], [], [])
+
+    assert dict(proposal.values)["profile_text"] == "now leans jazz"
+    assert primary.calls == 1
+
+
 async def test_full_rewrite_refuses_an_empty_profile_text(db, monkeypatch):
     """A blank profile_text would bump the version onto a profile that says nothing."""
     monkeypatch.setattr(
@@ -445,7 +705,7 @@ async def test_full_rewrite_hands_the_llm_the_changes_and_the_rated_tracks(
 
     text = "\n".join(message.content for message in llm.prompts[0])
     assert "likes rock" in text
-    assert "1. stop recommending pagode" in text
+    assert "stop recommending pagode" in text
     assert "Bill Evans — Waltz for Debby [jazz]" in text
     assert "Zeca Pagodinho — Deixa a Vida Me Levar [pagode]" in text
 

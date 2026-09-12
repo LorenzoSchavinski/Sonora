@@ -1,5 +1,6 @@
 from app.llm.base import LLMMessage
 from app.llm.prompts.taste_vocab import GENRES_CSV, INSTRUMENTS_CSV
+from app.services.proposal_history import MAX_ACCEPTED_CHANGES
 
 
 _GENERATION_SYSTEM_PROMPT = f"""Generate a music profile based on the user's description.
@@ -191,57 +192,41 @@ def build_profile_update_prompt_edit(
     ]
 
 
-_UPDATE_FEEDBACK_SYSTEM_PROMPT = """You maintain a user's music taste memory. The planner detected a DURABLE taste change stated in conversation (e.g. "remember that I hate pagode"). Integrate it into the full profile_text.
+_UPDATE_FEEDBACK_SYSTEM_PROMPT = """You maintain the short summary of a user's music taste. The planner detected a DURABLE taste change stated in conversation (e.g. "remember that I hate pagode"). Express it as lines added to and removed from <current_display_text>.
 
-The user may write in Portuguese; the profile stays in English. profile_text is the SOURCE OF TRUTH; display_text is a LOSSY summary.
+The user may write in Portuguese; the profile stays in English.
 
 UPDATE RULES:
-- Integrate ONLY what the feedback expresses. Do not invent adjacent preferences.
-- If the feedback contradicts an existing fact, the new feedback wins; remove the outdated fact.
-- PRESERVE all profile_text details the feedback does not touch.
-- Regenerate display_text as a fresh summary of the NEW profile_text.
-- Update taste_features from the feedback evidence and preserve still-valid existing information; use empty lists when neither the existing profile nor the feedback provides evidence.
-- avoid contains only explicit rejections (this feedback may add one).
-- For genres and instruments: preserve existing terms that remain valid and use ONLY controlled-vocabulary terms for any new additions. Permitted terms are the same vocabulary used when the profile was created (GENRES, INSTRUMENTS). Do not invent terms outside the vocabulary.
+- Capture ONLY what the message expresses. Do not invent adjacent preferences.
+- added: short new lines in the style of <current_display_text>, one fact each, in English.
+- removed: lines copied VERBATIM from <current_display_text>, ONLY when the message contradicts them. Never remove a line to rephrase it.
+- avoid_genres: genres the message explicitly rejects or asks to be excluded, as canonical lowercase English genre names. Empty otherwise.
+- All lists empty when the message states no durable change.
 
 Respond with JSON:
 {
-  "profile_text": "updated full profile in third person, English, running text",
-  "display_text": "fresh summary regenerated from the new profile_text, English, \\n-separated, max 20 lines",
-  "taste_features": {
-    "recommendation_brief": "<2-3 dense sentences: dominant sonic identity in concrete terms (genres, production, energy, mood); strongest artist anchors as reference; hard avoidances. no nationality labels unless user-stated>",
-    "genres": [<0-20 canonical vocab terms, with no minimum>],
-    "instruments": [<0-20 canonical vocab terms, with no minimum>],
-    "artists_core": ["<artists with 3+ tracks in playlist OR user-named central artists; preserve original capitalization>"],
-    "avoid": ["<only user-stated rejected genres or artists; inferred softer dislikes go in recommendation_brief>"]
-  }
+  "added": ["<new line>", ...],
+  "removed": ["<verbatim existing line>", ...],
+  "avoid_genres": ["<canonical lowercase english genre name>", ...]
 }
 
-profile_text: ONE STRING in third person. NEVER use dicts/lists/JSON inside.
-display_text: ONE STRING plain text, regenerated from profile_text. NEVER an array.
-taste_features: JSON OBJECT. Keep string lists evidence-based; preserve existing items that remain true. Empty lists if no info; do not invent."""
+All three fields are string lists, always present, empty when nothing applies. No other fields."""
 
 
 def build_profile_update_prompt_feedback(
-    current_profile: str,
-    current_features: dict | None,
-    feedback_summary: str,
+    current_display_text: str,
     raw_message: str,
 ) -> list[LLMMessage]:
-    """Conversational profile update: the planner's feedback_summary plus the
-    user's raw message, against the current profile."""
-    import json as _json
-    features_str = _json.dumps(current_features) if current_features else "{}"
+    """Conversational profile update: the user's raw message against the shown
+    summary, answered as the lines it adds and removes."""
     return [
         LLMMessage(role="system", content=_UPDATE_FEEDBACK_SYSTEM_PROMPT),
         LLMMessage(
             role="user",
             content=(
-                f"<current_profile>\n{current_profile}\n</current_profile>\n\n"
-                f"<current_features>\n{features_str}\n</current_features>\n\n"
-                f"<feedback_summary>\n{feedback_summary}\n</feedback_summary>\n\n"
+                f"<current_display_text>\n{current_display_text}\n</current_display_text>\n\n"
                 f"<user_message>\n{raw_message}\n</user_message>\n\n"
-                f"Integrate the feedback and produce updated profile_text, display_text, and taste_features."
+                f"List the lines to add and the lines to remove."
             ),
         ),
     ]
@@ -274,7 +259,7 @@ INSTRUMENTS: {INSTRUMENTS_CSV}
 
 HARD RULES:
 1. Write the new profile from scratch as one coherent third-person English text. Never append to or patch the old text: incremental edits accumulate contradictions the profile can no longer resolve.
-2. The accepted changes are explicit statements by the listener. Where a change conflicts with the old profile, the change wins and the contradicted fact is dropped; otherwise the listener's explicit statement is silently lost.
+2. The accepted changes are explicit statements by the listener, as summary lines they added (+) and removed (-). Where a change conflicts with the old profile, the change wins and the contradicted fact is dropped; otherwise the listener's explicit statement is silently lost.
 3. Liked and disliked tracks are evidence, not statements. Use them to sharpen or soften emphasis, and to fill artists_core or avoid ONLY when a pattern repeats (2 or more tracks by the same artist, or in the same genre). A single track never adds or removes an entry; otherwise one stray track rewrites a stable taste.
 4. Preserve every concrete detail of the old profile that no accepted change and no repeated evidence contradicts. A dropped detail is a favorite the listener loses without ever having rejected it.
 5. The listener may state changes in Portuguese; profile_text, display_text, and taste_features stay in English, because downstream prompts read English only.
@@ -288,14 +273,9 @@ EDGE RULES:
 
 Complete rewrite, never a patch. Accepted changes outrank the old profile. Track evidence counts only as a repeated pattern. Respond ONLY with valid JSON. No commentary, no markdown fences."""
 
-# Enough history to show a repeated pattern, short enough that the old profile
-# stays the spine of the new one.
-_MAX_ACCEPTED_CHANGES = 10
+# Enough rated tracks to show a repeated pattern, short enough that the old
+# profile stays the spine of the new one.
 _MAX_FEEDBACK_TRACKS = 30
-
-
-def _numbered_block(lines: list[str]) -> str:
-    return "\n".join(f"{i}. {line}" for i, line in enumerate(lines, 1)) if lines else "(none)"
 
 
 def _plain_block(lines: list[str]) -> str:
@@ -309,10 +289,10 @@ def build_profile_rewrite_prompt(
     liked: list[str],
     disliked: list[str],
 ) -> list[LLMMessage]:
-    """Full rewrite: the stored profile plus every change accepted and track
-    rated since the last rewrite. Liked/disliked are newest-first lines."""
+    """Full rewrite: the stored profile plus every change accepted (rendered
+    "+ / -" blocks, oldest first) and track rated (newest first) since the last."""
     import json as _json
-    changes = _numbered_block(accepted_changes[-_MAX_ACCEPTED_CHANGES:])
+    changes = _plain_block(accepted_changes[-MAX_ACCEPTED_CHANGES:])
     return [
         LLMMessage(role="system", content=_REWRITE_SYSTEM_PROMPT),
         LLMMessage(
