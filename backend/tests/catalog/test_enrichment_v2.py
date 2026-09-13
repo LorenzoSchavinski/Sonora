@@ -67,6 +67,7 @@ async def test_first_source_wins_every_field(db, monkeypatch):
                 "genres": ["Rock"],
                 "country": "Brazil",
                 "instruments": ["guitar"],
+                "release_date": "1997-05-21",
             },
             "lastfm": {"tags": ["shoegaze"]},
             "deezer": {"genres": ["Pop"], "bpm": 120},
@@ -86,17 +87,73 @@ async def test_first_source_wins_every_field(db, monkeypatch):
     assert candidate.instruments == ["guitar"]
     assert candidate.country == "BR"
     assert candidate.release_year == 1997
-    # Discogs answers with genres and instruments and loses both; Deezer's one
-    # declared field was filled, so it was never called and its bpm never came.
-    assert chain.calls == ["musicbrainz", "lastfm", "discogs"]
+    # Deezer's one declared field and Discogs' gate are both genres, filled by
+    # MusicBrainz, so neither was called and Deezer's bpm never came.
+    assert chain.calls == ["musicbrainz", "lastfm"]
     assert candidate.bpm is None
     assert candidate.provenance == {
         "genres": "musicbrainz",
         "tags": "lastfm",
         "country": "musicbrainz",
         "instruments": "musicbrainz",
-        "release_year": "discogs",
+        "release_year": "musicbrainz",
     }
+
+
+async def test_discogs_is_skipped_once_genres_are_filled(db, monkeypatch):
+    """Genres alone gate Discogs: the fields it could still complete do not buy
+    two throttled calls."""
+    chain = _Chain(
+        monkeypatch,
+        {
+            "musicbrainz": {"genres": ["Rock"]},
+            "lastfm": {"tags": ["shoegaze"]},
+            "discogs": {"instruments": ["drums"], "release_date": "1997-05-21"},
+        },
+    )
+    candidate = _candidate()
+
+    await enrichment_v2.enrich_candidates([candidate], db)
+
+    assert chain.calls == ["musicbrainz", "lastfm"]
+    assert candidate.instruments == []
+    assert candidate.release_year is None
+
+
+async def test_discogs_runs_when_genres_are_still_empty(db, monkeypatch):
+    chain = _Chain(
+        monkeypatch,
+        {
+            "musicbrainz": {"country": "Brazil"},
+            "discogs": {"genres": ["Electronic"], "instruments": ["drums"]},
+        },
+    )
+    candidate = _candidate()
+
+    await enrichment_v2.enrich_candidates([candidate], db)
+
+    assert chain.calls == ["musicbrainz", "lastfm", "deezer", "discogs"]
+    assert candidate.genres == ["Electronic"]
+    assert candidate.instruments == ["drums"]
+    assert candidate.provenance["genres"] == "discogs"
+
+
+async def test_discogs_spends_at_most_its_batch_limit(db, monkeypatch):
+    """Past the limit the batch skips Discogs rather than queueing every leftover
+    track behind the throttle until each one times out."""
+    limit = enrichment_v2._DISCOGS_BATCH_LIMIT
+    chain = _Chain(monkeypatch, {"discogs": {"genres": ["Electronic"]}})
+    candidates = [
+        CandidateTrack(
+            source="deezer", source_id=str(i), title=f"{TITLE} {i}", artist=ARTIST
+        )
+        for i in range(limit + 2)
+    ]
+
+    await enrichment_v2.enrich_candidates(candidates, db)
+
+    assert chain.calls.count("discogs") == limit
+    assert sum(1 for candidate in candidates if candidate.genres) == limit
 
 
 async def test_musicbrainz_unavailable_is_typed_and_candidate_survives(db, monkeypatch):

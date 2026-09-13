@@ -6,8 +6,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
 
-# The language display_text is written in and replies are spoken in;
-# profile_text and taste_features stay English for the downstream prompts.
+# The language replies are spoken in and the summary is shown in; the stored
+# profile stays English for the downstream prompts.
 LANGUAGES = ("en", "pt-BR")
 Language = Literal["en", "pt-BR"]
 
@@ -19,6 +19,8 @@ class UserProfile(Base):
     session_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     profile_text: Mapped[str] = mapped_column(Text, default="")
     display_text: Mapped[str] = mapped_column(Text, default="")
+    # display_text translated line by line; None until a pt-BR profile fills it.
+    display_text_pt: Mapped[str | None] = mapped_column(Text, nullable=True)
     taste_features: Mapped[str] = mapped_column(Text, default="{}")  # JSON string
     preferred_catalog: Mapped[str] = mapped_column(String(16), default="deezer", nullable=False)
     language: Mapped[Language] = mapped_column(

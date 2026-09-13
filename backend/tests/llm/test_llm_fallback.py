@@ -86,5 +86,5 @@ async def test_the_profile_proposal_reaches_its_fallback(db, monkeypatch):
     )
 
     assert dict(update.values) == {"display_text": "rock\nnow likes jazz"}
-    assert update.added == ("now likes jazz",)
+    assert update.diff.added == ("now likes jazz",)
     assert fallback_counts() == {"llm_fallback_profile": 1}

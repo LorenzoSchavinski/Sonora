@@ -12,12 +12,14 @@ from sqlalchemy import select
 from app.api import profile_confirm
 from app.models.profile import UserProfile
 from app.models.profile_proposal import ProfileProposal
-from app.services import profile_service
+from app.services import profile_display, profile_service
 from app.services.memory_service import MemoryService
+from app.services.profile_diff import TASTE_LISTS, FeatureMoves, ProfileDiff
 from app.services.profile_service import ProfileUpdate
-from app.services.proposal_service import ProposalService, proposal_fields
+from app.services.proposal_service import ProposalService, proposal_fields, stored_diff
 
 SESSION = "confirm-session"
+NO_MOVES = {name: {"add": [], "remove": []} for name in TASTE_LISTS}
 
 
 class _RewriteLLM:
@@ -127,6 +129,47 @@ async def test_accept_applies_the_values_and_bumps_the_version(db, session_facto
     resolved = await _stored(session_factory, ProfileProposal)
     assert resolved.status == "accepted"
     assert resolved.resolved_at is not None
+
+
+async def test_accept_refills_the_translation_of_a_portuguese_profile(
+    db, session_factory, monkeypatch
+):
+    """The accepted lines are English; the pt-BR profile shows their translation."""
+    calls: list[tuple[list[str], str]] = []
+
+    async def translate_lines(lines, target):
+        calls.append((lines, target))
+        return [f"{line} em português" for line in lines]
+
+    monkeypatch.setattr(profile_display, "translate_lines", translate_lines)
+    db.add(
+        UserProfile(
+            session_id=SESSION,
+            profile_text="likes rock",
+            display_text="rock",
+            display_text_pt="rock em português",
+            language="pt-BR",
+        )
+    )
+    await db.flush()
+    proposal = await ProposalService(db).propose(
+        SESSION,
+        ProfileUpdate(
+            expected_version=1,
+            values=(("display_text", "jazz"),),
+            diff=ProfileDiff(added=("jazz",), removed=("rock",)),
+        ),
+        kind="chat",
+        summary="+ jazz\n- rock",
+    )
+    await db.commit()
+
+    body = await _confirm(db, proposal.id, accept=True)
+
+    assert body["display_text"] == "jazz em português"
+    assert calls == [(["jazz"], "pt-BR")]
+    stored = await _stored(session_factory, UserProfile)
+    assert (stored.display_text, stored.display_text_pt) == ("jazz", "jazz em português")
 
 
 async def test_reject_leaves_the_profile_untouched(db, session_factory):
@@ -246,8 +289,7 @@ async def test_an_edited_accept_records_the_lines_the_user_kept(db, session_fact
         ProfileUpdate(
             expected_version=1,
             values=(("display_text", "no pagode\njazz\nblues"),),
-            added=("jazz", "blues"),
-            removed=("rock",),
+            diff=ProfileDiff(added=("jazz", "blues"), removed=("rock",)),
         ),
         kind="chat",
         summary="+ jazz\n+ blues\n- rock",
@@ -258,12 +300,68 @@ async def test_an_edited_accept_records_the_lines_the_user_kept(db, session_fact
         db, proposal.id, accept=True, edited={"display_text": "rock \nno pagode\n jazz "}
     )
 
-    assert body["display_text"] == "rock \nno pagode\n jazz"
+    assert body["display_text"] == "rock\nno pagode\njazz"
     resolved = await _stored(session_factory, ProfileProposal)
     assert json.loads(resolved.diff) == {
         "added": ["jazz"],
         "removed": [],
-        "avoid_genres": [],
+        "features": NO_MOVES,
+    }
+
+
+async def test_an_edited_accept_in_portuguese_stores_english_as_the_canonical(
+    db, session_factory, monkeypatch
+):
+    """A pt-BR user edits the card in Portuguese: kept lines map back to their
+    English, the typed line is translated, and display_text stays English."""
+    calls: list[tuple[list[str], str]] = []
+
+    async def translate_lines(lines, target):
+        calls.append((lines, target))
+        if target == "en":
+            return [line.removesuffix(" em português") for line in lines]
+        return [f"{line} em português" for line in lines]
+
+    monkeypatch.setattr(profile_display, "translate_lines", translate_lines)
+    db.add(
+        UserProfile(
+            session_id=SESSION,
+            profile_text="likes rock",
+            display_text="rock\nno pagode",
+            display_text_pt="rock em português\nsem pagode",
+            language="pt-BR",
+        )
+    )
+    await db.flush()
+    proposal = await ProposalService(db).propose(
+        SESSION,
+        ProfileUpdate(
+            expected_version=1,
+            values=(("display_text", "rock\nno pagode\njazz"),),
+            diff=ProfileDiff(added=("jazz",)),
+        ),
+        kind="chat",
+        summary="+ jazz",
+    )
+    await db.commit()
+
+    body = await _confirm(
+        db,
+        proposal.id,
+        accept=True,
+        edited={"display_text": "rock em português\nsem pagode\ncurte jazz em português"},
+    )
+
+    assert body["display_text"] == "rock em português\nsem pagode\ncurte jazz em português"
+    assert calls == [(["curte jazz em português"], "en")]
+    stored = await _stored(session_factory, UserProfile)
+    assert stored.display_text == "rock\nno pagode\ncurte jazz"
+    assert stored.display_text_pt == "rock em português\nsem pagode\ncurte jazz em português"
+    resolved = await _stored(session_factory, ProfileProposal)
+    assert json.loads(resolved.diff) == {
+        "added": ["curte jazz"],
+        "removed": [],
+        "features": NO_MOVES,
     }
 
 
@@ -286,32 +384,84 @@ async def _seed_rejection(db) -> ProfileProposal:
                 ("display_text", "rock\nno pagode"),
                 ("taste_features", '{"avoid": ["ambient", "pagode"]}'),
             ),
-            added=("no pagode",),
-            avoid_genres=("pagode",),
+            diff=ProfileDiff(added=("no pagode",), avoid=FeatureMoves(add=("pagode",))),
         ),
         kind="chat",
-        summary="+ no pagode\navoid: pagode",
+        summary="+ no pagode\n+ avoid: pagode",
     )
     await db.commit()
     return proposal
 
 
 async def test_accepting_a_rejection_lands_in_the_avoid_list(db, session_factory):
-    """The hard gate reads the stored avoid list, so the accept must write it."""
+    """The hard gate reads the stored avoid list, so the accept must write it;
+    profile_text is the rewrite's to change, not the proposal's."""
     proposal = await _seed_rejection(db)
-    assert proposal_fields(proposal)["avoid_genres"] == ["pagode"]
+    assert proposal_fields(proposal, stored_diff(proposal))["features"]["avoid"] == {
+        "add": ["pagode"], "remove": [],
+    }
 
     await _confirm(db, proposal.id, accept=True)
 
     stored = await _stored(session_factory, UserProfile)
+    assert stored.display_text == "rock\nno pagode"
     assert json.loads(stored.taste_features) == {"avoid": ["ambient", "pagode"]}
+    assert stored.profile_text == "likes rock"
+
+
+async def test_accepting_a_lift_moves_the_genre_out_of_avoid_and_into_genres(
+    db, session_factory
+):
+    """The values a lift proposes land as computed: the term leaves avoid and
+    joins genres, the other lists and profile_text hold."""
+    db.add(
+        UserProfile(
+            session_id=SESSION,
+            profile_text="likes rock, hates pagode",
+            display_text="rock",
+            taste_features='{"genres": ["rock"], "artists_core": ["Nirvana"], "avoid": ["pagode"]}',
+        )
+    )
+    await db.flush()
+    proposal = await ProposalService(db).propose(
+        SESSION,
+        ProfileUpdate(
+            expected_version=1,
+            values=(
+                ("display_text", "rock\ncurte pagode"),
+                (
+                    "taste_features",
+                    '{"genres": ["rock", "pagode"], "artists_core": ["Nirvana"], "avoid": []}',
+                ),
+            ),
+            diff=ProfileDiff(
+                added=("curte pagode",),
+                genres=FeatureMoves(add=("pagode",)),
+                avoid=FeatureMoves(remove=("pagode",)),
+            ),
+        ),
+        kind="chat",
+        summary="+ curte pagode\n+ genres: pagode\n- avoid: pagode",
+    )
+    await db.commit()
+
+    await _confirm(db, proposal.id, accept=True)
+
+    stored = await _stored(session_factory, UserProfile)
+    assert stored.display_text == "rock\ncurte pagode"
+    assert json.loads(stored.taste_features) == {
+        "genres": ["rock", "pagode"],
+        "artists_core": ["Nirvana"],
+        "avoid": [],
+    }
+    assert stored.profile_text == "likes rock, hates pagode"
 
 
 async def test_an_edited_avoid_list_keeps_the_rejection_and_recomputes_the_diff(
     db, session_factory
 ):
     """A user rewriting the avoid list on accept does not undo the rejection they
-    just stated, and the log claims only what the profile did not already avoid."""
+    just stated, and the log claims only what the profile did not already hold."""
     proposal = await _seed_rejection(db)
 
     await _confirm(db, proposal.id, accept=True, edited={"avoid": ["sertanejo"]})
@@ -322,7 +472,10 @@ async def test_an_edited_avoid_list_keeps_the_rejection_and_recomputes_the_diff(
     assert json.loads(resolved.diff) == {
         "added": ["no pagode"],
         "removed": [],
-        "avoid_genres": ["sertanejo", "pagode"],
+        "features": {
+            **NO_MOVES,
+            "avoid": {"add": ["sertanejo", "pagode"], "remove": ["ambient"]},
+        },
     }
 
 

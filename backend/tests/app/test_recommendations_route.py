@@ -23,10 +23,14 @@ from app.services import profile_service
 from app.services.memory_service import MemoryService
 from app.services.persistence_outbox import utc_now
 from app.services.planner import PlanDecision, TrackFeedback
+from app.services.profile_diff import TASTE_LISTS, FeatureMoves, ProfileDiff
 from app.services.profile_service import ProfileConflictError, ProfileUpdate
 from app.services.proposal_service import ProposalService
 from app.services.reply_text import text
 from app.services.request_telemetry import RequestRecord
+
+
+NO_MOVES = {name: {"add": [], "remove": []} for name in TASTE_LISTS}
 
 
 class _RewriteLLM:
@@ -316,8 +320,7 @@ async def test_update_profile_holds_a_proposal_and_leaves_the_profile(
             ProfileUpdate(
                 expected_version=1,
                 values=(("display_text", "jazz"),),
-                added=("jazz",),
-                removed=("rock",),
+                diff=ProfileDiff(added=("jazz",), removed=("rock",)),
             )
         ),
     )
@@ -337,14 +340,14 @@ async def test_update_profile_holds_a_proposal_and_leaves_the_profile(
         "summary": "+ jazz\n- rock",
         "added": ["jazz"],
         "removed": ["rock"],
-        "avoid_genres": [],
+        "features": NO_MOVES,
     }
     assert result["summary"] == text("profile_proposal", "en").format(summary="+ jazz\n- rock")
     assert json.loads(pending.values) == {"display_text": "jazz"}
     assert json.loads(pending.diff) == {
         "added": ["jazz"],
         "removed": ["rock"],
-        "avoid_genres": [],
+        "features": NO_MOVES,
     }
     stored = await _stored_profile(session_factory, "proposal-turn")
     assert (stored.profile_text, stored.display_text, stored.profile_version) == (
@@ -352,9 +355,9 @@ async def test_update_profile_holds_a_proposal_and_leaves_the_profile(
     )
 
 
-async def test_a_rejection_rides_in_the_proposal_summary_and_its_avoid_genres(db, monkeypatch):
-    """The gate enforces taste_features["avoid"], so the rejected genres are part
-    of what the user confirms, on their own line."""
+async def test_feature_moves_ride_in_the_proposal_summary_and_its_fields(db, monkeypatch):
+    """The gate enforces taste_features["avoid"], so the list moves are part of
+    what the user confirms, one line each, and the client gets them structured."""
     db.add(UserProfile(session_id="avoid-turn", profile_text="likes rock", display_text="rock"))
     await db.commit()
     monkeypatch.setattr(
@@ -372,8 +375,10 @@ async def test_a_rejection_rides_in_the_proposal_summary_and_its_avoid_genres(db
                     ("display_text", "rock\nno pagode"),
                     ("taste_features", '{"avoid": ["pagode", "sertanejo"]}'),
                 ),
-                added=("no pagode",),
-                avoid_genres=("pagode", "sertanejo"),
+                diff=ProfileDiff(
+                    added=("no pagode",),
+                    avoid=FeatureMoves(add=("pagode", "sertanejo")),
+                ),
             )
         ),
     )
@@ -384,11 +389,13 @@ async def test_a_rejection_rides_in_the_proposal_summary_and_its_avoid_genres(db
         db=db,
     )
 
-    assert result["proposal"]["summary"] == "+ no pagode\navoid: pagode, sertanejo"
-    assert result["proposal"]["avoid_genres"] == ["pagode", "sertanejo"]
-    assert result["summary"] == text("profile_proposal", "en").format(
-        summary="+ no pagode\navoid: pagode, sertanejo"
-    )
+    summary = "+ no pagode\n+ avoid: pagode\n+ avoid: sertanejo"
+    assert result["proposal"]["summary"] == summary
+    assert result["proposal"]["features"] == {
+        **NO_MOVES,
+        "avoid": {"add": ["pagode", "sertanejo"], "remove": []},
+    }
+    assert result["summary"] == text("profile_proposal", "en").format(summary=summary)
 
 
 async def test_the_proposal_reply_speaks_the_profiles_language(db, monkeypatch):
@@ -410,7 +417,9 @@ async def test_the_proposal_reply_speaks_the_profiles_language(db, monkeypatch):
         "update_from_feedback",
         _returns(
             ProfileUpdate(
-                expected_version=1, values=(("display_text", "jazz"),), added=("jazz",)
+                expected_version=1,
+                values=(("display_text", "jazz"),),
+                diff=ProfileDiff(added=("jazz",)),
             )
         ),
     )
@@ -511,7 +520,7 @@ async def test_a_pending_proposal_blocks_the_turn_before_the_planner(db, monkeyp
             "summary": "jazz instead of rock",
             "added": [],
             "removed": [],
-            "avoid_genres": [],
+            "features": NO_MOVES,
         }
     }
     assert planner_calls == []

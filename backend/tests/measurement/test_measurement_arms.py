@@ -420,7 +420,7 @@ async def test_no_persist_prepares_without_mutating_the_profile(
 
     assert updated is not None
     assert dict(updated.values) == {"display_text": "jazz"}
-    assert (updated.added, updated.removed) == (("jazz",), ("rock",))
+    assert (updated.diff.added, updated.diff.removed) == (("jazz",), ("rock",))
     assert loaded.profile_text == "likes rock"
     assert loaded.display_text == "rock"
     assert loaded.taste_features == '{"genres": ["rock"]}'

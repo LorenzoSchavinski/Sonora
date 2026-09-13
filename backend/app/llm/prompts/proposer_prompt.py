@@ -234,8 +234,8 @@ def build_proposer_prompt(
             )
         if directives.recent_feedback:
             lines.append(
-                "  Recent confirmed changes (+ added, - removed), not yet folded into "
-                "the lists above; where they conflict, these win:"
+                "  Recent confirmed changes (+ added line, - removed line), newer than the "
+                "profile they summarize; where they conflict, these win:"
             )
             lines.extend(f"    {line}" for line in directives.recent_feedback)
         lines.append(

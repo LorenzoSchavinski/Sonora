@@ -48,6 +48,16 @@ _REPLIES = {
             "esse artista. Pode me dizer qual das duas coisas você prefere?"
         ),
     },
+    "conflict_avoid": {
+        "en": (
+            "You told me you hate {genre}, but you're asking for it now. "
+            "Do you really want it?"
+        ),
+        "pt-BR": (
+            "Você me disse que odeia {genre}, mas está pedindo agora. "
+            "Quer mesmo?"
+        ),
+    },
     "conflict_genre": {
         "en": (
             "You asked for the genre {genre}, but also asked to exclude it. "

@@ -70,6 +70,9 @@ class Settings(BaseSettings):
     LASTFM_API_KEY: str = ""
     DISCOGS_TOKEN: str = ""
 
+    # DeepL free API; empty leaves pt-BR profile summaries in English.
+    DEEPL_API_KEY: str = ""
+
     # MusicBrainz (local DB enricher; primary source for genres/tags/release-date)
     MUSICBRAINZ_DB_URL: str = "postgresql://musicbrainz:musicbrainz@localhost:5432/musicbrainz_db"
     MUSICBRAINZ_ENABLED: bool = True
