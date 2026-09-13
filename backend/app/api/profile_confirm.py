@@ -10,6 +10,7 @@ from app.api.session import get_session_id
 from app.database import get_db
 from app.models.profile_proposal import ProfileProposal
 from app.services import profile_service
+from app.services.profile_display import shown_display_text
 from app.services.profile_rewrite import rewrite_if_due, rewrite_response_fields
 from app.services.profile_service import ProfileConflictError
 from app.services.proposal_service import EditedValues, ProposalNotFound, ProposalService
@@ -59,7 +60,7 @@ async def confirm_proposal(
             profile = await profile_service.get_profile(db, session_id)
             fields |= {
                 "profile_version": profile.profile_version,
-                "display_text": profile.display_text,
+                "display_text": shown_display_text(profile),
             }
     except ProposalNotFound as exc:
         raise HTTPException(status_code=404, detail="No pending proposal with that id.") from exc

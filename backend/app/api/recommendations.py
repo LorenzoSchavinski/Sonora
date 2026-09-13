@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
@@ -14,19 +15,22 @@ from app.api.session import get_session_id
 from app.catalog.mb_lookup import MusicBrainzUnavailable
 from app.database import get_db
 from app.llm.fallback_telemetry import drain_counts
+from app.models.profile import UserProfile
 from app.services import planner, profile_service, recommendation_service, responder
 from app.services.constraints import ConflictOverride, build_constraints
+from app.services.constraints.pending_conflict import confirms, take
+from app.services.fuzzy_genre import genres_overlap
 from app.services.memory_service import MemoryService, RecentRecommendation
 from app.services.planner import PlanDecision
 from app.services.proposer import ProposerFailure
+from app.services.profile_display import shown_diff
 from app.services.profile_rewrite import (
     RewriteOutcome,
     rewrite_if_due,
     rewrite_response_fields,
 )
 from app.services.profile_service import ProfileConflictError
-from app.services.proposal_history import diff_lines
-from app.services.proposal_service import ProposalService, proposal_fields
+from app.services.proposal_service import ProposalService, pending_fields, proposal_fields
 from app.services.reply_text import text
 from app.services.request_telemetry import RequestRecord, persisting
 from app.services.persistence_outbox import (
@@ -263,17 +267,15 @@ async def recommend(
         record.outcome = "skipped"
         record.emit()
         raise HTTPException(
-            status_code=409, detail={"pending_proposal": proposal_fields(pending)}
+            status_code=409,
+            detail={"pending_proposal": await pending_fields(pending, profile)},
         )
 
     try:
         # Emitted in the `finally`, not at any single exit: every planner action
         # owes exactly one row.
         try:
-            return await _planned_reply(
-                message, payload.limit, session_id, db, record,
-                profile.preferred_catalog, profile.language,
-            )
+            return await _planned_reply(message, payload.limit, session_id, db, record, profile)
         except BaseException as exc:
             # A turn that crashed or was cancelled emits a row like any other;
             # without this it would count as completed, with partial timings.
@@ -312,6 +314,26 @@ async def recommend(
         raise HTTPException(status_code=500, detail=_INTERNAL_FAILURE) from exc
 
 
+def _confirmed_avoid(
+    session_id: str, message: str, decision: PlanDecision, record: RequestRecord
+) -> tuple[PlanDecision, str | None]:
+    """The avoid term the listener just said yes to, with the turn made a recommend
+    carrying it: a bare "sim" gives the planner no cue to flag."""
+    term = take(session_id)
+    if term is None or not confirms(message):
+        return decision, None
+    wanted = decision.flags.genres_wanted
+    if not any(genres_overlap(genre, term) for genre in wanted.values):
+        wanted = replace(wanted, values=[*wanted.values, term])
+    decision = replace(
+        decision, action="recommend", followup_question=None, feedback_summary=None,
+        flags=replace(decision.flags, genres_wanted=wanted),
+    )
+    record.planner_action = "recommend"
+    record.conflict_override = "avoid_confirmed"
+    return decision, term
+
+
 async def _recommend(
     decision: PlanDecision,
     message: str,
@@ -321,12 +343,14 @@ async def _recommend(
     record: RequestRecord,
     preferred_catalog: str,
     language: str,
+    lifted_avoid: str | None,
 ) -> dict:
     """Constraint builder, then the v2 pipeline, for a planned recommend."""
     memory = MemoryService(db)
     with record.stage("constraint_builder"):
         constraints = await build_constraints(
-            decision, session_id, memory, record, language=language
+            decision, session_id, memory, record,
+            language=language, lifted_avoid=lifted_avoid,
         )
     # The builder's conflict override is authoritative: same ask_followup
     # envelope and persist path, and telemetry records the answered action.
@@ -378,10 +402,10 @@ async def _planned_reply(
     session_id: str,
     db: AsyncSession,
     record: RequestRecord,
-    preferred_catalog: str,
-    language: str,
+    profile: UserProfile,
 ) -> dict:
     """The message-carrying route: plan, then the pipeline or a fixed reply."""
+    preferred_catalog, language = profile.preferred_catalog, profile.language
     memory = MemoryService(db)
     with record.stage("planner"):
         # A session whose newest job hasn't durably succeeded has a pool too
@@ -408,6 +432,7 @@ async def _planned_reply(
         decision = await planner.plan(
             session_id, message, db, record, recent_recommendations=recent_labels(recent)
         )
+    decision, lifted_avoid = _confirmed_avoid(session_id, message, decision, record)
     # A verdict rides along whatever the turn asked for, so it lands before the
     # action branch and its result travels on every reply.
     rewrite_fields = rewrite_response_fields(
@@ -416,7 +441,8 @@ async def _planned_reply(
 
     if decision.action == "recommend":
         reply = await _recommend(
-            decision, message, limit, session_id, db, record, preferred_catalog, language
+            decision, message, limit, session_id, db, record,
+            preferred_catalog, language, lifted_avoid,
         )
         return reply | rewrite_fields
 
@@ -451,13 +477,9 @@ async def _planned_reply(
                 user_message=message,
             )
             return reply | rewrite_fields
+        shown = await shown_diff(profile, updated.diff)
         proposal = await ProposalService(db).propose(
-            session_id,
-            updated,
-            kind="chat",
-            summary="\n".join(
-                diff_lines(updated.added, updated.removed, updated.avoid_genres)
-            ),
+            session_id, updated, kind="chat", summary="\n".join(shown.lines())
         )
         if persisting(record):
             # Before the reply is enqueued: it announces a proposal the next turn
@@ -471,7 +493,7 @@ async def _planned_reply(
             record,
             user_message=message,
         )
-        return reply | {"proposal": proposal_fields(proposal)} | rewrite_fields
+        return reply | {"proposal": proposal_fields(proposal, shown)} | rewrite_fields
 
     # chitchat — a planner outage arrives as this action with a marker; answer
     # with the honest apology, never a generated reply.

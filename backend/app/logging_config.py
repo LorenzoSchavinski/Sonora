@@ -22,6 +22,10 @@ def configure_logging() -> None:
     level = getattr(logging, level_name, logging.INFO)
     logging.basicConfig(level=level, format=_LOG_FORMAT)
 
+    # httpx/httpcore log request URLs (incl. api_key query params) at INFO/DEBUG.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
     telemetry = logging.getLogger(TELEMETRY_LOGGER)
     if not telemetry.handlers:
         # Guarded: a second call would double every JSON line, and so every

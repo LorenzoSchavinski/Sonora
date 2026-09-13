@@ -11,7 +11,6 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from app.llm.prompts.profile_prompt import (
     build_profile_rewrite_prompt,
-    build_profile_update_prompt_edit,
     build_profile_update_prompt_feedback,
 )
 from app.llm.prompts.taste_vocab import (
@@ -23,6 +22,20 @@ from app.llm.base import LLMMessage, is_retryable, retry_delay_seconds
 from app.llm.fallback_telemetry import record_fallback
 from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
 from app.models.profile import UserProfile
+from app.services.profile_diff import (
+    TASTE_LISTS,
+    FeatureMoves,
+    ProfileDiff,
+    apply_moves,
+    moves_between,
+)
+from app.services.profile_display import (
+    display_lines,
+    drop_artist_list_lines,
+    english_edit,
+    shown_display_text,
+    translation_values,
+)
 from app.services.request_telemetry import (
     LLMStage,
     RequestRecord,
@@ -39,27 +52,29 @@ _RETRY_BACKOFF_SECONDS = 0.2
 # The empty diff: every changed line was blank/whitespace-only.
 _NO_CHANGES = "No changes detected."
 
-# A chat proposal is a few summary lines, so it gets a short leash.
-_FEEDBACK_MAX_TOKENS = 512
+# A chat proposal is a few summary lines plus four short move lists.
+_FEEDBACK_MAX_TOKENS = 768
+# Heads the rendered line edit the update prompt reads as the stated change.
+_EDIT_CHANGE_HEADING = "The user edited their summary by hand (+ added line, - removed line):"
 # A full rewrite emits every field from scratch, so it needs more room.
 _REWRITE_MAX_TOKENS = 4096
 
 # Controlled vocabularies the profile prompts bind genres/instruments to,
-# casefolded for the save-time drift warning.
+# casefolded for the save-time drift warning and the chat proposal's term drop.
 _GENRES_VOCAB = frozenset(g.casefold() for g in ALL_GENRES)
 _INSTRUMENTS_VOCAB = frozenset(i.casefold() for i in ALL_INSTRUMENTS)
+_VOCABS = {"genres": _GENRES_VOCAB, "instruments": _INSTRUMENTS_VOCAB}
 
 ProfileEditStatus = Literal["provider", "raw_fallback", "updated", "unchanged"]
 
 
 @dataclass(frozen=True)
 class AppliedEdit:
-    """A display_text edit that landed, for the caller to record. `summary` is the
-    diff the edit prompt was handed, so it is never the empty-diff placeholder."""
+    """A display_text edit that landed, for the caller to record."""
 
     values: dict[str, object]
     expected_version: int
-    summary: str
+    diff: ProfileDiff
 
 
 @dataclass
@@ -77,14 +92,11 @@ class ProfileEditOutcome:
 @dataclass(frozen=True)
 class ProfileUpdate:
     """A sparse profile rewrite, held as a proposal until the caller applies it.
-    added/removed are the display_text lines a chat proposal changes;
-    avoid_genres are the rejections it appends to taste_features["avoid"]."""
+    diff is what a chat proposal changes, from which its values were computed."""
 
     expected_version: int
     values: tuple[tuple[str, str], ...]
-    added: tuple[str, ...] = ()
-    removed: tuple[str, ...] = ()
-    avoid_genres: tuple[str, ...] = ()
+    diff: ProfileDiff = ProfileDiff()
 
     @property
     def is_noop(self) -> bool:
@@ -96,6 +108,11 @@ class ProfileConflictError(Exception):
     """A profile changed after this update read its version."""
 
 
+def _artists_core(features: object) -> list[str]:
+    """An answer's core-artist names, against which its summary lines are checked."""
+    return _diff_lines(features.get("artists_core")) if isinstance(features, dict) else []
+
+
 def _accepted_values(data: Mapping[str, object]) -> dict[str, object]:
     values: dict[str, object] = {}
     profile_text = data.get("profile_text")
@@ -103,7 +120,11 @@ def _accepted_values(data: Mapping[str, object]) -> dict[str, object]:
         values["profile_text"] = profile_text
     display_text = data.get("display_text")
     if isinstance(display_text, str) and display_text.strip():
-        values["display_text"] = display_text
+        values["display_text"] = "\n".join(
+            drop_artist_list_lines(
+                display_text.splitlines(), _artists_core(data.get("taste_features"))
+            )
+        )
     features = data.get("taste_features")
     if isinstance(features, dict):
         values["taste_features"] = json.dumps(_canonical_taste_features(features))
@@ -180,6 +201,7 @@ async def _apply_update(
         return profile
     if not persisting(record):
         return profile
+    values = {**values, **await translation_values(profile, values)}
     profile = await _compare_and_swap(db, profile, values)
     if commit:
         await db.commit()
@@ -249,6 +271,7 @@ async def save_profile(
             taste_features="{}",
             profile_version=1,
         )
+        values |= await translation_values(profile, values)
         for name, value in values.items():
             setattr(profile, name, value)
         db.add(profile)
@@ -266,99 +289,6 @@ def _preference_changes(
         for name, value in wanted.items()
         if value is not None and value != getattr(profile, name)
     }
-
-
-async def update_from_edit(
-    db: AsyncSession,
-    session_id: str,
-    edited_display: str,
-    record: RequestRecord | None = None,
-    *,
-    preferred_catalog: str | None = None,
-    language: str | None = None,
-    outcome: ProfileEditOutcome | None = None,
-) -> UserProfile | None:
-    """Reconcile profile_text and features against the user's display_text edit,
-    with the LLM regenerating display_text from the updated profile_text.
-    Commit is the caller's, so it can record the edit in the same transaction."""
-    profile = await get_profile(db, session_id)
-    if profile is None:
-        return None
-
-    old_display = profile.display_text or ""
-    edit_diff = _diff_display_text(old_display, edited_display)
-    preferences = _preference_changes(profile, preferred_catalog, language)
-    if edit_diff == _NO_CHANGES:
-        # Whitespace-only edits diff to nothing, so the rewrite would only
-        # overwrite display_text and bump profile_version for zero change.
-        if not preferences:
-            if outcome is not None:
-                outcome.status = "unchanged"
-            return profile
-        if outcome is not None:
-            # A preference flip is not a taste addition, so it leaves no applied edit.
-            outcome.status = "updated"
-        return await _apply_update(db, profile, preferences, record, commit=False)
-
-    try:
-        features_dict = json.loads(profile.taste_features) if profile.taste_features else {}
-    except ValueError:
-        features_dict = {}
-
-    messages = build_profile_update_prompt_edit(
-        profile.profile_text,
-        features_dict,
-        edit_diff,
-        language or profile.language,
-    )
-
-    try:
-        llm = get_llm_for_role("profile")
-        data = await llm.generate_json(messages, temperature=0.4)
-    except Exception as e:
-        logger.warning(f"Update LLM failed: {e}")
-        # Keep the user's edit, leave profile_text and features unchanged.
-        values: dict[str, object] = {"display_text": edited_display, **preferences}
-        expected_version = profile.profile_version
-        result = await _apply_update(db, profile, values, record, commit=False)
-        if outcome is not None:
-            outcome.status = "raw_fallback"
-            if persisting(record):
-                outcome.applied = AppliedEdit(
-                    values=values,
-                    expected_version=expected_version,
-                    summary=edit_diff,
-                )
-        return result
-
-    raw_profile_text = data.get("profile_text")
-    new_profile_text = raw_profile_text.strip() if isinstance(raw_profile_text, str) else ""
-    raw_display_text = data.get("display_text")
-    new_display_text = raw_display_text.strip() if isinstance(raw_display_text, str) else ""
-    new_features = data.get("taste_features")
-
-    values: dict[str, object] = {}
-    if new_profile_text:
-        values["profile_text"] = new_profile_text
-    if new_display_text:
-        values["display_text"] = new_display_text  # LLM-regenerated, not the user's raw edit
-    else:
-        values["display_text"] = edited_display
-    if isinstance(new_features, dict):
-        values["taste_features"] = json.dumps(_canonical_taste_features(new_features))
-    values.update(preferences)
-
-    expected_version = profile.profile_version
-    result = await _apply_update(db, profile, values, record, commit=False)
-    if outcome is not None:
-        outcome.status = "provider"
-        if persisting(record):
-            outcome.applied = AppliedEdit(
-                values=values,
-                expected_version=expected_version,
-                summary=edit_diff,
-            )
-    return result
 
 
 async def update_preferences(
@@ -404,11 +334,70 @@ def _stored_features(taste_features: str | None) -> dict:
     return features if isinstance(features, dict) else {}
 
 
-def _new_avoid_genres(raw: object, current_avoid: list[str]) -> list[str]:
-    """The answer's rejected genres, minus the ones the profile already avoids."""
-    known = {term.lower() for term in current_avoid}
-    genres = (line.lower() for line in _diff_lines(raw))
-    return list(dict.fromkeys(genre for genre in genres if genre not in known))
+def _taste_lists(features: dict) -> dict[str, list[str]]:
+    """The four lists a chat proposal may move terms in and out of."""
+    return {name: _diff_lines(features.get(name)) for name in TASTE_LISTS}
+
+
+def _validated_moves(
+    session_id: str, name: str, raw: object, current: list[str]
+) -> FeatureMoves:
+    """One list's {add, remove} answer as the code can apply it: additions not
+    already held, removals naming a held entry by its stored spelling, vocab terms only."""
+    moves = raw if isinstance(raw, dict) else {}
+    add, remove = _diff_lines(moves.get("add")), _diff_lines(moves.get("remove"))
+    vocab = _VOCABS.get(name)
+    if vocab is not None:
+        add = [canonical_taste_term(term) for term in add]
+        off_vocab = [term for term in add if term not in vocab]
+        if off_vocab:
+            logger.warning(
+                "Feedback update for session %s dropped off-vocabulary %s: %s",
+                session_id, name, off_vocab,
+            )
+        add = [term for term in add if term in vocab]
+    held = {entry.casefold(): entry for entry in current}
+    unknown = [term for term in remove if term.casefold() not in held]
+    if unknown:
+        # A removal that names nothing held would claim a change the user cannot see.
+        logger.warning(
+            "Feedback update for session %s dropped %s removals naming nothing held: %s",
+            session_id, name, unknown,
+        )
+    removals = dict.fromkeys(held[term.casefold()] for term in remove if term.casefold() in held)
+    additions: list[str] = []
+    for term in add:
+        if term.casefold() not in held:
+            held[term.casefold()] = term
+            additions.append(term)
+    return FeatureMoves(add=tuple(additions), remove=tuple(removals))
+
+
+def _feature_moves(
+    session_id: str, data: Mapping[str, object], lists: dict[str, list[str]]
+) -> dict[str, FeatureMoves]:
+    """The answer's list moves as the code can apply them; a missing or
+    malformed features object moves nothing."""
+    raw = data.get("features")
+    raw = raw if isinstance(raw, dict) else {}
+    return {
+        name: _validated_moves(session_id, name, raw.get(name), lists[name])
+        for name in TASTE_LISTS
+    }
+
+
+def _features_after(
+    features: dict, lists: dict[str, list[str]], diff: ProfileDiff
+) -> str | None:
+    """taste_features with the diff's moves applied, None when no list moved. The
+    hard gate reads the stored lists, so an accept cannot wait for the rewrite."""
+    moved = [name for name in TASTE_LISTS if diff.moves(name).add or diff.moves(name).remove]
+    if not moved:
+        return None
+    return json.dumps(_canonical_taste_features({
+        **features,
+        **{name: apply_moves(lists[name], diff.moves(name)) for name in moved},
+    }))
 
 
 def _require_json_object(data: object) -> dict:
@@ -437,44 +426,24 @@ async def _fallback_rewrite(
         return None
 
 
-async def update_from_feedback(
-    db: AsyncSession,
-    session_id: str,
-    raw_message: str,
-    record: RequestRecord | None = None,
-) -> ProfileUpdate | None:
-    """Conversational profile update: the planner routed a durable taste
-    statement here. Touches display_text and the avoid list. None means no
-    provider answered; a no-op update means one did and found nothing to change."""
-    # Scalar columns, not the ORM entity: preparation must not let profile
-    # normalization or a deferred write change the caller's object.
-    result = await db.execute(
-        select(
-            UserProfile.display_text,
-            UserProfile.taste_features,
-            UserProfile.profile_version,
-            UserProfile.language,
-        ).where(UserProfile.session_id == session_id)
-    )
-    row = result.one_or_none()
-    if row is None:
-        return None
-    display_text, taste_features, expected_version, language = row
-    messages = build_profile_update_prompt_feedback(display_text, raw_message, language)
-
+async def _profile_answer(
+    messages: list[LLMMessage], record: RequestRecord | None, max_tokens: int
+) -> tuple[dict | None, bool]:
+    """The profile role's JSON object answer and whether the fallback wrote it:
+    two attempts on the primary, then one on the fallback. None means no
+    provider answered."""
     data = None
-    from_fallback = False
     stage = llm_stage(record, "profile")
     for attempt in (1, 2):
         try:
             stage.attempts += 1
             llm = get_llm_for_role("profile")
             data = _require_json_object(await llm.generate_json(
-                messages, temperature=0.4, max_tokens=_FEEDBACK_MAX_TOKENS
+                messages, temperature=0.4, max_tokens=max_tokens
             ))
             break
         except Exception as e:
-            logger.warning(f"Feedback update LLM attempt {attempt} failed: {e}")
+            logger.warning(f"Profile LLM attempt {attempt} failed: {e}")
             if attempt == 1 and is_retryable(e):
                 delay = retry_delay_seconds(e, default=_RETRY_BACKOFF_SECONDS)
                 # None means the provider asked for longer than the hang-guard
@@ -485,49 +454,132 @@ async def update_from_feedback(
                     continue
             # A refusal answers the same way next time.
             break
+    if data is not None:
+        return data, False
+    data = await _fallback_rewrite(messages, stage, max_tokens)
+    return (data, True) if isinstance(data, dict) else (None, False)
+
+
+async def update_from_edit(
+    db: AsyncSession,
+    session_id: str,
+    edited_display: str,
+    record: RequestRecord | None = None,
+    *,
+    preferred_catalog: str | None = None,
+    language: str | None = None,
+    outcome: ProfileEditOutcome | None = None,
+) -> UserProfile | None:
+    """Apply the user's display_text edit verbatim, with the LLM naming only the
+    taste-list moves it implies. Commit is the caller's, which records the edit."""
+    profile = await get_profile(db, session_id)
+    if profile is None:
+        return None
+
+    preferences = _preference_changes(profile, preferred_catalog, language)
+    edited = display_lines(edited_display)
+    if edited == display_lines(shown_display_text(profile)):
+        if not preferences:
+            if outcome is not None:
+                outcome.status = "unchanged"
+            return profile
+        if outcome is not None:
+            # A preference flip is not a taste addition, so it leaves no applied edit.
+            outcome.status = "updated"
+        return await _apply_update(db, profile, preferences, record, commit=False)
+
+    current = display_lines(profile.display_text)
+    edited_english, values = await english_edit(profile, edited)
+    values |= preferences
+    lines = moves_between(current, edited_english)
+    if not (lines.add or lines.remove):
+        # Case, spacing or order alone: the lines land as written, no taste to extract.
+        if outcome is not None:
+            outcome.status = "updated"
+        return await _apply_update(db, profile, values, record, commit=False)
+
+    features = _stored_features(profile.taste_features)
+    lists = _taste_lists(features)
+    edit = ProfileDiff(added=lines.add, removed=lines.remove)
+    change = "\n".join([_EDIT_CHANGE_HEADING, *edit.lines()])
+    messages = build_profile_update_prompt_feedback("\n".join(current), lists, change)
+    data, from_fallback = await _profile_answer(messages, record, _FEEDBACK_MAX_TOKENS)
     if data is None:
-        data = await _fallback_rewrite(messages, stage, _FEEDBACK_MAX_TOKENS)
-        from_fallback = data is not None
-    if not isinstance(data, dict):
+        # The lines are the user's own words; only the list moves needed a provider.
+        logger.warning(
+            "Edit update for session %s lands its lines with no list moves", session_id
+        )
+    else:
+        served(record, "profile", by_fallback=from_fallback)
+    diff = ProfileDiff(
+        added=edit.added, removed=edit.removed, **_feature_moves(session_id, data or {}, lists)
+    )
+
+    taste_features = _features_after(features, lists, diff)
+    if taste_features is not None:
+        values["taste_features"] = taste_features
+    expected_version = profile.profile_version
+    result = await _apply_update(db, profile, values, record, commit=False)
+    if outcome is not None:
+        outcome.status = "provider" if data is not None else "raw_fallback"
+        if persisting(record):
+            outcome.applied = AppliedEdit(
+                values=values, expected_version=expected_version, diff=diff
+            )
+    return result
+
+
+async def update_from_feedback(
+    db: AsyncSession,
+    session_id: str,
+    raw_message: str,
+    record: RequestRecord | None = None,
+) -> ProfileUpdate | None:
+    """A durable taste statement as a display_text and taste-list update. None
+    means no provider answered; a no-op means one did and found nothing to change."""
+    # Scalar columns, not the ORM entity: preparation must not let profile
+    # normalization or a deferred write change the caller's object.
+    result = await db.execute(
+        select(
+            UserProfile.display_text,
+            UserProfile.taste_features,
+            UserProfile.profile_version,
+        ).where(UserProfile.session_id == session_id)
+    )
+    row = result.one_or_none()
+    if row is None:
+        return None
+    display_text, taste_features, expected_version = row
+    features = _stored_features(taste_features)
+    lists = _taste_lists(features)
+    messages = build_profile_update_prompt_feedback(display_text, lists, raw_message)
+    data, from_fallback = await _profile_answer(messages, record, _FEEDBACK_MAX_TOKENS)
+    if data is None:
         return None
     served(record, "profile", by_fallback=from_fallback)
 
-    current = list(dict.fromkeys(line for line in (l.strip() for l in display_text.splitlines()) if line))
-    added = [line for line in _diff_lines(data.get("added")) if line not in current]
-    # A removal that names no shown line would claim a change the user cannot see.
-    named = _diff_lines(data.get("removed"))
-    removed = [line for line in named if line in current]
-    if len(removed) < len(named):
-        logger.warning(
-            "Feedback update for session %s dropped removals naming no shown line: %s",
-            session_id, [line for line in named if line not in current],
-        )
-    features = _stored_features(taste_features)
-    current_avoid = _diff_lines(features.get("avoid"))
-    avoid_genres = _new_avoid_genres(data.get("avoid_genres"), current_avoid)
+    current = _diff_lines(display_text.splitlines())
+    moves = _feature_moves(session_id, data, lists)
+    added = drop_artist_list_lines(
+        _diff_lines(data.get("added")), [*lists["artists_core"], *moves["artists_core"].add]
+    )
+    lines = _validated_moves(
+        session_id,
+        "display_text",
+        {"add": added, "remove": data.get("removed")},
+        current,
+    )
+    diff = ProfileDiff(added=lines.add, removed=lines.remove, **moves)
 
     values: list[tuple[str, str]] = []
-    if added or removed:
-        kept = [line for line in current if line not in removed]
-        values.append(("display_text", "\n".join(kept + added)))
-    if avoid_genres:
-        # Written here rather than left to the periodic rewrite, so the hard gate
-        # enforces the rejection from the next turn on.
-        values.append((
-            "taste_features",
-            json.dumps(
-                _canonical_taste_features({**features, "avoid": current_avoid + avoid_genres})
-            ),
-        ))
+    if diff.added or diff.removed:
+        values.append(("display_text", "\n".join(apply_moves(current, lines))))
+    taste_features = _features_after(features, lists, diff)
+    if taste_features is not None:
+        values.append(("taste_features", taste_features))
     # Building this proposal stays pure for normal and no_persist requests alike;
     # the caller decides whether and when to apply it.
-    return ProfileUpdate(
-        expected_version=expected_version,
-        values=tuple(values),
-        added=tuple(added),
-        removed=tuple(removed),
-        avoid_genres=tuple(avoid_genres),
-    )
+    return ProfileUpdate(expected_version=expected_version, values=tuple(values), diff=diff)
 
 
 async def rewrite_profile(
@@ -547,13 +599,12 @@ async def rewrite_profile(
             UserProfile.profile_text,
             UserProfile.taste_features,
             UserProfile.profile_version,
-            UserProfile.language,
         ).where(UserProfile.session_id == session_id)
     )
     row = result.one_or_none()
     if row is None:
         return None
-    profile_text, taste_features, expected_version, language = row
+    profile_text, taste_features, expected_version = row
 
     messages = build_profile_rewrite_prompt(
         profile_text,
@@ -561,36 +612,9 @@ async def rewrite_profile(
         accepted_changes,
         liked,
         disliked,
-        language,
     )
-
-    data = None
-    from_fallback = False
-    stage = llm_stage(record, "profile")
-    for attempt in (1, 2):
-        try:
-            stage.attempts += 1
-            llm = get_llm_for_role("profile")
-            data = _require_json_object(await llm.generate_json(
-                messages, temperature=0.4, max_tokens=_REWRITE_MAX_TOKENS
-            ))
-            break
-        except Exception as e:
-            logger.warning(f"Profile rewrite LLM attempt {attempt} failed: {e}")
-            if attempt == 1 and is_retryable(e):
-                delay = retry_delay_seconds(e, default=_RETRY_BACKOFF_SECONDS)
-                # None means the provider asked for longer than the hang-guard
-                # cap, so skip the retry rather than sleep inside a request.
-                if delay is not None:
-                    stage.backoff_seconds += delay
-                    await asyncio.sleep(delay)
-                    continue
-            # A refusal answers the same way next time.
-            break
+    data, from_fallback = await _profile_answer(messages, record, _REWRITE_MAX_TOKENS)
     if data is None:
-        data = await _fallback_rewrite(messages, stage, _REWRITE_MAX_TOKENS)
-        from_fallback = data is not None
-    if not isinstance(data, dict):
         return None
 
     raw_profile_text = data.get("profile_text")
@@ -607,7 +631,9 @@ async def rewrite_profile(
 
     values: dict[str, object] = {"profile_text": new_profile_text}
     if new_display_text:
-        values["display_text"] = new_display_text
+        values["display_text"] = "\n".join(
+            drop_artist_list_lines(new_display_text.splitlines(), _artists_core(new_features))
+        )
     if isinstance(new_features, dict):
         values["taste_features"] = json.dumps(_canonical_taste_features(new_features))
 

@@ -28,9 +28,10 @@ from app.services.playlist_import_service import (
     extract_tracks_from_playlist,
     format_tracks_for_prompt,
 )
+from app.services.profile_display import shown_display_text
 from app.services.profile_rewrite import rewrite_if_due, rewrite_response_fields
 from app.services.profile_service import ProfileConflictError, ProfileEditOutcome
-from app.services.proposal_service import ProposalService, proposal_fields
+from app.services.proposal_service import ProposalService, pending_fields
 from app.services.request_telemetry import RequestRecord, persisting
 
 logger = logging.getLogger(__name__)
@@ -58,7 +59,7 @@ def _serialize(profile: UserProfile) -> dict:
         taste_features = {}
     return {
         "profile_text": profile.profile_text,
-        "display_text": profile.display_text,
+        "display_text": shown_display_text(profile),
         "taste_features": taste_features,
         "profile_version": profile.profile_version,
         "preferred_catalog": profile.preferred_catalog,
@@ -90,12 +91,14 @@ async def _refuse_pending_proposal(db: AsyncSession, session_id: str) -> None:
     version it was prepared against and leave its confirm to CAS-fail."""
     try:
         pending = await ProposalService(db).pending(session_id)
+        if pending is None:
+            return
+        profile = await profile_service.get_profile(db, session_id)
     except SQLAlchemyError as exc:
         raise _database_failure(exc) from exc
-    if pending is not None:
-        raise HTTPException(
-            status_code=409, detail={"pending_proposal": proposal_fields(pending)}
-        )
+    raise HTTPException(
+        status_code=409, detail={"pending_proposal": await pending_fields(pending, profile)}
+    )
 
 
 async def _generate_profile(
@@ -154,7 +157,7 @@ async def generate_from_text(
     # switch the pipeline writes under, so every commit site checks it.
     record = RequestRecord()
     await _refuse_pending_proposal(db, session_id)
-    messages = build_profile_generation_prompt(payload.description, payload.language)
+    messages = build_profile_generation_prompt(payload.description)
     data = await _generate_profile(messages, "text")
 
     try:
@@ -205,7 +208,7 @@ async def generate_from_playlist(
         raise HTTPException(status_code=400, detail="Playlist too short. At least 3 tracks required.")
 
     tracks_text = format_tracks_for_prompt(tracks)
-    messages = build_playlist_profile_prompt(tracks_text, payload.language)
+    messages = build_playlist_profile_prompt(tracks_text)
     data = await _generate_profile(messages, "playlist")
 
     # One commit covers both writes: a failed seen-tracks insert must not leave
@@ -318,7 +321,8 @@ async def edit_profile(
                 status="accepted",
                 values=outcome.applied.values,
                 expected_version=outcome.applied.expected_version,
-                summary=outcome.applied.summary,
+                summary="\n".join(outcome.applied.diff.lines()),
+                diff=outcome.applied.diff,
             )
             rewrite = await rewrite_if_due(db, session_id, record)
         # Profile row, recorded addition and any rewrite land together or not at all.

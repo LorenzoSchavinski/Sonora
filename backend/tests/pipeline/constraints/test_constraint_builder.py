@@ -15,9 +15,9 @@ from app.llm.prompts import responder_prompt
 from app.llm.prompts.proposer_prompt import build_proposer_prompt
 from app.models.profile import UserProfile
 from app.models.profile_proposal import ProfileProposal
-from app.services import shortage_causes
+from app.services import profile_service, shortage_causes
 from app.services.constraints import ConflictOverride, ConstraintSet, build_constraints
-from app.services.constraints import builder, hints, seed_resolution
+from app.services.constraints import builder, hints, pending_conflict, seed_resolution
 from app.services.constraints.builder import song_block_keys
 from app.services.constraints.model import (
     HintList,
@@ -112,6 +112,7 @@ def catalog(monkeypatch) -> FakeCatalog:
         return fake.relationships
 
     async def similar_artists(artist, limit=10):
+        fake.calls["similar_artists"] += 1
         return fake.similar
 
     async def related_artists(artist, limit=10):
@@ -138,6 +139,15 @@ def catalog(monkeypatch) -> FakeCatalog:
 @pytest.fixture
 def memory(db) -> MemoryService:
     return MemoryService(db)
+
+
+@pytest.fixture(autouse=True)
+def no_pending_conflict():
+    """The pending avoid question is process-local, so no test inherits one."""
+    pending_conflict.take(SESSION)
+
+
+AVOID_FEATURES = '{"avoid": ["pagode", "sertanejo"]}'
 
 
 # -- conflicts -------------------------------------------------------------
@@ -195,6 +205,62 @@ async def test_fuzzy_genre_conflict_overrides(catalog, memory):
     assert out.followup_question == reply_text.text("conflict_genre", "en").format(
         genre="metalcore"
     )
+
+
+async def test_avoid_conflict_asks_before_any_lookup(db, catalog, memory):
+    """A wanted genre the profile avoids is asked about in the profile's language,
+    naming the first avoided term in profile order, before any external call; the
+    term waits for the next turn."""
+    db.add(UserProfile(session_id=SESSION, taste_features=AVOID_FEATURES))
+    await db.flush()
+    catalog.artists["radiohead"] = _artist_row("Radiohead", 3)
+    catalog.similar = ["Muse"]
+    out = await build_constraints(
+        _decision(
+            similar_to_artists=["Radiohead"],
+            genres_wanted=ScopedValues(values=["sertanejo", "pagode"]),
+        ),
+        SESSION, memory, language="pt-BR",
+    )
+    assert isinstance(out, ConflictOverride)
+    assert out.reason == "avoid_conflict"
+    assert out.followup_question == reply_text.text("conflict_avoid", "pt-BR").format(
+        genre="pagode"
+    )
+    assert catalog.calls["resolve_artist"] == 0
+    assert catalog.calls["similar_artists"] == 0
+    assert pending_conflict.take(SESSION) == "pagode"
+
+
+async def test_a_lifted_avoid_term_leaves_the_rest_gating(db, catalog, memory):
+    """The confirmed term alone leaves the gate for this turn; the profile keeps it."""
+    db.add(UserProfile(session_id=SESSION, taste_features=AVOID_FEATURES))
+    await db.flush()
+
+    out = await build_constraints(
+        _decision(genres_wanted=ScopedValues(values=["pagode"])),
+        SESSION, memory, lifted_avoid="pagode",
+    )
+
+    assert isinstance(out, ConstraintSet)
+    assert out.gates.avoid == ["sertanejo"]
+    assert out.ranker.target_genres == ["pagode"]
+    db.expire_all()
+    stored = await profile_service.get_profile(db, SESSION)
+    assert json.loads(stored.taste_features)["avoid"] == ["pagode", "sertanejo"]
+
+
+async def test_an_avoided_artist_never_asks(db, catalog, memory):
+    """avoid holds artist names too; those keep gating and never fill the
+    question's genre slot."""
+    db.add(UserProfile(session_id=SESSION, taste_features='{"avoid": ["Anitta"]}'))
+    await db.flush()
+    out = await build_constraints(
+        _decision(genres_wanted=ScopedValues(values=["pop"])), SESSION, memory
+    )
+    assert isinstance(out, ConstraintSet)
+    assert out.gates.avoid == ["Anitta"]
+    assert pending_conflict.take(SESSION) is None
 
 
 async def test_no_conflict_composes_a_constraint_set(catalog, memory):
@@ -683,14 +749,13 @@ async def _proposal(db, kind: str, status: str, summary: str, at: datetime, diff
     await db.flush()
 
 
-async def test_accepted_chat_changes_ride_with_the_profile_until_a_rewrite_folds_them(
+async def test_accepted_changes_ride_with_the_profile_until_a_rewrite_folds_them(
     db, catalog, memory
 ):
-    """A chat proposal moves display_text and the avoid list, so its "+ / -" lines
-    and its rejected genres reach the proposer beside the lagging profile lists.
-    A rewrite anchors older ones off; a hand edit already reconciled the profile
-    and a rejection changed nothing. Novelty drops them with the rest of the
-    profile grounding."""
+    """A chat proposal or a hand edit moves display_text and the taste lists, so
+    its summary lines and its spelled-out list moves reach the proposer beside the
+    lagging profile. A rewrite anchors older ones off and a rejection changed
+    nothing. Novelty drops them with the rest of the profile grounding."""
     await _store_profile(db)
     assert (await build_constraints(_decision(), SESSION, memory)).proposer.recent_feedback == []
 
@@ -698,14 +763,23 @@ async def test_accepted_chat_changes_ride_with_the_profile_until_a_rewrite_folds
     await _proposal(db, "chat", "accepted", "+ old", now - timedelta(days=2), {"added": ["old"], "removed": []})
     await _proposal(db, "rewrite", "applied", "rewritten", now - timedelta(days=1))
     await _proposal(
-        db, "chat", "accepted", "+ jazz\n- rock\navoid: pagode", now,
-        {"added": ["jazz"], "removed": ["rock"], "avoid_genres": ["pagode"]},
+        db, "chat", "accepted", "+ jazz\n- rock\n+ avoid: pagode", now,
+        {
+            "added": ["jazz"], "removed": ["rock"],
+            "features": {"genres": {"add": ["jazz"], "remove": []}, "avoid": {"add": ["pagode"], "remove": []}},
+        },
     )
-    await _proposal(db, "edit", "accepted", 'ADDED:\n+ "blues"', now)
+    await _proposal(
+        db, "edit", "accepted", "+ blues\n+ genres: blues", now,
+        {"added": ["blues"], "removed": [], "features": {"genres": {"add": ["blues"], "remove": []}}},
+    )
     await _proposal(db, "chat", "rejected", "+ pagode", now, {"added": ["pagode"], "removed": []})
 
     out = await build_constraints(_decision(), SESSION, memory)
-    assert out.proposer.recent_feedback == ["+ jazz", "- rock", "- pagode (avoid)"]
+    assert out.proposer.recent_feedback == [
+        "+ jazz", "- rock", "now likes genre: jazz", "now avoids: pagode",
+        "+ blues", "now likes genre: blues",
+    ]
 
     novelty_out = await build_constraints(_decision(wants_novelty=True), SESSION, memory)
     assert novelty_out.proposer.recent_feedback == []
@@ -823,34 +897,43 @@ async def test_conflicting_plan_returns_ask_followup_envelope(
     ]
 
 
-async def test_constraints_reach_the_generator(db, catalog, monkeypatch):
-    """The built ConstraintSet and the plan both arrive at
-    generate_recommendations."""
-    db.add(UserProfile(session_id=SESSION, profile_text="likes rock"))
-    await db.flush()
-    decision = _decision(genres_wanted=ScopedValues(values=["jazz"]))
+def _route_fakes(monkeypatch, plans: dict[str, PlanDecision]) -> dict:
+    """Script the planner per message and capture what reaches the generator."""
     captured = {}
 
     async def fake_plan(session_id, message, _db, _record=None, recent_recommendations=()):
-        return decision
+        return plans[message]
 
     async def fake_generate(
         message, limit, session_id, _db,
         plan=None, constraints=None, record=None, preferred_catalog=None,
         language=None,
     ):
-        captured["plan"] = plan
-        captured["constraints"] = constraints
-        captured["record"] = record
+        captured.update(plan=plan, constraints=constraints, record=record)
         return {"items": [], "summary": "ok", "source_counts": {}}
 
     monkeypatch.setattr(recommendations.planner, "plan", fake_plan)
     monkeypatch.setattr(
         recommendations.recommendation_service, "generate_recommendations", fake_generate
     )
-    payload = recommendations.RecommendationsRequest(message="quero jazz")
+    return captured
 
-    result = await recommendations.recommend(payload, session_id=SESSION, db=db)
+
+async def _chat(db, message: str) -> dict:
+    return await recommendations.recommend(
+        recommendations.RecommendationsRequest(message=message), session_id=SESSION, db=db
+    )
+
+
+async def test_constraints_reach_the_generator(db, catalog, monkeypatch):
+    """The built ConstraintSet and the plan both arrive at
+    generate_recommendations."""
+    db.add(UserProfile(session_id=SESSION, profile_text="likes rock"))
+    await db.flush()
+    decision = _decision(genres_wanted=ScopedValues(values=["jazz"]))
+    captured = _route_fakes(monkeypatch, {"quero jazz": decision})
+
+    result = await _chat(db, "quero jazz")
 
     assert result["summary"] == "ok"
     assert captured["plan"] is decision
@@ -861,3 +944,63 @@ async def test_constraints_reach_the_generator(db, catalog, monkeypatch):
     assert set(captured["record"].timings) == {
         "profile_load", "planner", "constraint_builder"
     }
+
+
+async def test_a_yes_after_the_avoid_question_lifts_that_term_for_the_turn(
+    db, catalog, monkeypatch
+):
+    """A bare "sim" the planner reads as chitchat becomes a recommend for the
+    genre asked about, with only that term lifted, and spends the question."""
+    db.add(UserProfile(session_id=SESSION, taste_features=AVOID_FEATURES, language="pt-BR"))
+    await db.flush()
+    captured = _route_fakes(monkeypatch, {
+        "quero pagode": _decision(genres_wanted=ScopedValues(values=["pagode"])),
+        "sim": PlanDecision(action="chitchat"),
+    })
+
+    asked = await _chat(db, "quero pagode")
+    assert asked["summary"] == reply_text.text("conflict_avoid", "pt-BR").format(
+        genre="pagode"
+    )
+
+    lifted = await _chat(db, "sim")
+    assert lifted["summary"] == "ok"
+    assert captured["plan"].action == "recommend"
+    assert captured["plan"].flags.genres_wanted.values == ["pagode"]
+    assert captured["constraints"].gates.avoid == ["sertanejo"]
+    assert captured["record"].planner_action == "recommend"
+    assert captured["record"].conflict_override == "avoid_confirmed"
+    assert pending_conflict.take(SESSION) is None
+
+
+async def test_a_no_after_the_avoid_question_keeps_the_gate(db, catalog, monkeypatch):
+    """A refusal spends the question and the turn proceeds as planned, with the
+    avoid list intact."""
+    db.add(UserProfile(session_id=SESSION, taste_features=AVOID_FEATURES))
+    await db.flush()
+    pending_conflict.remember(SESSION, "pagode")
+    captured = _route_fakes(monkeypatch, {
+        "não, jazz então": _decision(genres_wanted=ScopedValues(values=["jazz"])),
+    })
+
+    await _chat(db, "não, jazz então")
+
+    assert captured["constraints"].gates.avoid == ["pagode", "sertanejo"]
+    assert captured["record"].conflict_override is None
+    assert pending_conflict.take(SESSION) is None
+
+
+async def test_the_question_is_spent_by_whatever_turn_follows_it(
+    db, catalog, monkeypatch
+):
+    """Any next turn pops the pending term, so a later "sim" is only the
+    planner's own turn."""
+    db.add(UserProfile(session_id=SESSION, taste_features=AVOID_FEATURES))
+    await db.flush()
+    pending_conflict.remember(SESSION, "pagode")
+    question = PlanDecision(action="ask_followup", followup_question="Which artist?")
+    captured = _route_fakes(monkeypatch, {"valeu": question, "sim": question})
+
+    assert (await _chat(db, "valeu"))["summary"] == "Which artist?"
+    assert (await _chat(db, "sim"))["summary"] == "Which artist?"
+    assert captured == {}

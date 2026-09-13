@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.memory_service import MemoryService
+from app.services.profile_display import shown_display_text
 from app.services.profile_service import (
     ProfileConflictError,
     _apply_update,
@@ -115,7 +116,7 @@ class ProfileRewriter:
         )
         return RewriteOutcome(
             applied=True,
-            display_text=profile.display_text,
+            display_text=shown_display_text(profile),
             profile_version=profile.profile_version,
         )
 

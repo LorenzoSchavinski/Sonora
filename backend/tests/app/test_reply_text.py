@@ -20,6 +20,7 @@ def test_every_key_has_a_distinct_reply_per_language(key):
     ("profile_proposal", "{summary}"),
     ("conflict_artist", "{artist}"),
     ("conflict_genre", "{genre}"),
+    ("conflict_avoid", "{genre}"),
 ])
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_templates_keep_their_placeholder_in_every_language(key, placeholder, language):

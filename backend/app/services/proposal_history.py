@@ -9,47 +9,30 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.profile_proposal import ProfileProposal, ProposalKind
+from app.services.profile_diff import ProfileDiff
 
 # What the rewrite window counts as an addition.
 ADDITION_KINDS: tuple[ProposalKind, ...] = ("chat", "edit")
 # Newest accepted changes a prompt carries: enough to show a pattern, few enough
 # that the stored profile stays the spine.
 MAX_ACCEPTED_CHANGES = 10
-
-
-def diff_lines(
-    added: Sequence[str], removed: Sequence[str], avoid_genres: Sequence[str] = ()
-) -> list[str]:
-    """A change as the user reads it: the display_text diff, then one line for
-    the rejections, which name the avoid list rather than a shown line."""
-    lines = [f"+ {line}" for line in added] + [f"- {line}" for line in removed]
-    if avoid_genres:
-        lines.append(f"avoid: {', '.join(avoid_genres)}")
-    return lines
+# Lines one of them contributes: a hand edit may rewrite the whole summary, and
+# one such change must not fill the window on its own.
+MAX_CHANGE_LINES = 8
 
 
 @dataclass(frozen=True)
 class AcceptedChange:
-    added: tuple[str, ...]
-    removed: tuple[str, ...]
+    diff: ProfileDiff
     summary: str
-    avoid_genres: tuple[str, ...] = ()
 
     def lines(self) -> list[str]:
-        """Its diff; a recorded edit carries none and reads as its summary."""
-        lines = diff_lines(self.added, self.removed)
-        lines += [f"- {genre} (avoid)" for genre in self.avoid_genres]
-        return lines or [self.summary]
+        """Its diff as a prompt reads it, or its summary when the diff is empty."""
+        return (self.diff.sentences() or self.summary.splitlines())[:MAX_CHANGE_LINES]
 
 
 def _change(diff: str | None, summary: str) -> AcceptedChange:
-    stored = json.loads(diff) if diff else {}
-    return AcceptedChange(
-        added=tuple(stored.get("added", ())),
-        removed=tuple(stored.get("removed", ())),
-        summary=summary,
-        avoid_genres=tuple(stored.get("avoid_genres", ())),
-    )
+    return AcceptedChange(ProfileDiff.from_json(json.loads(diff) if diff else {}), summary)
 
 
 async def rewrite_anchor(db: AsyncSession, session_id: str) -> datetime | None:
@@ -90,8 +73,8 @@ async def accepted_changes_since(
 
 
 async def recent_chat_feedback(db: AsyncSession, session_id: str) -> list[str]:
-    """The "+ / -" lines of the newest chat proposals accepted since the last
-    rewrite: they moved display_text only, so the profile lists lag them."""
+    """The newest chat proposals and hand edits accepted since the last rewrite, as
+    a prompt reads them: they moved display_text and the taste lists, so profile_text lags them."""
     anchor = await rewrite_anchor(db, session_id)
-    changes = await accepted_changes_since(db, session_id, anchor, kinds=("chat",))
+    changes = await accepted_changes_since(db, session_id, anchor)
     return [line for change in changes[-MAX_ACCEPTED_CHANGES:] for line in change.lines()]

@@ -31,6 +31,7 @@ from app.services.constraints.model import (
     ResolvedSong,
     ResponderDirectives,
 )
+from app.services.constraints.pending_conflict import remember
 from app.services.constraints.seed_resolution import (
     gap_fill_bio,
     resolve_one_artist,
@@ -120,6 +121,26 @@ def _clean_vocab_list(raw) -> list[str]:
     ] if isinstance(raw, list) else []
 
 
+def _taste_features(profile) -> dict:
+    """Parsed taste_features; unreadable or non-object payloads read as empty."""
+    if profile is None:
+        return {}
+    try:
+        parsed = json.loads(profile.taste_features or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _avoided_genre(wanted: list[str], avoid: list[str]) -> str | None:
+    """First avoid term, in profile order, that a wanted genre overlaps. An avoid
+    entry naming an artist never overlaps a genre, so the artist path owns those."""
+    for term in avoid:
+        if any(genres_overlap(genre, term) for genre in wanted):
+            return term
+    return None
+
+
 def _completed(task: asyncio.Task) -> bool:
     # Resolvers catch their own lookup failures, so anything unfinished here is
     # hang-guard cancellation or an escaped surprise — same fallback either way.
@@ -166,6 +187,7 @@ async def build_constraints(
     record: RequestRecord | None = None,
     *,
     language: str = "en",
+    lifted_avoid: str | None = None,
 ) -> ConstraintSet | ConflictOverride:
     if decision.action != "recommend":
         raise ValueError(
@@ -173,6 +195,22 @@ async def build_constraints(
         )
     flags = decision.flags
     degraded: list[str] = []
+
+    # Local read before any external call: a wanted genre the profile avoids ends
+    # the turn with a question, and the confirming turn lifts that one term.
+    profile_features = _taste_features(
+        await profile_service.get_profile(memory.db, session_id)
+    )
+    profile_avoid = [
+        term for term in _clean_list(profile_features.get("avoid")) if term != lifted_avoid
+    ]
+    avoided = _avoided_genre(flags.genres_wanted.values, profile_avoid)
+    if avoided is not None:
+        remember(session_id, avoided)
+        return ConflictOverride(
+            followup_question=text("conflict_avoid", language).format(genre=avoided),
+            reason="avoid_conflict",
+        )
 
     # Phase 1 — MB canonicalization in parallel under the hang guard. Excludes need
     # only a canonical name to compare on, so their Last.fm gap-fill is skipped.
@@ -302,29 +340,22 @@ async def build_constraints(
             degraded.append(f"seed_song_unblockable:{song.query_title}")
 
     # Phase 2 — parallel external fan-out under the same hang guard: hints, bio and
-    # track-tag gap-fill, plus the profile read the directives depend on.
-    profile_task = asyncio.create_task(
-        profile_service.get_profile(memory.db, session_id)
-    )
+    # track-tag gap-fill.
     hints = []
     hint_degraded: list[str] = []
     bio_degraded: list[str] = []
     with substage(record, "constraint_builder", "phase2"):
         if focus is None:
-            hints, _, profile = await asyncio.gather(
+            hints, _ = await asyncio.gather(
                 gather_hints(
                     kept_seeds, session_id, artist_blocks, hint_degraded,
                     hang_guard_s=_HANG_GUARD_S, record=record,
                 ),
                 _timed_bio(kept_seeds, seed_songs, bio_degraded, record),
-                profile_task,
             )
         else:
             # The focus artist's background feeds the responder context.
-            _, profile = await asyncio.gather(
-                _timed_bio([focus], [], bio_degraded, record),
-                profile_task,
-            )
+            await _timed_bio([focus], [], bio_degraded, record)
     degraded.extend([*hint_degraded, *bio_degraded])
     grounding = GroundingContext(
         seed_artists=kept_seeds, seed_songs=seed_songs, hints=hints
@@ -340,21 +371,9 @@ async def build_constraints(
             g for seed in kept_seeds for g in [*seed.genres, *seed.tags]
         )
 
-    profile_features: dict = {}
-    if profile is not None:
-        try:
-            parsed_features = json.loads(profile.taste_features or "{}")
-        except (TypeError, ValueError):
-            parsed_features = {}
-        if isinstance(parsed_features, dict):
-            profile_features = parsed_features
-
     profile_genres = _clean_vocab_list(profile_features.get("genres"))
     profile_core_artists = _clean_list(profile_features.get("artists_core"))
     profile_instruments = _clean_vocab_list(profile_features.get("instruments"))
-    # Durable rejections, enforced in the gates below on every branch, exactly
-    # like a per-turn exclusion.
-    profile_avoid = _clean_list(profile_features.get("avoid"))
     core_keys = _uniq(
         key
         for artist in profile_core_artists
@@ -363,8 +382,6 @@ async def build_constraints(
     )
     empty_profile = not profile_genres and not profile_core_artists
 
-    # Not built beside phase 1: Gates carries the profile's avoid list, which
-    # only arrives with the phase-2 profile read.
     gates = Gates(
         artist_blocks=artist_blocks,
         track_blocks=track_blocks,
@@ -380,6 +397,7 @@ async def build_constraints(
         # All country values unmappable → the flag degrades to inactive rather
         # than gating on nothing.
         country_gate=codes if (flags.countries.exclusive and codes) else None,
+        # Durable rejections, enforced on every branch like a per-turn exclusion.
         avoid=profile_avoid,
     )
     # All three maps are read once per turn and travel in RankerContext.

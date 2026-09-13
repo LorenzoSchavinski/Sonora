@@ -197,8 +197,8 @@ class ProposerDirectives:
     profile_genres: list[str] = field(default_factory=list)
     profile_core_artists: list[str] = field(default_factory=list)
     profile_instruments: list[str] = field(default_factory=list)
-    # "+ / -" lines of chat proposals accepted since the last rewrite: confirmed
-    # taste the lists above have not absorbed yet, so they win on conflict.
+    # "+ / -" lines of chat proposals and hand edits accepted since the last
+    # rewrite: confirmed taste newer than the profile, so they win on conflict.
     recent_feedback: list[str] = field(default_factory=list)
 
 
@@ -239,4 +239,4 @@ class ConstraintSet:
 class ConflictOverride:
     """Authoritative override — the route answers with the question."""
     followup_question: str         # deterministic English template naming the conflict
-    reason: str                    # "artist_conflict" | "genre_conflict"
+    reason: str                    # "artist_conflict" | "genre_conflict" | "avoid_conflict"
