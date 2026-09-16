@@ -4,11 +4,13 @@
   "provenance": {
     "cases_1_12": "TCC1 backend/scripts/compare_v2_vs_natural.py PROMPTS (the authoritative 12). TCC1's audit_v2_quality*.py carry drifted copies — two prompts reworded, one clause dropped. Do not re-import from those.",
     "cases_13_16": "TCC1 backend/scripts/proposer_bakeoff.py BR/PT bucket.",
+    "cases_21_23": "Live-test misses on the update_profile rule: a bare taste statement and one carrying an unrecognised token both routed to recommend. The third case pins the boundary they must not move.",
     "previous_home": "Sonora _tmp/nuance_grid_gate.py, where the checks were Python lambdas. Expectations below are the same assertions expressed declaratively so they can be versioned as data."
   },
   "groups": {
     "grid": "the nuance grid (default when the field is absent): regression gate, and the prompt battery the campaign's profile cohorts run",
-    "contradictory": "the contradictory-intent cohort: the turn must end as a clarifying question, caught either by the planner itself (ask_followup) or by the conflict validator (conflict_override on the telemetry row)"
+    "contradictory": "the contradictory-intent cohort: the turn must end as a clarifying question, caught either by the planner itself (ask_followup) or by the conflict validator (conflict_override on the telemetry row)",
+    "taste_statement": "the update_profile boundary: a durable taste statement with no request, against a request that merely carries one. No cohort claims this group, so the nuance-grid gate runs these cases and the campaign matrix does not"
   },
   "expectation_grammar": {
     "action": "required planner action",
@@ -208,6 +210,28 @@
             }
           }
         ]
+      }
+    },
+    {
+      "tag": "taste_statement_plain",
+      "prompt": "i think i really like metal",
+      "group": "taste_statement",
+      "expect": {"action": "update_profile"}
+    },
+    {
+      "tag": "taste_statement_unknown_token",
+      "prompt": "i liked icdd genres",
+      "group": "taste_statement",
+      "expect": {"action": "update_profile"},
+      "note": "'icdd' resolves to nothing; an unrecognised X must not turn a taste statement into a recommendation request."
+    },
+    {
+      "tag": "taste_statement_with_request",
+      "prompt": "i like metal, give me some",
+      "group": "taste_statement",
+      "expect": {
+        "action": "recommend",
+        "flags": {"genres_wanted.values": {"contains": "metal"}}
       }
     }
   ]

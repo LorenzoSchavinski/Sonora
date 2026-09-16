@@ -170,7 +170,7 @@
         });
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
-          throw new Error(err.detail || `HTTP ${res.status}`);
+          throw new Error((err.detail?.message ?? err.detail?.pending_proposal?.summary ?? err.detail?.code ?? err.detail) || `HTTP ${res.status}`);
         }
         const data = await res.json();
         render(data);

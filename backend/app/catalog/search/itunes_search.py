@@ -154,10 +154,6 @@ def _parse(item: dict) -> CandidateTrack:
     cover = provider_url(item.get("artworkUrl100"), _field("artworkUrl100"))
     if cover:
         cover = cover.replace("100x100bb", "600x600bb")
-    preview = provider_url(item.get("previewUrl"), _field("previewUrl"))
-    # iTunes serves DRM-protected previews as .p.m4a (audio/x-m4p); browsers can't play them.
-    if preview and (".p.m4a" in preview or preview.endswith(".m4p")):
-        preview = None
     duration_ms = provider_number(
         item.get("trackTimeMillis"),
         _field("trackTimeMillis"),
@@ -172,7 +168,7 @@ def _parse(item: dict) -> CandidateTrack:
         primary_artist=artist_name,
         album=provider_text(item.get("collectionName"), _field("collectionName")),
         cover_url=cover or None,
-        preview_url=preview,
+        preview_url=provider_url(item.get("previewUrl"), _field("previewUrl")),
         external_url=provider_url(item.get("trackViewUrl"), _field("trackViewUrl")),
         duration_ms=duration_ms,
         itunes_broad_genre=provider_text(

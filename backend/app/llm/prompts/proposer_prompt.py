@@ -124,6 +124,7 @@ def build_proposer_prompt(
         directives.profile_genres
         or directives.profile_core_artists
         or directives.profile_instruments
+        or directives.recent_feedback
     )
     lines = [
         "You are the proposer in a music recommendation workflow.",
@@ -231,6 +232,12 @@ def build_proposer_prompt(
                 " — a reference point, not a target: prefer their stylistic neighbors"
                 " and other artists in the same space."
             )
+        if directives.recent_feedback:
+            lines.append(
+                "  Recent confirmed changes (+ added line, - removed line), newer than the "
+                "profile they summarize; where they conflict, these win:"
+            )
+            lines.extend(f"    {line}" for line in directives.recent_feedback)
         lines.append(
             "  Propose tracks that fit this taste unless the intent above asks for "
             "something else."

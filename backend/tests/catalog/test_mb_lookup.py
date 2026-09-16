@@ -16,8 +16,12 @@ annotation order.
 Credit reduction: `_clean_title` and `_primary_artist` must never empty their
 input, since an emptied artist sent as NULL drops the artist constraint and
 resolves the seed to someone else.
+
+Pool status: a failed pool init is reported with the seconds left on its retry
+cooldown, not as a terminal state.
 """
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -156,3 +160,21 @@ async def test_annotation_order_only_matters_without_an_exact_match(monkeypatch)
 def test_a_reduction_never_empties_its_input():
     assert _clean_title("(feat. X)") == "(feat. X)"
     assert _primary_artist("feat. X") == "feat. X"
+
+
+# --- pool status carries the init-retry countdown ----------------------------
+
+
+def test_init_failed_reports_the_seconds_left_before_the_retry(monkeypatch):
+    """A failed init only disables MB for the cooldown, so /health must say when
+    the next lookup retries instead of reading as permanent."""
+    monkeypatch.setattr(
+        mb_lookup, "get_settings", lambda: SimpleNamespace(MUSICBRAINZ_ENABLED=True)
+    )
+    monkeypatch.setattr(mb_lookup, "_init_failed_at", 1000.0)
+    monkeypatch.setattr(mb_lookup.time, "monotonic", lambda: 1015.0)
+
+    assert mb_lookup.pool_status() == {
+        "status": "init_failed",
+        "retry_in": mb_lookup._POOL_INIT_RETRY_COOLDOWN_S - 15.0,
+    }

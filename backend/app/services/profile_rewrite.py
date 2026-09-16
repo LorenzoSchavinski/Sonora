@@ -2,13 +2,11 @@
 verdicts pile up since the last one."""
 import logging
 from dataclasses import dataclass
-from datetime import datetime
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.profile_proposal import ProfileProposal
 from app.services.memory_service import MemoryService
+from app.services.profile_display import shown_display_text
 from app.services.profile_service import (
     ProfileConflictError,
     _apply_update,
@@ -16,22 +14,18 @@ from app.services.profile_service import (
     get_profile,
     rewrite_profile,
 )
+from app.services.proposal_history import accepted_changes_since, rewrite_anchor
 from app.services.proposal_service import ProposalService
 from app.services.request_telemetry import RequestRecord, persisting
 
 logger = logging.getLogger(__name__)
 
-# Accepted additions (chat proposals or direct edits) the paired trigger needs. [TUNE]
+# Accepted additions (chat proposals or direct edits) that trip a rewrite. [TUNE]
 ACCEPTED_CHANGES_THRESHOLD = 5
-# Verdicts the paired trigger needs alongside those accepted changes. [TUNE]
-PAIRED_FEEDBACK_THRESHOLD = 10
 # Verdicts that trip a rewrite on their own, with no accepted change. [TUNE]
 FEEDBACK_THRESHOLD = 30
 
 _UNCHANGED_DISPLAY_SUMMARY = "Profile rewritten; the shown summary is unchanged."
-
-# What the window counts as an addition.
-_ADDITION_KINDS = ("chat", "edit")
 
 
 @dataclass(frozen=True)
@@ -48,50 +42,17 @@ class ProfileRewriter:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def anchor(self, session_id: str) -> datetime | None:
-        """When this session's last rewrite landed; None when none ever has, so
-        the window counts everything."""
-        return await self.db.scalar(
-            select(ProfileProposal.resolved_at)
-            .where(
-                ProfileProposal.session_id == session_id,
-                ProfileProposal.kind == "rewrite",
-                ProfileProposal.status == "applied",
-            )
-            .order_by(ProfileProposal.resolved_at.desc(), ProfileProposal.id.desc())
-            .limit(1)
-        )
-
-    async def _accepted_changes(
-        self, session_id: str, anchor: datetime | None
-    ) -> list[str]:
-        """Summaries of the additions accepted since the anchor, oldest first."""
-        statement = (
-            select(ProfileProposal.summary)
-            .where(
-                ProfileProposal.session_id == session_id,
-                ProfileProposal.kind.in_(_ADDITION_KINDS),
-                ProfileProposal.status == "accepted",
-            )
-            .order_by(ProfileProposal.resolved_at, ProfileProposal.id)
-        )
-        if anchor is not None:
-            statement = statement.where(ProfileProposal.resolved_at > anchor)
-        return list(await self.db.scalars(statement))
-
     async def should_rewrite(self, session_id: str) -> bool:
         """Whether this session's window has tripped either threshold."""
         # A pending proposal is prepared against the current profile_version; a
         # rewrite would strand it on a version it cannot apply to.
         if await ProposalService(self.db).pending(session_id) is not None:
             return False
-        anchor = await self.anchor(session_id)
+        anchor = await rewrite_anchor(self.db, session_id)
         feedbacks = await MemoryService(self.db).feedback_count_since(session_id, anchor)
         if feedbacks >= FEEDBACK_THRESHOLD:
             return True
-        if feedbacks < PAIRED_FEEDBACK_THRESHOLD:
-            return False
-        changes = await self._accepted_changes(session_id, anchor)
+        changes = await accepted_changes_since(self.db, session_id, anchor)
         return len(changes) >= ACCEPTED_CHANGES_THRESHOLD
 
     async def run(
@@ -103,14 +64,19 @@ class ProfileRewriter:
         if not persisting(record):
             return _NOT_APPLIED
 
-        anchor = await self.anchor(session_id)
-        changes = await self._accepted_changes(session_id, anchor)
+        anchor = await rewrite_anchor(self.db, session_id)
+        changes = await accepted_changes_since(self.db, session_id, anchor)
         liked, disliked = await MemoryService(self.db).feedback_tracks_since(
             session_id, anchor
         )
 
         update = await rewrite_profile(
-            self.db, session_id, changes, liked, disliked, record
+            self.db,
+            session_id,
+            ["\n".join(change.lines()) for change in changes],
+            liked,
+            disliked,
+            record,
         )
         if update is None:
             # A like must not fail because the profile provider is down; the
@@ -150,7 +116,7 @@ class ProfileRewriter:
         )
         return RewriteOutcome(
             applied=True,
-            display_text=profile.display_text,
+            display_text=shown_display_text(profile),
             profile_version=profile.profile_version,
         )
 

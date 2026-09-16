@@ -44,7 +44,8 @@ async def test_health_reports_sanitized_outbox_state_and_queue_metrics(monkeypat
         "schema_readiness",
         AsyncMock(return_value={"ready": True, "status": "ready"}),
     )
-    monkeypatch.setattr(main.mb_lookup, "pool_status", lambda: {"status": "ready"})
+    mb_status = {"status": "init_failed", "retry_in": 45.0}
+    monkeypatch.setattr(main.mb_lookup, "pool_status", lambda: mb_status)
     monkeypatch.setattr(
         main,
         "role_assignment",
@@ -57,6 +58,8 @@ async def test_health_reports_sanitized_outbox_state_and_queue_metrics(monkeypat
     # The worker not running is visible in the body, not the status code: the
     # app still serves requests (they enqueue durably) while the worker is down.
     assert result.status_code == 200
+    # The MB block is passed through verbatim, retry countdown included.
+    assert payload["musicbrainz"] == mb_status
     assert payload["persistence"] == {
         "worker": "stopping secret=[redacted]",
         "queue": {

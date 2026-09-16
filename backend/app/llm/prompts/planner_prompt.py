@@ -2,11 +2,12 @@ import re
 from collections.abc import Sequence
 
 from app.llm.base import LLMMessage
+from app.llm.prompts.language import language_name
 
 # One LLM call routes the request: an action plus the intent flags downstream
 # stages consume, at temperature 0.1. The planner never picks tracks.
 
-PLANNER_SYSTEM_PROMPT = """You are the planner of a music recommendation workflow.
+_PLANNER_RULES = """You are the planner of a music recommendation workflow.
 Read the user's message (with the recent conversation and profile summary) and
 emit ONE JSON object: an action plus structured intent flags. You never choose
 tracks — downstream stages retrieve and rank; you only extract intent.
@@ -24,7 +25,9 @@ HARD RULES:
 ACTIONS:
 - "recommend": the user wants music. Fill flags from the rules below.
 - "ask_followup": ONLY for an explicit contradiction or an intent that remains genuinely unresolvable after the backend contract. A named artist or song that the catalog cannot resolve is NOT an unresolvable request: keep action="recommend", preserve the bare reference in its flag, and let the later responder acknowledge it honestly. Put one clarification question in followup_question only when the intent itself cannot be acted on.
-- "update_profile": the user states a DURABLE taste change to remember ("pode salvar que eu odeio pagode", "I'm into jazz now, remember that"). Put what they expressed in feedback_summary, in the user's language. A one-off constraint for this request ("sem pagode hoje") is NOT a profile update — it is an exclude flag on a recommend action.
+- "update_profile": the user states a DURABLE taste change to remember ("pode salvar que eu odeio pagode", "I'm into jazz now, remember that"). Put what they expressed in feedback_summary. A one-off constraint for this request ("sem pagode hoje") is NOT a profile update — it is an exclude flag on a recommend action.
+  A plain statement about their own taste with NO request attached is update_profile too, with or without a memory cue: "I like X" / "I love X" / "I hate X" / "I don't like X" / "eu gosto de X" / "adoro X" / "odeio X" / "não curto X" / "lembra que..." / "anota que..." / "write that down" / "remember that". X may be a word you do not recognise — copy it as the user wrote it; an unknown X never blocks the action. A bare ARTIST name is the exception: it follows ARTIST BUCKETS below unless the message carries a memory cue.
+  A message that ASKS for songs stays "recommend" even when it carries a taste statement ("I like metal, give me some" / "gosto de metal, manda umas").
 - "chitchat": greeting, thanks, or off-topic talk with no music request.
 
 ARTIST BUCKETS (the verb decides — wrong bucket means wrong retrieval):
@@ -70,6 +73,15 @@ User: "me recomenda umas músicas tipo Chico Buarque, mas só MPB"
 User: "pode anotar aí que eu não curto sertanejo"
 {"action": "update_profile", "followup_question": null, "feedback_summary": "não curte sertanejo", "track_feedback": [], "flags": {"similar_to_artists": [], "similar_to_songs": [], "more_by_artist": null, "exclude_artists": [], "exclude_genres": [], "genres_wanted": {"values": [], "exclusive": false}, "countries": {"values": [], "exclusive": false}, "wants_novelty": false, "wants_fresh": false}}
 
+User: "i think i really like metal"
+{"action": "update_profile", "followup_question": null, "feedback_summary": "really likes metal", "track_feedback": [], "flags": {"similar_to_artists": [], "similar_to_songs": [], "more_by_artist": null, "exclude_artists": [], "exclude_genres": [], "genres_wanted": {"values": [], "exclusive": false}, "countries": {"values": [], "exclusive": false}, "wants_novelty": false, "wants_fresh": false}}
+
+User: "i liked avenged sevenfold genres"
+{"action": "update_profile", "followup_question": null, "feedback_summary": "liked avenged sevenfold genres", "track_feedback": [], "flags": {"similar_to_artists": [], "similar_to_songs": [], "more_by_artist": null, "exclude_artists": [], "exclude_genres": [], "genres_wanted": {"values": [], "exclusive": false}, "countries": {"values": [], "exclusive": false}, "wants_novelty": false, "wants_fresh": false}}
+
+User: "gosto de metal, manda umas músicas"
+{"action": "recommend", "followup_question": null, "feedback_summary": null, "track_feedback": [], "flags": {"similar_to_artists": [], "similar_to_songs": [], "more_by_artist": null, "exclude_artists": [], "exclude_genres": [], "genres_wanted": {"values": ["metal"], "exclusive": false}, "countries": {"values": [], "exclusive": false}, "wants_novelty": false, "wants_fresh": false}}
+
 <recent_recommendations>
 1. Slowdive — Alison
 2. Duster — Constellations
@@ -78,9 +90,9 @@ User: "pode anotar aí que eu não curto sertanejo"
 3. Cocteau Twins — Cherry-coloured Funk
 </recent_recommendations>
 User: "adorei a segunda, a última foi horrível, manda mais umas assim"
-{"action": "recommend", "followup_question": null, "feedback_summary": null, "track_feedback": [{"artist": "Grouper", "title": "Heavy Water", "sentiment": "positive"}, {"artist": "Cocteau Twins", "title": "Cherry-coloured Funk", "sentiment": "negative"}], "flags": {"similar_to_artists": [], "similar_to_songs": [], "more_by_artist": null, "exclude_artists": [], "exclude_genres": [], "genres_wanted": {"values": [], "exclusive": false}, "countries": {"values": [], "exclusive": false}, "wants_novelty": false, "wants_fresh": false}}
+{"action": "recommend", "followup_question": null, "feedback_summary": null, "track_feedback": [{"artist": "Grouper", "title": "Heavy Water", "sentiment": "positive"}, {"artist": "Cocteau Twins", "title": "Cherry-coloured Funk", "sentiment": "negative"}], "flags": {"similar_to_artists": [], "similar_to_songs": [], "more_by_artist": null, "exclude_artists": [], "exclude_genres": [], "genres_wanted": {"values": [], "exclusive": false}, "countries": {"values": [], "exclusive": false}, "wants_novelty": false, "wants_fresh": false}}"""
 
-SCHEMA (every field ALWAYS present, including flags on every action):
+_PLANNER_SCHEMA = """SCHEMA (every field ALWAYS present, including flags on every action):
 {
   "action": "recommend | ask_followup | update_profile | chitchat",
   "followup_question": "string, REQUIRED iff action=ask_followup, else null",
@@ -111,14 +123,23 @@ def _defuse(text: str) -> str:
     return _TAG_FORGERY.sub("", text)
 
 
+def _system_prompt(language: str) -> str:
+    return "\n\n".join([
+        _PLANNER_RULES,
+        f"LANGUAGE: followup_question and feedback_summary are written in {language}.",
+        _PLANNER_SCHEMA,
+    ])
+
+
 def build_planner_prompt(
     user_message: str,
     recent_messages: list[tuple[str, str]],
     profile_summary: str,
     recent_recommendations: Sequence[str] = (),
+    language: str = "en",
 ) -> list[LLMMessage]:
-    """Planner messages, both context blocks oldest first: (role, content) turns
-    that resolve "more like that", and the numbered labels track feedback names."""
+    """Planner messages, every context block oldest first: (role, content)
+    turns and the numbered recommendation labels."""
     parts: list[str] = []
     if profile_summary.strip():
         parts.append(
@@ -140,6 +161,6 @@ def build_planner_prompt(
         "Respond with JSON matching the schema."
     )
     return [
-        LLMMessage(role="system", content=PLANNER_SYSTEM_PROMPT),
+        LLMMessage(role="system", content=_system_prompt(language_name(language))),
         LLMMessage(role="user", content="\n\n".join(parts)),
     ]

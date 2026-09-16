@@ -14,6 +14,7 @@ from app.catalog.alias_index import TrackAliasIndex
 from app.catalog.enrichment_v2 import enrich_candidates
 from app.catalog.mb_lookup import MusicBrainzUnavailable
 from app.catalog.search.candidate import CandidateTrack
+from app.catalog.search.providers import enabled_providers
 from app.catalog.text_normalize import normalize_dedup_key
 from app.config import get_settings
 from app.llm.prompts.responder_prompt import ShortageFacts
@@ -70,16 +71,6 @@ _LIMIT_MAX = 10
 # Below this the top-up lane would fire; the lane is deferred behind
 # TOPUP_LANE_ENABLED. [TUNE]
 _TOPUP_TRIGGER = 12
-_KNOWN_PROVIDERS = ("deezer", "itunes", "youtube", "spotify")
-
-
-def _provider_order() -> list[str]:
-    raw = get_settings().CATALOG_PROVIDERS or ""
-    return [
-        provider
-        for provider in (part.strip().lower() for part in raw.split(","))
-        if provider in _KNOWN_PROVIDERS
-    ]
 
 
 def _source_counts(candidates: list[CandidateTrack]) -> dict[str, int]:
@@ -176,6 +167,8 @@ async def generate_recommendations(
     constraints: ConstraintSet,
     record: RequestRecord | None = None,
     outbox=None,
+    preferred_catalog: str | None = None,
+    language: str = "en",
 ) -> dict:
     """The pipeline: propose, verify, seen filter, enrich, gate, rank, respond,
     persist. `message` is the listener's own text, persisted beside the reply."""
@@ -243,7 +236,7 @@ async def generate_recommendations(
             return await _finish_v2(
                 message, plan, constraints, [], final_limit,
                 source_counts, memory, session_id, db, gate_batch=[], record=record,
-                outbox=outbox,
+                outbox=outbox, language=language,
             )
         proposals = batch.tracks
         proposer_counts = _proposer_drop_counts(batch)
@@ -256,10 +249,11 @@ async def generate_recommendations(
         with record.stage("verification"):
             verification = await verify_proposals(
                 proposals,
-                _provider_order(),
+                enabled_providers(),
                 per_name_limit=5,
                 record=record,
                 storefront_country=storefront_country,
+                preferred=preferred_catalog,
             )
         flat_candidates = verification.candidates
         funnel.update(_verification_counts(len(proposals), verification))
@@ -274,7 +268,7 @@ async def generate_recommendations(
         return await _finish_v2(
             message, plan, constraints, [], final_limit,
             source_counts, memory, session_id, db, gate_batch=[], record=record,
-            outbox=outbox,
+            outbox=outbox, language=language,
         )
 
     # The builder already read the blocklist this turn, so reuse it instead of
@@ -332,6 +326,7 @@ async def generate_recommendations(
         source_counts, memory, session_id, db, gate_batch=kept, ranked=ranked,
         record=record,
         outbox=outbox,
+        language=language,
     )
 
 
@@ -400,6 +395,7 @@ async def _finish_v2(
     ranked: Sequence[CandidateTrack] = (),
     record: RequestRecord,
     outbox=None,
+    language: str,
 ) -> dict:
     """Persistence tail shared by the zero paths and the normal path: respond,
     fold in the counters, persist. `ranked` is the full pre-slice ranking."""
@@ -420,7 +416,7 @@ async def _finish_v2(
         funnel["focus_not_indexed"] = 1
     response = await _respond_v2(
         user_message, plan, constraints, pool, limit,
-        gate_batch=gate_batch, record=record,
+        gate_batch=gate_batch, record=record, language=language,
     )
     if response.picks:
         constraints.memory = MemorySnapshot(
@@ -499,7 +495,7 @@ async def _finish_v2(
 
 
 async def _no_candidates_response(
-    user_message: str, constraints: ConstraintSet, record: RequestRecord
+    user_message: str, constraints: ConstraintSet, record: RequestRecord, language: str
 ) -> _V2Response:
     """The empty-handed reply: a real responder call in no-candidates mode fed the
     cause facts, with the English templates surviving only when that call fails."""
@@ -524,6 +520,7 @@ async def _no_candidates_response(
                 facts,
                 technical_failure=our_failure,
                 record=record,
+                language=language,
             )
         return _V2Response(picks=[], summary=summary, counts={"delivered": 0})
     except responder.ResponderFailure as exc:
@@ -560,6 +557,7 @@ async def _respond_v2(
     *,
     gate_batch: Sequence[CandidateTrack],
     record: RequestRecord,
+    language: str,
 ) -> _V2Response:
     """Shortage classification, responder call and pick repair. Never pads
     off-intent or relaxes gates: shortage ships honestly, delivered <= ranked."""
@@ -569,7 +567,7 @@ async def _respond_v2(
     gates = constraints.gates
 
     if ranked == 0:
-        return await _no_candidates_response(user_message, constraints, record)
+        return await _no_candidates_response(user_message, constraints, record, language)
 
     counts: dict[str, int] = {}
     shortage: ShortageFacts | None = None
@@ -602,6 +600,7 @@ async def _respond_v2(
                 profile=constraints.responder,
                 shortage=shortage,
                 record=record,
+                language=language,
             )
         raw_picks = payload.get("picks")
         # Non-blank by the responder's acceptance contract; a blank one raises
@@ -637,7 +636,7 @@ async def _respond_v2(
             "[recommend-v2] output validation repair delivered nothing out of %d "
             "ranked candidate(s); answering through the no-candidates path", ranked,
         )
-        empty = await _no_candidates_response(user_message, constraints, record)
+        empty = await _no_candidates_response(user_message, constraints, record, language)
         # Summed, not overwritten: both responder calls can degrade in one turn
         # and each activation is its own event. `delivered` is zero on both.
         for key, value in empty.counts.items():

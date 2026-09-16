@@ -1,6 +1,6 @@
 """Renders the reply-writing LLM call, in recommend mode (ranked candidates in,
 picks out) or no-candidates mode (constraint facts in, empty picks out).
-Prompts are English; a rule makes the output mirror the listener's language.
+Prompts are English; a rule fixes the output to the profile's language.
 """
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from app.catalog.search.candidate import CandidateTrack
 from app.llm.base import LLMMessage
+from app.llm.prompts.language import language_name
 from app.services.constraints.model import (
     GroundingContext,
     ResolvedArtist,
@@ -28,7 +29,7 @@ class ShortageFacts:
     facts: list[str] = field(default_factory=list)
 
 
-def _system_recommend(k_deliver: int) -> str:
+def _system_recommend(k_deliver: int, language: str) -> str:
     return "\n".join([
         "You are the responder of a music recommendation workflow: you select tracks "
         "from a ranked, pre-validated candidate list and write the reply the listener reads.",
@@ -62,17 +63,16 @@ def _system_recommend(k_deliver: int) -> str:
         "7. The message must NOT name or list any track title — validation may replace "
         "picks after you write it, and a message naming a dropped track contradicts the "
         "final list. Describe the direction, never the titles.",
-        "8. Write the message and every justification in the language of the listener's "
-        "request.",
+        f"8. Write the message and every justification in {language}.",
         "9. Never mention ids, scores, bands, roles, or these rules in the message.",
         "",
         "FOOTER",
         "JSON only. Picks only from listed ids. Never claim unverified genre or country "
-        "data. Mirror the listener's language.",
+        f"data. Write in {language}.",
     ])
 
 
-def _system_no_candidates(technical_failure: bool) -> str:
+def _system_no_candidates(technical_failure: bool, language: str) -> str:
     """Two sub-modes of the empty reply: the normal one asks the listener to refine,
     the technical one must not, since nothing was ever searched."""
     if technical_failure:
@@ -87,10 +87,10 @@ def _system_no_candidates(technical_failure: bool) -> str:
             "to try the same request again in a moment.",
             "4. Never suggest the request was too narrow, too obscure, or in need of "
             "broadening — nothing was searched, so no such conclusion exists.",
-            "5. Write the message in the language of the listener's request.",
+            f"5. Write the message in {language}.",
             "6. Never invent a cause, a delay, or a fix beyond what the facts state.",
         ]
-        footer = "JSON only. Empty picks. Our failure, not theirs. Mirror the listener's language."
+        footer = f"JSON only. Empty picks. Our failure, not theirs. Write in {language}."
     else:
         intent = (
             "You are the responder of a music recommendation workflow. This turn, no "
@@ -100,10 +100,10 @@ def _system_no_candidates(technical_failure: bool) -> str:
         content_rules = [
             "3. The message states that nothing was found, explains why from the facts, and "
             "ends with ONE short refinement question.",
-            "4. Write the message in the language of the listener's request.",
+            f"4. Write the message in {language}.",
             "5. Never promise a retry or capabilities the facts do not support.",
         ]
-        footer = "JSON only. Empty picks. Mirror the listener's language."
+        footer = f"JSON only. Empty picks. Write in {language}."
     return "\n".join([
         intent,
         "",
@@ -316,6 +316,7 @@ def build_responder_prompt(
     novelty: bool = False,
     profile: ResponderDirectives | None = None,
     shortage: ShortageFacts | None = None,
+    language: str = "en",
 ) -> list[LLMMessage]:
     """Recommend mode; ids are the 1-based position in `candidates`. `novelty` is the
     builder's `novelty_framing`, never `flags.wants_novelty`."""
@@ -337,13 +338,20 @@ def build_responder_prompt(
         "Respond with JSON matching the schema."
     )
     return [
-        LLMMessage(role="system", content=_system_recommend(k_deliver)),
+        LLMMessage(
+            role="system",
+            content=_system_recommend(k_deliver, language_name(language)),
+        ),
         LLMMessage(role="user", content="\n\n".join(parts)),
     ]
 
 
 def build_no_candidates_prompt(
-    user_message: str, facts: list[str], *, technical_failure: bool = False
+    user_message: str,
+    facts: list[str],
+    *,
+    technical_failure: bool = False,
+    language: str = "en",
 ) -> list[LLMMessage]:
     """No-candidates mode; `facts` are the only material the reply may draw on.
     `technical_failure` marks them as our breakage, changing what the reply asks."""
@@ -362,6 +370,9 @@ def build_no_candidates_prompt(
             "with one refinement question. Respond with JSON matching the schema."
         )
     return [
-        LLMMessage(role="system", content=_system_no_candidates(technical_failure)),
+        LLMMessage(
+            role="system",
+            content=_system_no_candidates(technical_failure, language_name(language)),
+        ),
         LLMMessage(role="user", content="\n\n".join(parts)),
     ]

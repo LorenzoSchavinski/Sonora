@@ -163,7 +163,7 @@ def test_shortage_instruction_is_mandatory_and_only_present_when_passed():
     [
         pytest.param(
             False, "No artist matched country IS.",
-            ("ONE short refinement question", "language of the listener's request"),
+            ("ONE short refinement question", "Write the message in English."),
             (),
             id="carries_facts_and_pins_picks_empty",
         ),
