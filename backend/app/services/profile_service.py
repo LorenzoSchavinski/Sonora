@@ -3,7 +3,7 @@ import difflib
 import json
 import logging
 from dataclasses import dataclass
-from typing import Literal, Mapping
+from typing import Literal, Mapping, Sequence
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +36,7 @@ from app.services.profile_display import (
     shown_display_text,
     translation_values,
 )
+from app.services.proposal_history import accepted_changes_since, rewrite_anchor
 from app.services.request_telemetry import (
     LLMStage,
     RequestRecord,
@@ -386,18 +387,23 @@ def _feature_moves(
     }
 
 
-def _features_after(
-    features: dict, lists: dict[str, list[str]], diff: ProfileDiff
-) -> str | None:
+def _moved_lists(features: dict, diff: ProfileDiff) -> dict[str, list[str]]:
+    """The lists the diff moves, after its moves; untouched lists are left out."""
+    lists = _taste_lists(features)
+    return {
+        name: apply_moves(lists[name], diff.moves(name))
+        for name in TASTE_LISTS
+        if diff.moves(name).add or diff.moves(name).remove
+    }
+
+
+def _features_after(features: dict, diff: ProfileDiff) -> str | None:
     """taste_features with the diff's moves applied, None when no list moved. The
     hard gate reads the stored lists, so an accept cannot wait for the rewrite."""
-    moved = [name for name in TASTE_LISTS if diff.moves(name).add or diff.moves(name).remove]
+    moved = _moved_lists(features, diff)
     if not moved:
         return None
-    return json.dumps(_canonical_taste_features({
-        **features,
-        **{name: apply_moves(lists[name], diff.moves(name)) for name in moved},
-    }))
+    return json.dumps(_canonical_taste_features({**features, **moved}))
 
 
 def _require_json_object(data: object) -> dict:
@@ -460,46 +466,38 @@ async def _profile_answer(
     return (data, True) if isinstance(data, dict) else (None, False)
 
 
-async def update_from_edit(
-    db: AsyncSession,
-    session_id: str,
-    edited_display: str,
-    record: RequestRecord | None = None,
-    *,
-    preferred_catalog: str | None = None,
-    language: str | None = None,
-    outcome: ProfileEditOutcome | None = None,
-) -> UserProfile | None:
-    """Apply the user's display_text edit verbatim, with the LLM naming only the
-    taste-list moves it implies. Commit is the caller's, which records the edit."""
-    profile = await get_profile(db, session_id)
-    if profile is None:
-        return None
+@dataclass(frozen=True)
+class _TextEdit:
+    """What a display_text edit lands: its column values, its line moves, the
+    taste lists after the moves the LLM read from it, and the status it earns."""
 
-    preferences = _preference_changes(profile, preferred_catalog, language)
+    values: dict[str, str]
+    lines: FeatureMoves
+    lists: dict[str, list[str]]
+    status: ProfileEditStatus
+
+
+async def _text_edit(
+    session_id: str,
+    profile: UserProfile,
+    edited_display: str | None,
+    lists: dict[str, list[str]],
+    record: RequestRecord | None,
+) -> _TextEdit:
+    """The user's lines verbatim, with the LLM naming only the list moves they imply."""
+    untouched = _TextEdit({}, FeatureMoves(), lists, "updated")
+    if edited_display is None:
+        return untouched
     edited = display_lines(edited_display)
     if edited == display_lines(shown_display_text(profile)):
-        if not preferences:
-            if outcome is not None:
-                outcome.status = "unchanged"
-            return profile
-        if outcome is not None:
-            # A preference flip is not a taste addition, so it leaves no applied edit.
-            outcome.status = "updated"
-        return await _apply_update(db, profile, preferences, record, commit=False)
-
+        return untouched
     current = display_lines(profile.display_text)
     edited_english, values = await english_edit(profile, edited)
-    values |= preferences
     lines = moves_between(current, edited_english)
     if not (lines.add or lines.remove):
         # Case, spacing or order alone: the lines land as written, no taste to extract.
-        if outcome is not None:
-            outcome.status = "updated"
-        return await _apply_update(db, profile, values, record, commit=False)
+        return _TextEdit(values, lines, lists, "updated")
 
-    features = _stored_features(profile.taste_features)
-    lists = _taste_lists(features)
     edit = ProfileDiff(added=lines.add, removed=lines.remove)
     change = "\n".join([_EDIT_CHANGE_HEADING, *edit.lines()])
     messages = build_profile_update_prompt_feedback("\n".join(current), lists, change)
@@ -509,23 +507,63 @@ async def update_from_edit(
         logger.warning(
             "Edit update for session %s lands its lines with no list moves", session_id
         )
-    else:
-        served(record, "profile", by_fallback=from_fallback)
-    diff = ProfileDiff(
-        added=edit.added, removed=edit.removed, **_feature_moves(session_id, data or {}, lists)
-    )
+        return _TextEdit(values, lines, lists, "raw_fallback")
+    served(record, "profile", by_fallback=from_fallback)
+    moves = _feature_moves(session_id, data, lists)
+    after = {name: apply_moves(lists[name], moves[name]) for name in TASTE_LISTS}
+    return _TextEdit(values, lines, after, "provider")
 
-    taste_features = _features_after(features, lists, diff)
+
+async def update_from_edit(
+    db: AsyncSession,
+    session_id: str,
+    edited_display: str | None,
+    record: RequestRecord | None = None,
+    *,
+    preferred_catalog: str | None = None,
+    language: str | None = None,
+    lists: Mapping[str, Sequence[str]] | None = None,
+    expected_version: int | None = None,
+    outcome: ProfileEditOutcome | None = None,
+) -> UserProfile | None:
+    """Apply the user's display_text edit verbatim, then their explicit lists over
+    whatever it implied. One diff, one write; commit is the caller's, which records it."""
+    profile = await get_profile(db, session_id)
+    if profile is None:
+        return None
+    if expected_version is not None and profile.profile_version != expected_version:
+        raise ProfileConflictError(
+            f"profile {session_id!r} is past version {expected_version}"
+        )
+
+    features = _stored_features(profile.taste_features)
+    current = _taste_lists(features)
+    edit = await _text_edit(session_id, profile, edited_display, current, record)
+    effective = {**edit.lists, **{name: list(terms) for name, terms in (lists or {}).items()}}
+    diff = ProfileDiff(
+        added=edit.lines.add,
+        removed=edit.lines.remove,
+        **{name: moves_between(current[name], effective[name]) for name in TASTE_LISTS},
+    )
+    values: dict[str, object] = {
+        **_preference_changes(profile, preferred_catalog, language),
+        **edit.values,
+    }
+    taste_features = _features_after(features, diff)
     if taste_features is not None:
         values["taste_features"] = taste_features
-    expected_version = profile.profile_version
+    if not values:
+        if outcome is not None:
+            outcome.status = "unchanged"
+        return profile
+
+    read_version = profile.profile_version
     result = await _apply_update(db, profile, values, record, commit=False)
     if outcome is not None:
-        outcome.status = "provider" if data is not None else "raw_fallback"
-        if persisting(record):
-            outcome.applied = AppliedEdit(
-                values=values, expected_version=expected_version, diff=diff
-            )
+        outcome.status = edit.status
+        # A preference flip or a recased line adds no taste, so it leaves no applied edit.
+        if persisting(record) and diff.lines():
+            outcome.applied = AppliedEdit(values=values, expected_version=read_version, diff=diff)
     return result
 
 
@@ -574,7 +612,7 @@ async def update_from_feedback(
     values: list[tuple[str, str]] = []
     if diff.added or diff.removed:
         values.append(("display_text", "\n".join(apply_moves(current, lines))))
-    taste_features = _features_after(features, lists, diff)
+    taste_features = _features_after(features, diff)
     if taste_features is not None:
         values.append(("taste_features", taste_features))
     # Building this proposal stays pure for normal and no_persist requests alike;
@@ -605,6 +643,9 @@ async def rewrite_profile(
     if row is None:
         return None
     profile_text, taste_features, expected_version = row
+    edits = await accepted_changes_since(
+        db, session_id, await rewrite_anchor(db, session_id), kinds=("edit",)
+    )
 
     messages = build_profile_rewrite_prompt(
         profile_text,
@@ -635,6 +676,9 @@ async def rewrite_profile(
             drop_artist_list_lines(new_display_text.splitlines(), _artists_core(new_features))
         )
     if isinstance(new_features, dict):
+        # A hand edit is the user's explicit choice; the rewrite may not undo it.
+        for edit in edits:
+            new_features = {**new_features, **_moved_lists(new_features, edit.diff)}
         values["taste_features"] = json.dumps(_canonical_taste_features(new_features))
 
     # The caller applies this proposal; preparation writes nothing.

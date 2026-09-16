@@ -4,7 +4,7 @@ from typing import Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,11 +28,13 @@ from app.services.playlist_import_service import (
     extract_tracks_from_playlist,
     format_tracks_for_prompt,
 )
+from app.services.profile_diff import TASTE_LISTS
 from app.services.profile_display import shown_display_text
 from app.services.profile_rewrite import rewrite_if_due, rewrite_response_fields
 from app.services.profile_service import ProfileConflictError, ProfileEditOutcome
 from app.services.proposal_service import ProposalService, pending_fields
 from app.services.request_telemetry import RequestRecord, persisting
+from app.services.taste_lists import normalize_list, unknown_terms
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +80,18 @@ def _version_conflict(session_id: str) -> HTTPException:
     return HTTPException(
         status_code=409,
         detail={"code": "version_conflict", "message": "Profile was updated elsewhere."},
+    )
+
+
+def _unknown_terms(terms: list[str]) -> HTTPException:
+    """The 422 every router answers off-vocabulary genres or instruments with."""
+    return HTTPException(
+        status_code=422,
+        detail={
+            "code": "unknown_terms",
+            "message": "Some genres or instruments are not in the vocabulary.",
+            "terms": terms,
+        },
     )
 
 
@@ -144,6 +158,22 @@ class EditProfileRequest(BaseModel):
     display_text: str | None = Field(None, min_length=1)
     preferred_catalog: PreferredCatalog | None = None
     language: Language | None = None
+    genres: list[str] | None = None
+    instruments: list[str] | None = None
+    artists_core: list[str] | None = None
+    avoid: list[str] | None = None
+    # The version the lists were edited against; required with any list.
+    expected_version: int | None = None
+
+    @field_validator(*TASTE_LISTS)
+    @classmethod
+    def _normalize_terms(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else normalize_list(value)
+
+    @property
+    def lists(self) -> dict[str, list[str]]:
+        """The taste lists the edit names; an omitted list stays as it is."""
+        return self.model_dump(include=set(TASTE_LISTS), exclude_none=True)
 
 
 @router.post("/generate-from-text")
@@ -257,25 +287,14 @@ async def edit_profile(
     session_id: str = Depends(get_session_id),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    lists = payload.lists
     if (
         payload.display_text is None
         and payload.preferred_catalog is None
         and payload.language is None
+        and not lists
     ):
         raise HTTPException(status_code=400, detail="Nothing to update.")
-    if (
-        payload.preferred_catalog is not None
-        and payload.preferred_catalog not in enabled_providers()
-    ):
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "code": "catalog_disabled",
-                "message": f"Catalog {payload.preferred_catalog} is not enabled.",
-            },
-        )
-
-    record = RequestRecord()
     try:
         profile = await profile_service.get_profile(db, session_id)
     except HTTPException:
@@ -288,10 +307,34 @@ async def edit_profile(
         raise HTTPException(status_code=404, detail="No profile for this session yet.")
     await _refuse_pending_proposal(db, session_id)
 
+    if lists and payload.expected_version is None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "expected_version_required",
+                "message": "List edits must carry the profile_version they were made against.",
+            },
+        )
+    if (
+        payload.preferred_catalog is not None
+        and payload.preferred_catalog not in enabled_providers()
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "catalog_disabled",
+                "message": f"Catalog {payload.preferred_catalog} is not enabled.",
+            },
+        )
+    terms = unknown_terms(lists.get("genres", ()), lists.get("instruments", ()))
+    if terms:
+        raise _unknown_terms(terms)
+
+    record = RequestRecord()
     outcome = ProfileEditOutcome()
     rewrite = None
     try:
-        if payload.display_text is not None:
+        if payload.display_text is not None or lists:
             profile = await profile_service.update_from_edit(
                 db,
                 session_id,
@@ -299,6 +342,8 @@ async def edit_profile(
                 record,
                 preferred_catalog=payload.preferred_catalog,
                 language=payload.language,
+                lists=lists,
+                expected_version=payload.expected_version,
                 outcome=outcome,
             )
         else:
