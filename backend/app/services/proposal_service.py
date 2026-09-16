@@ -26,6 +26,7 @@ from app.services.profile_service import (
     get_profile,
 )
 from app.services.request_telemetry import RequestRecord
+from app.services.taste_lists import UnknownTermsError, normalize_list, unknown_terms
 
 
 class ProposalNotFound(Exception):
@@ -56,10 +57,8 @@ class EditedValues(BaseModel):
 
     @field_validator(*TASTE_LISTS)
     @classmethod
-    def _strip_terms(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
-        return [term.strip() for term in value if term.strip()]
+    def _normalize_terms(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else normalize_list(value)
 
     @model_validator(mode="after")
     def _has_an_edit(self) -> "EditedValues":
@@ -81,6 +80,9 @@ async def _merge_edited(
         merged |= display
     lists = edited.model_dump(exclude_none=True, exclude={"display_text"})
     if lists:
+        terms = unknown_terms(lists.get("genres", ()), lists.get("instruments", ()))
+        if terms:
+            raise UnknownTermsError(terms)
         # A proposal carrying no taste_features merges onto the profile's current
         # lists; an empty base would erase the ones the edit does not name.
         features = _stored_features(merged.get("taste_features", profile.taste_features))
