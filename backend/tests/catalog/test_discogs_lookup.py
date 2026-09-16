@@ -1,7 +1,10 @@
 """Discogs artist-level lookup: profile bio and members parsing plus bbcode
-markup stripping, and a malformed payload degrading to a typed error rather
-than a raw crash. HTTP is faked at `_get_json`.
+markup stripping, a malformed payload degrading to a typed error rather than a
+raw crash, and the request pacing not serializing concurrent lookups. HTTP is
+faked at `_get_json`, except in the pacing test which fakes the http client.
 """
+import asyncio
+
 import pytest
 
 from app.catalog import discogs_lookup
@@ -57,3 +60,39 @@ async def test_malformed_payloads_are_typed(monkeypatch):
         await discogs_lookup._artist_info_inner("Some Band")
 
     assert await discogs_lookup.artist_info("Some Band") is None
+
+
+_PACING = 0.05
+_REQUEST_SECONDS = 0.3
+
+
+class _SlowResponse:
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return {"results": []}
+
+
+async def test_concurrent_lookups_are_paced_but_not_serialized(monkeypatch):
+    monkeypatch.setattr(discogs_lookup, "_THROTTLE_SECONDS", _PACING)
+    monkeypatch.setattr(discogs_lookup, "_next_request_at", 0.0)
+    started: list[float] = []
+
+    class _SlowClient:
+        async def get(self, url, *, params=None):
+            started.append(asyncio.get_running_loop().time())
+            await asyncio.sleep(_REQUEST_SECONDS)
+            return _SlowResponse()
+
+    monkeypatch.setattr(discogs_lookup, "_client", _SlowClient())
+
+    await asyncio.gather(
+        discogs_lookup._get_json("/database/search", "tok"),
+        discogs_lookup._get_json("/database/search", "tok"),
+    )
+
+    gap = started[1] - started[0]
+    assert gap >= _PACING
+    # The second request starts while the first is still in flight.
+    assert gap < _REQUEST_SECONDS

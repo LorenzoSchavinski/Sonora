@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 Lookup = Callable[[str, str], Awaitable[dict[str, Any] | None]]
 
 # How one source's attempt ended, reported per source by `_cascade`. "absent"
-# is the skip: the source had no field left to fill.
+# is the skip: nothing left for the source to fill, or its batch limit is spent.
 _Outcome = Literal["ok", "timeout", "error", "unavailable", "absent"]
 _FAILED_OUTCOMES = frozenset({"timeout", "error", "unavailable"})
 
@@ -49,6 +49,9 @@ _EXTRA_FIELDS = ("bpm",)
 
 # Candidates enriched at once; mirrors the legacy path's fan-out width.
 _CONCURRENCY = 10
+# Discogs lookups one batch may spend. Two calls each against a global 1 req/s
+# throttle, so an unbounded fan-out queues past ENRICH_TIMEOUT_DISCOGS.
+_DISCOGS_BATCH_LIMIT = 5
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,11 @@ class _Source:
     fields: tuple[str, ...]
     timeout_setting: str
     fetch: Lookup
+    # Fields whose emptiness justifies the call, defaulting to everything the
+    # source may claim; a narrower gate makes it a gap filler, not a completer.
+    gate: tuple[str, ...] = ()
+    # Calls this source may make per batch, None for unbounded.
+    batch_limit: int | None = None
 
 
 async def _lookup_musicbrainz(title: str, artist: str) -> dict[str, Any] | None:
@@ -90,11 +98,15 @@ _SOURCES: tuple[_Source, ...] = (
         "ENRICH_TIMEOUT_DEEZER",
         deezer_lookup.lookup_track,
     ),
+    # The slowest link by far, so it is spent on missing genres alone; when it
+    # does run it still fills whatever else it carries.
     _Source(
         "discogs",
         ("genres", "tags", "release_year", "instruments"),
         "ENRICH_TIMEOUT_DISCOGS",
         discogs_lookup.lookup_track,
+        gate=("genres",),
+        batch_limit=_DISCOGS_BATCH_LIMIT,
     ),
 )
 
@@ -419,7 +431,10 @@ async def _fetch(
 
 
 async def _cascade(
-    artist: str, title: str, telemetry: RequestRecord | None = None
+    artist: str,
+    title: str,
+    telemetry: RequestRecord | None = None,
+    budget: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, _Outcome], str | None]:
     """Run the source chain for one track key; never raises. Only an all-healthy,
     all-empty chain may form a negative cache."""
@@ -428,9 +443,15 @@ async def _cascade(
     outcomes: dict[str, _Outcome] = {}
     artist_id: str | None = None
     for source in _SOURCES:
-        if all(record[field] for field in source.fields):
+        if all(record[field] for field in source.gate or source.fields):
             outcomes[source.name] = "absent"
             continue
+        # Claimed before the await, so concurrent tracks cannot overspend it.
+        if budget is not None and source.name in budget:
+            if not budget[source.name]:
+                outcomes[source.name] = "absent"
+                continue
+            budget[source.name] -= 1
         outcome, raw = await _fetch(source, artist, title, telemetry)
         outcomes[source.name] = outcome
         if raw:
@@ -681,13 +702,18 @@ async def _cascade_all(
     """Cascade every pending key concurrently. The returned set names keys whose
     cascade failed: their candidates take the partial record, the cache does not."""
     sem = asyncio.Semaphore(_CONCURRENCY)
+    budget = {
+        source.name: source.batch_limit
+        for source in _SOURCES
+        if source.batch_limit is not None
+    }
 
     async def one(
         key: tuple[str, str], artist: str, title: str
     ) -> tuple[tuple[str, str], _Entry, dict[str, _Outcome]]:
         async with sem:
             record, provenance, outcomes, artist_id = await _cascade(
-                artist, title, telemetry
+                artist, title, telemetry, budget
             )
         return key, _Entry(record, provenance, artist_id=artist_id), outcomes
 

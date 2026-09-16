@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 
 from app.catalog.text_normalize import track_key
 from app.models.feedback import Feedback
@@ -145,6 +147,34 @@ async def test_artist_sentiments_net_per_artist_within_the_session(db):
 
     assert await svc.artist_sentiments(SESSION) == {"artist a": 2, "artist b": -1}
     assert await svc.artist_sentiments("other-session") == {"artist a": -1}
+
+
+async def test_the_sentiment_check_refuses_an_unknown_verdict(db):
+    """The table itself holds the vocabulary, not only record_feedback."""
+    svc = MemoryService(db)
+    _, recs = await svc.save_assistant_message(SESSION, "reply", [_track("Song", "Artist")])
+    db.add(Feedback(session_id=SESSION, recommendation_id=recs[0].id, sentiment="mixed"))
+
+    with pytest.raises(IntegrityError):
+        await db.flush()
+
+
+async def test_feedback_reads_skip_verdicts_outside_the_vocabulary(db):
+    """The reads key on the vocabulary too, so a row that slipped past the
+    CHECK counts nowhere rather than as a dislike."""
+    svc = MemoryService(db)
+    _, recs = await svc.save_assistant_message(
+        SESSION, "reply", [_track("Good Song", "Artist A"), _track("Odd Song", "Artist A")]
+    )
+    await svc.record_feedback(SESSION, recs[0].id, "positive")
+    # Lifted on this connection only, to plant the row the CHECK refuses.
+    await db.execute(text("PRAGMA ignore_check_constraints = ON"))
+    db.add(Feedback(session_id=SESSION, recommendation_id=recs[1].id, sentiment="mixed"))
+    await db.flush()
+
+    assert await svc.artist_sentiments(SESSION) == {"artist a": 1}
+    assert await svc.feedback_tracks_since(SESSION, None) == (["Artist A — Good Song"], [])
+    assert await svc.feedback_count_since(SESSION, None) == 1
 
 
 async def test_feedback_count_since_windows_on_the_cutoff_and_the_session(db):

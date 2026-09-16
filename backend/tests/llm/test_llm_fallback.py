@@ -61,29 +61,30 @@ def test_a_half_configured_pair_is_a_config_error(fallback_config):
 
 
 class _FailingLLM:
-    async def generate_json(self, _messages, temperature):
+    async def generate_json(self, _messages, temperature, max_tokens=2048):
         raise RuntimeError("provider down")
 
 
-class _RewritingLLM:
+class _ProposingLLM:
     async def generate_json(self, _messages, temperature, max_tokens=2048):
-        return {"profile_text": "now likes jazz", "display_text": "jazz"}
+        return {"added": ["now likes jazz"], "removed": []}
 
 
-async def test_the_profile_rewrite_reaches_its_fallback(db, monkeypatch):
-    """The fallback is only used after the primary has failed: the rewrite the
+async def test_the_profile_proposal_reaches_its_fallback(db, monkeypatch):
+    """The fallback is only used after the primary has failed: the proposal the
     secondary could have written must not be lost to the apology reply, and
     the primary must have been given the chance first."""
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: _FailingLLM())
     monkeypatch.setattr(
-        profile_service, "get_fallback_llm_for_role", lambda _role: _RewritingLLM()
+        profile_service, "get_fallback_llm_for_role", lambda _role: _ProposingLLM()
     )
-    db.add(UserProfile(session_id="profile-fallback", profile_text="likes rock"))
+    db.add(UserProfile(session_id="profile-fallback", profile_text="likes rock", display_text="rock"))
     await db.flush()
 
-    profile = await profile_service.update_from_feedback(
-        db, "profile-fallback", "curto jazz", "agora curto jazz"
+    update = await profile_service.update_from_feedback(
+        db, "profile-fallback", "agora curto jazz"
     )
 
-    assert dict(profile.values)["profile_text"] == "now likes jazz"
+    assert dict(update.values) == {"display_text": "rock\nnow likes jazz"}
+    assert update.diff.added == ("now likes jazz",)
     assert fallback_counts() == {"llm_fallback_profile": 1}

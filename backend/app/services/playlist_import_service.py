@@ -585,9 +585,9 @@ def deduplicate_tracks(tracks: list[dict]) -> list[dict]:
     return deduplicated
 
 
-async def extract_tracks_from_playlist(url: str) -> tuple[list[dict], bool]:
-    """Extract and enrich tracks from a playlist URL, returning the track dicts
-    and whether the cap cut the playlist short."""
+async def extract_tracks_from_playlist(url: str) -> tuple[list[dict], bool, str]:
+    """Extract and enrich tracks from a playlist URL, returning the track dicts,
+    whether the cap cut the playlist short, and the detected source."""
     source = _detect_source(url)
     if source == "spotify":
         tracks, truncated = await _fetch_spotify_tracks(url)
@@ -599,7 +599,7 @@ async def extract_tracks_from_playlist(url: str) -> tuple[list[dict], bool]:
     else:
         raise UnsupportedPlaylistUrl()
     logger.info("playlist/profile enrichment started: source=%s track_count=%d", source, len(tracks))
-    return await _enrich_tracks(tracks), truncated
+    return await _enrich_tracks(tracks), truncated, source
 
 
 def _prompt_safe(text: str) -> str:

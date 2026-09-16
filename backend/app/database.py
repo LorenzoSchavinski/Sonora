@@ -38,7 +38,7 @@ class Base(DeclarativeBase):
 
 
 SCHEMA_BASELINE = "0001"
-SCHEMA_HEAD = "0003"
+SCHEMA_HEAD = "0006"
 MIGRATION_COMMAND = "uv run python backend/alembic/migrate.py"
 
 
@@ -258,6 +258,40 @@ def _define_profile_proposal_schema(metadata: MetaData) -> None:
     )
 
 
+def _define_proposal_diff_and_sentiment_check(metadata: MetaData) -> None:
+    # ADD COLUMN appends, so `diff` sits last on disk whatever the model says.
+    metadata.tables["profile_proposals"].append_column(
+        Column("diff", Text(), nullable=True)
+    )
+    # Literal, not the model's constant: this snapshot describes revision
+    # 0004 on disk. It matches app.models.feedback exactly.
+    metadata.tables["feedback"].append_constraint(
+        CheckConstraint(
+            "sentiment IN ('negative', 'positive')",
+            name="ck_feedback_sentiment",
+        )
+    )
+
+
+def _define_profile_language(metadata: MetaData) -> None:
+    # ADD COLUMN appends, so `language` sits last on disk whatever the model says.
+    metadata.tables["user_profiles"].append_column(
+        Column(
+            "language",
+            String(length=5),
+            server_default=text("'en'"),
+            nullable=False,
+        )
+    )
+
+
+def _define_profile_display_text_pt(metadata: MetaData) -> None:
+    # ADD COLUMN appends, so `display_text_pt` sits last on disk whatever the model says.
+    metadata.tables["user_profiles"].append_column(
+        Column("display_text_pt", Text(), nullable=True)
+    )
+
+
 _FROZEN_0001_METADATA = MetaData()
 _define_baseline_schema(_FROZEN_0001_METADATA)
 
@@ -271,10 +305,28 @@ for _table in _FROZEN_0002_METADATA.tables.values():
     _table.to_metadata(_FROZEN_0003_METADATA)
 _define_profile_proposal_schema(_FROZEN_0003_METADATA)
 
+_FROZEN_0004_METADATA = MetaData()
+for _table in _FROZEN_0003_METADATA.tables.values():
+    _table.to_metadata(_FROZEN_0004_METADATA)
+_define_proposal_diff_and_sentiment_check(_FROZEN_0004_METADATA)
+
+_FROZEN_0005_METADATA = MetaData()
+for _table in _FROZEN_0004_METADATA.tables.values():
+    _table.to_metadata(_FROZEN_0005_METADATA)
+_define_profile_language(_FROZEN_0005_METADATA)
+
+_FROZEN_0006_METADATA = MetaData()
+for _table in _FROZEN_0005_METADATA.tables.values():
+    _table.to_metadata(_FROZEN_0006_METADATA)
+_define_profile_display_text_pt(_FROZEN_0006_METADATA)
+
 _SCHEMA_METADATA = {
     SCHEMA_BASELINE: _FROZEN_0001_METADATA,
     "0002": _FROZEN_0002_METADATA,
-    SCHEMA_HEAD: _FROZEN_0003_METADATA,
+    "0003": _FROZEN_0003_METADATA,
+    "0004": _FROZEN_0004_METADATA,
+    "0005": _FROZEN_0005_METADATA,
+    SCHEMA_HEAD: _FROZEN_0006_METADATA,
 }
 
 

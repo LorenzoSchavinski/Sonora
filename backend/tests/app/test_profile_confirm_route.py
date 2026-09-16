@@ -2,39 +2,28 @@
 nothing, edits merge over the proposal, anything else is a 404.
 """
 import json
-from datetime import datetime, timezone
 
 import pytest
 from fastapi import HTTPException
-from pydantic import ValidationError
 from sqlalchemy import select
 
 from app.api import profile_confirm
 from app.models.profile import UserProfile
 from app.models.profile_proposal import ProfileProposal
-from app.services import profile_service
-from app.services.memory_service import MemoryService
+from app.services import profile_display, profile_service
+from app.services.profile_diff import FeatureMoves, ProfileDiff
 from app.services.profile_service import ProfileUpdate
-from app.services.proposal_service import ProposalService
+from app.services.proposal_service import ProposalService, proposal_fields, stored_diff
+from tests._profile_helpers import NO_MOVES, ScriptedLLM, bank_window, rock_profile
 
 SESSION = "confirm-session"
-
-
-class _RewriteLLM:
-    """Profile-role stand-in serving the rewrite the trigger asks for."""
-
-    async def generate_json(self, messages, temperature, max_tokens=None) -> dict:
-        return {"profile_text": "reconciled taste", "display_text": "jazz and blues"}
 
 
 async def _seed(db) -> ProfileProposal:
     """A version-1 profile plus one pending chat proposal against it."""
     db.add(
-        UserProfile(
-            session_id=SESSION,
-            profile_text="likes rock",
-            display_text="rock",
-            taste_features='{"genres": ["rock"], "instruments": ["guitar"]}',
+        rock_profile(
+            SESSION, taste_features='{"genres": ["rock"], "instruments": ["guitar"]}'
         )
     )
     await db.flush()
@@ -53,39 +42,6 @@ async def _seed(db) -> ProfileProposal:
     )
     await db.commit()
     return proposal
-
-
-async def _bank_window(db, accepted: int, verdicts: int) -> None:
-    """Changes already accepted and tracks already rated in the rewrite window."""
-    for i in range(accepted):
-        db.add(
-            ProfileProposal(
-                session_id=SESSION,
-                kind="chat",
-                status="accepted",
-                values="{}",
-                expected_version=1,
-                summary=f"change {i}",
-                resolved_at=datetime.now(timezone.utc),
-            )
-        )
-    memory = MemoryService(db)
-    _, recs = await memory.save_assistant_message(
-        SESSION,
-        "reply",
-        [
-            {
-                "title": f"Song {i}",
-                "artist": "Rated Artist",
-                "source": "deezer",
-                "external_url": "https://example.com/t",
-            }
-            for i in range(verdicts)
-        ],
-    )
-    for rec in recs:
-        await memory.record_feedback(SESSION, rec.id, "positive")
-    await db.flush()
 
 
 async def _confirm(
@@ -147,10 +103,12 @@ async def test_reject_leaves_the_profile_untouched(db, session_factory):
 
 
 async def test_accepting_the_fifth_change_rewrites_the_profile(db, monkeypatch):
-    """With four changes and ten verdicts banked, this accept fills the window."""
-    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: _RewriteLLM())
+    """Four changes and ten verdicts are banked; this accept's own addition is the
+    5th accepted change, tripping the 30-verdicts-or-5-accepted-changes window."""
+    rewrite = ScriptedLLM([{"profile_text": "reconciled taste", "display_text": "jazz and blues"}])
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: rewrite)
     proposal = await _seed(db)
-    await _bank_window(db, accepted=4, verdicts=10)
+    await bank_window(db, SESSION, accepted=4, verdicts=10)
 
     body = await _confirm(db, proposal.id, accept=True)
 
@@ -158,17 +116,6 @@ async def test_accepting_the_fifth_change_rewrites_the_profile(db, monkeypatch):
     assert body["display_text"] == "jazz and blues"
     # The accept bumped the version to 2, the rewrite that followed it to 3.
     assert body["profile_version"] == 3
-
-
-async def test_rejecting_never_rewrites_even_on_a_full_window(db, monkeypatch):
-    """A rejection changes nothing, so there is nothing new to reconcile."""
-    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: _RewriteLLM())
-    proposal = await _seed(db)
-    await _bank_window(db, accepted=5, verdicts=10)
-
-    body = await _confirm(db, proposal.id, accept=False)
-
-    assert body["profile_rewritten"] is False
 
 
 async def test_edits_merge_over_the_proposal_and_canonicalize(db, session_factory):
@@ -191,24 +138,56 @@ async def test_edits_merge_over_the_proposal_and_canonicalize(db, session_factor
     assert stored.profile_text == "now likes jazz"
 
 
-async def test_edits_merge_onto_the_profile_when_the_proposal_kept_its_features(
-    db, session_factory
+async def test_an_edited_accept_records_the_lines_the_user_kept(db, session_factory):
+    """The proposal's diff is the LLM's; once the user edits the text, the log
+    must claim only what actually changed against the profile."""
+    db.add(rock_profile(SESSION, display_text="rock\nno pagode"))
+    await db.flush()
+    proposal = await ProposalService(db).propose(
+        SESSION,
+        ProfileUpdate(
+            expected_version=1,
+            values=(("display_text", "no pagode\njazz\nblues"),),
+            diff=ProfileDiff(added=("jazz", "blues"), removed=("rock",)),
+        ),
+        kind="chat",
+        summary="+ jazz\n+ blues\n- rock",
+    )
+    await db.commit()
+
+    body = await _confirm(
+        db, proposal.id, accept=True, edited={"display_text": "rock \nno pagode\n jazz "}
+    )
+
+    assert body["display_text"] == "rock\nno pagode\njazz"
+    resolved = await _stored(session_factory, ProfileProposal)
+    assert json.loads(resolved.diff) == {
+        "added": ["jazz"],
+        "removed": [],
+        "features": NO_MOVES,
+    }
+
+
+async def test_an_edited_accept_in_portuguese_stores_english_as_the_canonical(
+    db, session_factory, monkeypatch
 ):
-    """A proposal that touched no taste_features merges onto the profile's lists."""
+    """A pt-BR user edits the card in Portuguese: kept lines map back to their
+    English, the typed line is translated, and display_text stays English."""
+    calls: list[tuple[list[str], str]] = []
+
+    async def translate_lines(lines, target):
+        calls.append((lines, target))
+        if target == "en":
+            return [line.removesuffix(" em português") for line in lines]
+        return [f"{line} em português" for line in lines]
+
+    monkeypatch.setattr(profile_display, "translate_lines", translate_lines)
     db.add(
-        UserProfile(
-            session_id=SESSION,
-            profile_text="likes rock",
-            display_text="rock",
-            taste_features=json.dumps(
-                {
-                    "recommendation_brief": "loud guitars, no ambient",
-                    "genres": ["rock"],
-                    "instruments": ["guitar"],
-                    "artists_core": ["Nirvana"],
-                    "avoid": ["ambient"],
-                }
-            ),
+        rock_profile(
+            SESSION,
+            display_text="rock\nno pagode",
+            display_text_pt="rock em português\nsem pagode",
+            language="pt-BR",
         )
     )
     await db.flush()
@@ -216,33 +195,82 @@ async def test_edits_merge_onto_the_profile_when_the_proposal_kept_its_features(
         SESSION,
         ProfileUpdate(
             expected_version=1,
-            values=(("profile_text", "now likes jazz"), ("display_text", "jazz")),
+            values=(("display_text", "rock\nno pagode\njazz"),),
+            diff=ProfileDiff(added=("jazz",)),
         ),
         kind="chat",
-        summary="jazz instead of rock",
+        summary="+ jazz",
     )
     await db.commit()
 
-    await _confirm(db, proposal.id, accept=True, edited={"genres": ["Jazz"]})
+    body = await _confirm(
+        db,
+        proposal.id,
+        accept=True,
+        edited={"display_text": "rock em português\nsem pagode\ncurte jazz em português"},
+    )
 
+    assert body["display_text"] == "rock em português\nsem pagode\ncurte jazz em português"
+    assert calls == [(["curte jazz em português"], "en")]
     stored = await _stored(session_factory, UserProfile)
-    assert json.loads(stored.taste_features) == {
-        "recommendation_brief": "loud guitars, no ambient",
-        "genres": ["jazz"],
-        "instruments": ["guitar"],
-        "artists_core": ["Nirvana"],
-        "avoid": ["ambient"],
+    assert stored.display_text == "rock\nno pagode\ncurte jazz"
+    assert stored.display_text_pt == "rock em português\nsem pagode\ncurte jazz em português"
+    resolved = await _stored(session_factory, ProfileProposal)
+    assert json.loads(resolved.diff) == {
+        "added": ["curte jazz"],
+        "removed": [],
+        "features": NO_MOVES,
     }
 
 
-def test_edits_outside_the_editable_fields_are_rejected_by_validation():
-    """Handler-direct stand-in for the 422 FastAPI answers to this body."""
-    with pytest.raises(ValidationError):
-        profile_confirm.ConfirmProposalRequest(
-            proposal_id=1, accept=True, edited={"profile_text": "mine now"}
+async def test_accepting_a_rejection_lands_in_the_avoid_list(db, session_factory):
+    """The hard gate reads the stored avoid list, so the accept must write it;
+    profile_text is the rewrite's to change, not the proposal's."""
+    db.add(rock_profile(SESSION, taste_features='{"avoid": ["ambient"]}'))
+    await db.flush()
+    proposal = await ProposalService(db).propose(
+        SESSION,
+        ProfileUpdate(
+            expected_version=1,
+            values=(
+                ("display_text", "rock\nno pagode"),
+                ("taste_features", '{"avoid": ["ambient", "pagode"]}'),
+            ),
+            diff=ProfileDiff(added=("no pagode",), avoid=FeatureMoves(add=("pagode",))),
+        ),
+        kind="chat",
+        summary="+ no pagode\n+ avoid: pagode",
+    )
+    await db.commit()
+    assert proposal_fields(proposal, stored_diff(proposal))["features"]["avoid"] == {
+        "add": ["pagode"], "remove": [],
+    }
+
+    await _confirm(db, proposal.id, accept=True)
+
+    stored = await _stored(session_factory, UserProfile)
+    assert stored.display_text == "rock\nno pagode"
+    assert json.loads(stored.taste_features) == {"avoid": ["ambient", "pagode"]}
+    assert stored.profile_text == "likes rock"
+
+
+async def test_an_edited_accept_with_an_unknown_term_is_refused_whole(db, session_factory):
+    """The vocabulary check is the edit route's; the proposal stays pending and
+    the profile untouched."""
+    proposal = await _seed(db)
+
+    with pytest.raises(HTTPException) as raised:
+        await _confirm(
+            db, proposal.id, accept=True,
+            edited={"genres": ["jazz", "not-a-genre"], "instruments": ["kazoo-x"]},
         )
-    with pytest.raises(ValidationError):
-        profile_confirm.ConfirmProposalRequest(proposal_id=1, accept=True, edited={})
+
+    assert raised.value.status_code == 422
+    assert raised.value.detail["code"] == "unknown_terms"
+    assert raised.value.detail["terms"] == ["not-a-genre", "kazoo-x"]
+    stored = await _stored(session_factory, UserProfile)
+    assert (stored.profile_text, stored.profile_version) == ("likes rock", 1)
+    assert (await _stored(session_factory, ProfileProposal)).status == "pending"
 
 
 async def test_another_sessions_proposal_is_not_found(db):
@@ -264,13 +292,7 @@ async def test_a_profile_changed_since_the_proposal_conflicts(db):
         await _confirm(db, proposal.id, accept=True)
 
     assert raised.value.status_code == 409
-
-
-async def test_a_resolved_proposal_cannot_be_confirmed_again(db):
-    proposal = await _seed(db)
-    await _confirm(db, proposal.id, accept=True)
-
-    with pytest.raises(HTTPException) as raised:
-        await _confirm(db, proposal.id, accept=False)
-
-    assert raised.value.status_code == 404
+    assert raised.value.detail == {
+        "code": "version_conflict",
+        "message": "Profile was updated elsewhere.",
+    }

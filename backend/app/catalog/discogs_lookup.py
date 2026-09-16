@@ -80,40 +80,41 @@ async def _get_json(
     global _next_request_at
     query = dict(params or {})
     query["token"] = token
+    # The lock paces requests 1/s; holding it across the call would serialize
+    # every concurrent lookup into its own timeout.
     async with _throttle_lock:
         loop = asyncio.get_running_loop()
-        now = loop.time()
-        delay = max(0.0, _next_request_at - now)
+        delay = max(0.0, _next_request_at - loop.time())
         if delay:
             await asyncio.sleep(delay)
         _next_request_at = loop.time() + _THROTTLE_SECONDS
 
-        try:
-            response = await _get_client().get(f"{API_BASE}{path}", params=query)
-            response.raise_for_status()
-        except Exception as exc:
-            # log the failure class + status, never the URL: the query carries the discogs token
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            logger.warning(
-                "Discogs API request failed for %s: %s (status=%s)",
-                path,
-                type(exc).__name__,
-                status,
-            )
-            raise DiscogsTransportError(f"discogs {path} did not answer") from exc
-        try:
-            data = response.json()
-        except Exception as exc:
-            logger.warning("Discogs API returned invalid JSON for %s", path)
-            raise DiscogsMalformedPayload(f"discogs {path} answered unreadably") from exc
-        if not isinstance(data, dict):
-            logger.warning(
-                "Discogs API returned an invalid payload for %s (%s)",
-                path,
-                type(data).__name__,
-            )
-            raise DiscogsMalformedPayload(f"discogs {path} answered unreadably")
-        return data
+    try:
+        response = await _get_client().get(f"{API_BASE}{path}", params=query)
+        response.raise_for_status()
+    except Exception as exc:
+        # log the failure class + status, never the URL: the query carries the discogs token
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        logger.warning(
+            "Discogs API request failed for %s: %s (status=%s)",
+            path,
+            type(exc).__name__,
+            status,
+        )
+        raise DiscogsTransportError(f"discogs {path} did not answer") from exc
+    try:
+        data = response.json()
+    except Exception as exc:
+        logger.warning("Discogs API returned invalid JSON for %s", path)
+        raise DiscogsMalformedPayload(f"discogs {path} answered unreadably") from exc
+    if not isinstance(data, dict):
+        logger.warning(
+            "Discogs API returned an invalid payload for %s (%s)",
+            path,
+            type(data).__name__,
+        )
+        raise DiscogsMalformedPayload(f"discogs {path} answered unreadably")
+    return data
 
 
 def _first_release_id(data: dict[str, Any] | None) -> int | None:

@@ -16,6 +16,7 @@ from app.services import planner, recommendation_service, request_telemetry
 from app.services.persistence_handler import persist_response_job
 from app.services.persistence_outbox import PersistenceOutbox
 from app.services.planner import PlanDecision
+from app.services.reply_text import text
 from app.services.request_telemetry import RequestRecord
 
 from tests.persistence._telemetry_helpers import (
@@ -161,7 +162,7 @@ async def test_the_planner_outage_apology_is_an_error_row(
     )
     await outbox.drain(timeout=0.5)
 
-    assert result["summary"] == planner.OUTAGE_APOLOGY_EN
+    assert result["summary"] == text("outage_apology", "en")
     row = rows(telemetry_stream)[0]
     assert (row["outcome"], row["degraded"]) == ("error", True)
     assert row["error"] == "planner_provider_outage"
@@ -171,7 +172,9 @@ async def test_the_planner_outage_apology_is_an_error_row(
 async def test_the_empty_handed_turn_marks_the_row(monkeypatch):
     """The zero paths all answer through one frame, and none delivers a track.
     Nothing broke here, so the row stays "ok": the pool is honestly empty."""
-    async def no_candidates(_message, _facts, *, technical_failure=False, record=None):
+    async def no_candidates(
+        _message, _facts, *, technical_failure=False, record=None, language="en"
+    ):
         return "nada dessa vez"
 
     monkeypatch.setattr(
@@ -181,7 +184,7 @@ async def test_the_empty_handed_turn_marks_the_row(monkeypatch):
 
     result = await recommendation_service._respond_v2(
         "recommend something", PlanDecision(), constraints(), [], 5,
-        gate_batch=[], record=record,
+        gate_batch=[], record=record, language="en",
     )
 
     assert result.picks == []

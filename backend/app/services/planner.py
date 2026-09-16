@@ -21,8 +21,10 @@ from app.llm.base import (
 from app.llm.prompts.planner_prompt import build_planner_prompt
 from app.llm.fallback_telemetry import record_fallback, reset_fallback_counts
 from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
+from app.models.feedback import SENTIMENTS
 from app.services import profile_service
-from app.services.memory_service import SENTIMENTS, MemoryService
+from app.services.memory_service import MemoryService
+from app.services.reply_text import text
 from app.services.request_telemetry import LLMStage, RequestRecord, llm_stage, served
 
 logger = logging.getLogger(__name__)
@@ -46,16 +48,6 @@ _LIMITS = {
     "countries.values": 3,
     "track_feedback": 3,
 }
-
-# Fixed user-facing templates for the failure paths. Deterministic fallbacks
-# are English; only LLM output mirrors the user's language.
-FALLBACK_FOLLOWUP_EN = (
-    "I couldn't quite understand your request. Could you rephrase it, "
-    "saying what you'd like to listen to?"
-)
-OUTAGE_APOLOGY_EN = (
-    "We're having technical trouble right now. Please try again in a moment."
-)
 
 
 @dataclass
@@ -387,12 +379,14 @@ async def plan(
     # being planned never appears in its own context window.
     recent = await memory.get_recent_messages(session_id)
     profile = await profile_service.get_profile(db, session_id)
+    language = "en" if profile is None else profile.language
 
     messages = build_planner_prompt(
         user_message,
         [(m.role, m.content) for m in recent],
         _profile_summary(profile),
         recent_recommendations,
+        language,
     )
 
     last_failure = ""
@@ -458,7 +452,7 @@ async def plan(
     else:
         decision = PlanDecision(
             action="ask_followup",
-            followup_question=FALLBACK_FOLLOWUP_EN,
+            followup_question=text("fallback_followup", language),
             fallback_reason="invalid_output",
         )
     _report_decision(decision, record)

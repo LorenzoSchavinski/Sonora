@@ -96,31 +96,37 @@ WITH picked AS (
         rn.name AS title,
         an.name AS artist,
         an.mbid::text AS artist_id,
-        array_agg(DISTINCT g.name) FILTER (WHERE g.name IS NOT NULL) AS genres,
-        array_agg(DISTINCT t.name) FILTER (
-            WHERE t.name IS NOT NULL
-              AND NOT EXISTS (SELECT 1 FROM musicbrainz.genre WHERE name = t.name)
-        ) AS tags,
+        tags.genres,
+        tags.tags,
         ac.country_name AS country,
         array_agg(DISTINCT ri.instrument_name) FILTER (
             WHERE ri.instrument_name IS NOT NULL
         ) AS instruments,
-        count(DISTINCT g.name) + count(DISTINCT t.name) AS annotation_count
+        tags.annotation_count
     FROM app_search.recording_norm rn
     JOIN app_search.artist_norm an ON an.artist_id = rn.artist_id
-    LEFT JOIN (
-        SELECT rt.recording AS recording_id, NULL::int AS artist_id, rt.tag
-        FROM musicbrainz.recording_tag rt
-        WHERE rt.count > 0
-        UNION ALL
-        SELECT NULL::int AS recording_id, at.artist AS artist_id, at.tag
-        FROM musicbrainz.artist_tag at
-        WHERE at.count > 0
-    ) tag_src
-           ON tag_src.recording_id = rn.recording_id
-           OR tag_src.artist_id = rn.artist_id
-    LEFT JOIN musicbrainz.tag t ON tag_src.tag = t.id
-    LEFT JOIN musicbrainz.genre g ON g.name = t.name
+    -- Recording tags and artist tags each fetched by an index lookup on their
+    -- own PK column (recording_tag.recording, artist_tag.artist), correlated
+    -- to this row — not a single join over the whole tag union, which forced
+    -- a nested loop across every recording/artist pair.
+    LEFT JOIN LATERAL (
+        SELECT
+            array_agg(DISTINCT n) FILTER (WHERE g.name IS NOT NULL) AS genres,
+            array_agg(DISTINCT n) FILTER (WHERE g.name IS NULL) AS tags,
+            count(DISTINCT n) FILTER (WHERE g.name IS NOT NULL) + count(DISTINCT n) AS annotation_count
+        FROM (
+            SELECT t.name AS n
+            FROM musicbrainz.recording_tag rt
+            JOIN musicbrainz.tag t ON t.id = rt.tag
+            WHERE rt.recording = rn.recording_id AND rt.count > 0
+            UNION ALL
+            SELECT t.name AS n
+            FROM musicbrainz.artist_tag at
+            JOIN musicbrainz.tag t ON t.id = at.tag
+            WHERE at.artist = rn.artist_id AND at.count > 0
+        ) src
+        LEFT JOIN musicbrainz.genre g ON g.name = src.n
+    ) tags ON true
     LEFT JOIN app_search.artist_country ac ON ac.artist_id = rn.artist_id
     LEFT JOIN app_search.recording_instruments ri ON ri.recording_id = rn.recording_id
     WHERE rn.normalized_loose = $1
@@ -135,7 +141,8 @@ WITH picked AS (
           )
         )
       )
-    GROUP BY rn.recording_id, rn.mbid, rn.name, an.name, an.mbid, ac.country_name
+    GROUP BY rn.recording_id, rn.mbid, rn.name, an.name, an.mbid, ac.country_name,
+             tags.genres, tags.tags, tags.annotation_count
     ORDER BY annotation_count DESC, rn.recording_id
     LIMIT 1
 )
@@ -165,7 +172,10 @@ def pool_status() -> dict[str, Any]:
     if _pool is not None:
         return {"status": "up", "size": _pool.get_size()}
     if _init_failed_at is not None:
-        return {"status": "init_failed"}
+        # The failure is temporary: say when the next lookup will retry the pool.
+        elapsed = time.monotonic() - _init_failed_at
+        retry_in = max(0.0, _POOL_INIT_RETRY_COOLDOWN_S - elapsed)
+        return {"status": "init_failed", "retry_in": round(retry_in, 1)}
     return {"status": "not_started"}
 
 
