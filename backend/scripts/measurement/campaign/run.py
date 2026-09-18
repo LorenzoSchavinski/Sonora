@@ -187,7 +187,7 @@ async def run_turn(unit: Unit, record: RequestRecord, alias_mode: str) -> list[s
             async with SessionLocal() as db:
                 with record.stage("profile_load"):
                     profile = await profile_service.get_profile(
-                        db, unit.cohort.session_id
+                        db, unit.cohort.user_id
                     )
                 if profile is None:
                     raise RuntimeError(
@@ -197,7 +197,7 @@ async def run_turn(unit: Unit, record: RequestRecord, alias_mode: str) -> list[s
                     )
                 with record.stage("planner"):
                     decision = await planner.plan(
-                        unit.cohort.session_id, unit.case.prompt, db, record
+                        profile.id, unit.case.prompt, db, record
                     )
                 if decision.fallback_reason == "provider_error":
                     raise ProviderOutage("planner outage after retries")
@@ -208,7 +208,7 @@ async def run_turn(unit: Unit, record: RequestRecord, alias_mode: str) -> list[s
                     with record.stage("constraint_builder"):
                         constraints = await build_constraints(
                             decision,
-                            unit.cohort.session_id,
+                            profile.id,
                             MemoryService(db),
                             record,
                         )
@@ -218,7 +218,7 @@ async def run_turn(unit: Unit, record: RequestRecord, alias_mode: str) -> list[s
                         record.conflict_override = constraints.reason
                         return []
                     await recommendation_service.generate_recommendations(
-                        unit.case.prompt, None, unit.cohort.session_id, db,
+                        unit.case.prompt, None, profile.id, db,
                         plan=decision, constraints=constraints, record=record,
                     )
                     if record.funnel.get("proposer_failed"):
@@ -372,7 +372,7 @@ async def _run_locked(
 
     async with SessionLocal() as db:
         fixed = await materialize(db)
-    print(f"fixtures materialized: {', '.join(cohort.session_id for cohort in fixed)}")
+    print(f"fixtures materialized: {', '.join(cohort.user_id for cohort in fixed)}")
 
     assignment = role_assignment()
     print("roles: " + ", ".join(f"{role}={provider}:{model}" for role, (provider, model) in assignment.items()))

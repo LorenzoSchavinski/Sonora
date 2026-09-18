@@ -24,14 +24,16 @@ FEATURES = {
 }
 
 
-async def _seed(db) -> None:
-    db.add(rock_profile(SESSION, taste_features=json.dumps(FEATURES)))
+async def _seed(db) -> int:
+    profile = await rock_profile(db, SESSION, taste_features=json.dumps(FEATURES))
+    db.add(profile)
     await db.commit()
+    return profile.id
 
 
-async def _edit(db, **body) -> dict:
+async def _edit(db, profile_id: int, **body) -> dict:
     return await profile_api.edit_profile(
-        profile_api.EditProfileRequest(**body), session_id=SESSION, db=db
+        profile_api.EditProfileRequest(**body), profile_id=profile_id, db=db
     )
 
 
@@ -51,9 +53,9 @@ async def test_a_list_only_edit_lands_without_a_profile_call_and_records_one_edi
     edit is recorded once with the moves it made."""
     llm = ScriptedLLM([])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    await _seed(db)
+    profile_id = await _seed(db)
 
-    result = await _edit(db, genres=[" Rock", "Jazz", "jazz", ""], expected_version=1)
+    result = await _edit(db, profile_id, genres=[" Rock", "Jazz", "jazz", ""], expected_version=1)
 
     assert result["edit_status"] == "updated"
     assert result["profile_version"] == 2
@@ -79,9 +81,9 @@ async def test_explicit_lists_override_what_the_text_edit_implied(
         "features": moves(genres={"add": ["jazz"], "remove": ["rock"]}, avoid={"add": ["ambient"]}),
     }])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    await _seed(db)
+    profile_id = await _seed(db)
 
-    result = await _edit(db, display_text="now jazz only", genres=["blues"], expected_version=1)
+    result = await _edit(db, profile_id, display_text="now jazz only", genres=["blues"], expected_version=1)
 
     assert result["edit_status"] == "provider"
     assert result["display_text"] == "now jazz only"
@@ -102,11 +104,12 @@ async def test_explicit_lists_override_what_the_text_edit_implied(
 
 
 async def test_unknown_terms_are_refused_before_any_write(db, session_factory):
-    await _seed(db)
+    profile_id = await _seed(db)
 
     with pytest.raises(HTTPException) as raised:
         await _edit(
             db,
+            profile_id,
             genres=["rock", "not-a-genre"],
             instruments=["guitar", "kazoo-x"],
             avoid=[],
@@ -124,10 +127,10 @@ async def test_unknown_terms_are_refused_before_any_write(db, session_factory):
 
 
 async def test_a_list_without_its_version_is_refused(db):
-    await _seed(db)
+    profile_id = await _seed(db)
 
     with pytest.raises(HTTPException) as raised:
-        await _edit(db, genres=["jazz"])
+        await _edit(db, profile_id, genres=["jazz"])
 
     assert raised.value.status_code == 422
     assert raised.value.detail["code"] == "expected_version_required"
@@ -139,10 +142,10 @@ async def test_a_stale_version_conflicts(db, session_factory, monkeypatch):
     before any profile call."""
     llm = ScriptedLLM([])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    await _seed(db)
+    profile_id = await _seed(db)
 
     with pytest.raises(HTTPException) as raised:
-        await _edit(db, display_text="now jazz only", genres=["jazz"], expected_version=7)
+        await _edit(db, profile_id, display_text="now jazz only", genres=["jazz"], expected_version=7)
 
     assert raised.value.status_code == 409
     assert raised.value.detail == {
@@ -158,9 +161,9 @@ async def test_a_stale_version_conflicts(db, session_factory, monkeypatch):
 async def test_a_pending_proposal_blocks_before_the_422_checks(db):
     """A pending proposal wins even against a payload that would also fail
     both the version and the vocabulary checks: 409, never a 422."""
-    await _seed(db)
+    profile_id = await _seed(db)
     pending = await ProposalService(db).propose(
-        SESSION,
+        profile_id,
         ProfileUpdate(expected_version=1, values=(("profile_text", "now likes jazz"),)),
         kind="chat",
         summary="jazz instead of rock",
@@ -168,7 +171,7 @@ async def test_a_pending_proposal_blocks_before_the_422_checks(db):
     await db.commit()
 
     with pytest.raises(HTTPException) as raised:
-        await _edit(db, genres=["not-a-genre"])
+        await _edit(db, profile_id, genres=["not-a-genre"])
 
     assert raised.value.status_code == 409
     assert raised.value.detail["pending_proposal"]["id"] == pending.id

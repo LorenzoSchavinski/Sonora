@@ -504,7 +504,7 @@ class RequestRecord:
     async def finalize(
         self,
         *,
-        session_id: str | None = None,
+        profile_id: int | None = None,
         db: AsyncSession | None = None,
         persistence_payload: Mapping[str, Any] | None = None,
         outbox=None,
@@ -535,8 +535,8 @@ class RequestRecord:
             self.emit(strict=True)
             return None
 
-        if session_id is None or persistence_payload is None:
-            raise ValueError("persist finalization needs a session and payload")
+        if profile_id is None or persistence_payload is None:
+            raise ValueError("persist finalization needs a profile and payload")
 
         self.database_persistence = {
             "mode": "persist",
@@ -550,7 +550,7 @@ class RequestRecord:
             "schema_version": PERSISTENCE_PAYLOAD_VERSION,
             "request_id": self.request_id,
             "emission_id": self.emission_id,
-            "session_id": session_id,
+            "profile_id": profile_id,
             "enrichment_cache": frozen["enrichment_cache"] or list(
                 persistence_payload.get("enrichment_cache", [])
             ),
@@ -571,7 +571,7 @@ class RequestRecord:
             result = await outbox.enqueue_and_commit(
                 db,
                 self.request_id,
-                session_id,
+                profile_id,
                 durable_payload,
                 payload_schema_version=PERSISTENCE_PAYLOAD_VERSION,
             )

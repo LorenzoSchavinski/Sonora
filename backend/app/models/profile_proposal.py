@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Literal
 
-from sqlalchemy import CheckConstraint, DateTime, Index, Integer, String, Text, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -31,7 +31,7 @@ class ProfileProposal(Base):
 
     __tablename__ = "profile_proposals"
     __table_args__ = (
-        Index("ix_profile_proposals_session_status", "session_id", "status"),
+        Index("ix_profile_proposals_profile_status", "profile_id", "status"),
         CheckConstraint(
             f"kind IN ({_in_list(PROPOSAL_KINDS)})",
             name="ck_profile_proposals_kind",
@@ -43,7 +43,7 @@ class ProfileProposal(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    session_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("user_profiles.id"), nullable=False)
     kind: Mapped[ProposalKind] = mapped_column(String(16), nullable=False)
     status: Mapped[ProposalStatus] = mapped_column(
         String(16),

@@ -19,20 +19,20 @@ RECENT_RECOMMENDATIONS_LIMIT = 10
 
 async def apply_track_feedback(
     db: AsyncSession,
-    session_id: str,
+    profile_id: int,
     *,
     source: str,
     source_id: str,
     sentiment: str,
     comment: str | None = None,
 ) -> Feedback | None:
-    """Attach a verdict to the session's newest recommendation of that catalog
+    """Attach a verdict to the profile's newest recommendation of that catalog
     track, None when it was never recommended here. Commit is the caller's."""
     memory = MemoryService(db)
-    recommendation = await memory.newest_recommendation(session_id, source, source_id)
+    recommendation = await memory.newest_recommendation(profile_id, source, source_id)
     if recommendation is None:
         return None
-    return await memory.record_feedback(session_id, recommendation.id, sentiment, comment)
+    return await memory.record_feedback(profile_id, recommendation.id, sentiment, comment)
 
 
 def recent_labels(recent: Sequence[RecentRecommendation]) -> list[str]:

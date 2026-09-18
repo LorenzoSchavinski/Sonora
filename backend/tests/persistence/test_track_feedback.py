@@ -7,9 +7,6 @@ from app.services.memory_service import MemoryService, RecentRecommendation
 from app.services.planner import TrackFeedback
 from app.services.track_feedback import apply_track_feedback, match_recent, recent_labels
 
-SESSION = "verdict-session"
-
-
 def _recent(
     artist: str, title: str, rec_id: int = 1, message_id: int | None = None
 ) -> RecentRecommendation:
@@ -107,7 +104,7 @@ def test_verdicts_that_match_nothing_are_logged(caplog):
 async def test_a_verdict_on_a_track_never_recommended_records_nothing(db):
     feedback = await apply_track_feedback(
         db,
-        SESSION,
+        999999,
         source="deezer",
         source_id="never-recommended",
         sentiment="positive",
@@ -116,14 +113,14 @@ async def test_a_verdict_on_a_track_never_recommended_records_nothing(db):
     assert feedback is None
 
 
-async def test_a_verdict_lands_on_the_recommendation_it_names(db):
+async def test_a_verdict_lands_on_the_recommendation_it_names(db, profile_id):
     _, recs = await MemoryService(db).save_assistant_message(
-        SESSION, "reply", [_track("Loved Song", "Rec Artist", "d1")]
+        profile_id, "reply", [_track("Loved Song", "Rec Artist", "d1")]
     )
 
     feedback = await apply_track_feedback(
         db,
-        SESSION,
+        profile_id,
         source="deezer",
         source_id="d1",
         sentiment="positive",
@@ -133,16 +130,16 @@ async def test_a_verdict_lands_on_the_recommendation_it_names(db):
     assert (feedback.recommendation_id, feedback.sentiment) == (recs[0].id, "positive")
 
 
-async def test_resubmitting_a_verdict_flips_the_stored_one(db):
+async def test_resubmitting_a_verdict_flips_the_stored_one(db, profile_id):
     await MemoryService(db).save_assistant_message(
-        SESSION, "reply", [_track("Soured Song", "Rec Artist", "d2")]
+        profile_id, "reply", [_track("Soured Song", "Rec Artist", "d2")]
     )
 
     liked = await apply_track_feedback(
-        db, SESSION, source="deezer", source_id="d2", sentiment="positive"
+        db, profile_id, source="deezer", source_id="d2", sentiment="positive"
     )
     disliked = await apply_track_feedback(
-        db, SESSION, source="deezer", source_id="d2", sentiment="negative"
+        db, profile_id, source="deezer", source_id="d2", sentiment="negative"
     )
 
     assert disliked.id == liked.id

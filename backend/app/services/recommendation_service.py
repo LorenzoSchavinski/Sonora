@@ -42,6 +42,7 @@ from app.services.output_validation import (
 from app.services.persistence_outbox import PersistenceEnqueueError
 from app.services.planner import PlanDecision
 from app.services.proposer import ProposalBatch, ProposerFailure, propose_tracks
+from app.services.reply_text import text
 from app.services.shortage_causes import (
     DISCOGRAPHY_FALLBACK_PREFIX,
     DISCOGRAPHY_LISTED,
@@ -161,7 +162,7 @@ def _proposer_failure_counts() -> dict[str, int]:
 async def generate_recommendations(
     message: str,
     limit: int | None,
-    session_id: str,
+    profile_id: int,
     db: AsyncSession,
     plan: PlanDecision,
     constraints: ConstraintSet,
@@ -193,7 +194,7 @@ async def generate_recommendations(
             with record.stage("more_by_retrieval"):
                 sample = await more_by_artist_proposals(
                     focus,
-                    session_id,
+                    profile_id,
                     constraints.proposer.desired_count,
                     blocklist=constraints.proposer.active_blocklist,
                     degraded=constraints.degraded,
@@ -235,7 +236,7 @@ async def generate_recommendations(
             funnel.update(_proposer_failure_counts())
             return await _finish_v2(
                 message, plan, constraints, [], final_limit,
-                source_counts, memory, session_id, db, gate_batch=[], record=record,
+                source_counts, memory, profile_id, db, gate_batch=[], record=record,
                 outbox=outbox, language=language,
             )
         proposals = batch.tracks
@@ -267,7 +268,7 @@ async def generate_recommendations(
         funnel["ranked"] = 0
         return await _finish_v2(
             message, plan, constraints, [], final_limit,
-            source_counts, memory, session_id, db, gate_batch=[], record=record,
+            source_counts, memory, profile_id, db, gate_batch=[], record=record,
             outbox=outbox, language=language,
         )
 
@@ -323,7 +324,7 @@ async def generate_recommendations(
     _stamp_responder_roles(top_ranked, constraints)
     return await _finish_v2(
         message, plan, constraints, top_ranked, final_limit,
-        source_counts, memory, session_id, db, gate_batch=kept, ranked=ranked,
+        source_counts, memory, profile_id, db, gate_batch=kept, ranked=ranked,
         record=record,
         outbox=outbox,
         language=language,
@@ -355,7 +356,7 @@ class _V2Response:
 
 async def _finalize_delivery(
     record: RequestRecord,
-    session_id: str,
+    profile_id: int,
     db: AsyncSession,
     summary: str,
     items: list[dict],
@@ -368,7 +369,7 @@ async def _finalize_delivery(
     record.set_response_delivery(items)
     with record.stage("persist") if persisting(record) else _nullcontext():
         await record.finalize(
-            session_id=session_id,
+            profile_id=profile_id,
             db=db,
             persistence_payload={
                 "kind": "assistant_recommendation_response",
@@ -388,7 +389,7 @@ async def _finish_v2(
     limit: int,
     source_counts: dict[str, int],
     memory: MemoryService,
-    session_id: str,
+    profile_id: int,
     db: AsyncSession,
     *,
     gate_batch: Sequence[CandidateTrack],
@@ -420,8 +421,8 @@ async def _finish_v2(
     )
     if response.picks:
         constraints.memory = MemorySnapshot(
-            persisted_seen_history=await memory.persisted_seen_history(session_id),
-            rejected_history=await memory.rejected_history(session_id),
+            persisted_seen_history=await memory.persisted_seen_history(profile_id),
+            rejected_history=await memory.rejected_history(profile_id),
         )
     # Separate evidence sources: active decay and permanent rejection affect
     # delivery only.
@@ -464,7 +465,7 @@ async def _finish_v2(
     try:
         await _finalize_delivery(
             record,
-            session_id,
+            profile_id,
             db,
             response.summary,
             items,
@@ -498,7 +499,7 @@ async def _no_candidates_response(
     user_message: str, constraints: ConstraintSet, record: RequestRecord, language: str
 ) -> _V2Response:
     """The empty-handed reply: a real responder call in no-candidates mode fed the
-    cause facts, with the English templates surviving only when that call fails."""
+    cause facts, with the fixed templates surviving only when that call fails."""
     funnel = record.funnel
     # Whichever zero path arrived here delivers no track and stops its timings
     # early. Marked once, at the frame all of them pass. A zero-delivery turn we
@@ -525,21 +526,23 @@ async def _no_candidates_response(
         return _V2Response(picks=[], summary=summary, counts={"delivered": 0})
     except responder.ResponderFailure as exc:
         logger.warning("v2 responder no-candidates fallback: %s", exc)
+        # The copy above is prompt input; this one the listener reads directly,
+        # so it is rendered in their language.
+        facts = no_candidate_facts(constraints, funnel, language)
+        descriptor = request_descriptor(constraints, language)
         if our_failure:
             # Our failure, not a bad request: asking the listener to broaden
             # here would blame them for our outage.
             summary = " ".join([
-                "We hit a technical problem while working on "
-                f"{request_descriptor(constraints)}.",
+                text("fallback_technical", language).format(descriptor=descriptor),
                 *facts,
-                "Please try the same request again in a moment.",
+                text("fallback_technical_retry", language),
             ])
         else:
             summary = " ".join([
-                "We could not find any tracks matching "
-                f"{request_descriptor(constraints)}.",
+                text("fallback_no_match", language).format(descriptor=descriptor),
                 *facts,
-                "Could you broaden or adjust the request?",
+                text("fallback_no_match_broaden", language),
             ])
         return _V2Response(
             picks=[],
@@ -622,6 +625,9 @@ async def _respond_v2(
             gates,
             limit,
             gate_batch=gate_batch,
+            language=language,
+            core_context=constraints.ranker_context,
+            novelty=constraints.ranker.novelty,
             genre_targets=constraints.ranker.target_genres,
             resolved_seed_labels=_resolved_seed_labels(constraints),
         )
@@ -643,14 +649,17 @@ async def _respond_v2(
             counts[key] = counts.get(key, 0) + value
         return _V2Response(picks=[], summary=empty.summary, counts=counts)
     if summary is None:
-        # Deterministic English fallback, parameterized from the request; the
-        # templated shortage sentence survives only here.
-        summary = (
-            f"We found {repair.counts['delivered']} verified track(s) matching "
-            f"{request_descriptor(constraints)}."
+        # Deterministic fallback, parameterized from the request; the templated
+        # shortage sentence survives only here.
+        summary = text("fallback_delivered", language).format(
+            delivered=repair.counts["delivered"],
+            descriptor=request_descriptor(constraints, language),
         )
         extra = shortage_sentence(
-            delivered=repair.counts["delivered"], ranked=ranked, k_deliver=k_deliver
+            delivered=repair.counts["delivered"],
+            ranked=ranked,
+            k_deliver=k_deliver,
+            language=language,
         )
         if extra:
             summary += f" {extra}"
@@ -701,13 +710,13 @@ def _unverified_claim_count(picks: list[RepairedPick], gates) -> int:
     Whole-word only: "pop" would otherwise match inside "popular"."""
     count = 0
     for pick in picks:
-        text = pick.justification.lower()
+        justification = pick.justification.lower()
         roles = pick.candidate.roles
         genre_claim = (
             UNVERIFIED_GENRE in roles
             and gates.genre_gate is not None
             and any(
-                re.search(rf"\b{re.escape(term.lower())}\b", text)
+                re.search(rf"\b{re.escape(term.lower())}\b", justification)
                 for term in gates.genre_gate
             )
         )
@@ -715,7 +724,7 @@ def _unverified_claim_count(picks: list[RepairedPick], gates) -> int:
             UNVERIFIED_COUNTRY in roles
             and gates.country_gate is not None
             and any(
-                re.search(rf"\b{re.escape(code.lower())}\b", text)
+                re.search(rf"\b{re.escape(code.lower())}\b", justification)
                 for code in gates.country_gate
             )
         )

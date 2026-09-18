@@ -12,9 +12,9 @@ SENTIMENTS = frozenset({"positive", "negative"})
 
 class Feedback(Base):
     __tablename__ = "feedback"
-    # One verdict per (recommendation, session); a second submission updates it.
+    # One verdict per (recommendation, profile); a second submission updates it.
     __table_args__ = (
-        UniqueConstraint("recommendation_id", "session_id"),
+        UniqueConstraint("recommendation_id", "profile_id"),
         # Sorted, so the text matches the literal migration 0004 and the frozen
         # head metadata spell out.
         CheckConstraint(
@@ -24,7 +24,7 @@ class Feedback(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    session_id: Mapped[str] = mapped_column(String(64), index=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("user_profiles.id"), index=True)
     recommendation_id: Mapped[int] = mapped_column(ForeignKey("recommendations.id"))
     sentiment: Mapped[str] = mapped_column(String(20))
     comment: Mapped[str | None] = mapped_column(Text, nullable=True)

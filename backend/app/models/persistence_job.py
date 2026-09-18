@@ -4,6 +4,7 @@ from typing import Any, Literal
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
+    ForeignKey,
     Index,
     Integer,
     JSON,
@@ -50,7 +51,9 @@ class PersistenceJob(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     request_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    session_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    profile_id: Mapped[int] = mapped_column(
+        ForeignKey("user_profiles.id"), index=True, nullable=False
+    )
     payload_schema_version: Mapped[int] = mapped_column(
         Integer,
         default=PERSISTENCE_PAYLOAD_VERSION,

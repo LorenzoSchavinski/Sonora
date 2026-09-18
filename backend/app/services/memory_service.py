@@ -92,26 +92,26 @@ class MemoryService:
 
     # -- conversations / messages ------------------------------------------
 
-    async def _active_conversation(self, session_id: str) -> Conversation | None:
+    async def _active_conversation(self, profile_id: int) -> Conversation | None:
         result = await self.db.execute(
             select(Conversation)
-            .where(Conversation.session_id == session_id, Conversation.is_active)
+            .where(Conversation.profile_id == profile_id, Conversation.is_active)
             .order_by(Conversation.created_at.desc(), Conversation.id.desc())
             .limit(1)
         )
         return result.scalar_one_or_none()
 
-    async def get_or_create_conversation(self, session_id: str) -> Conversation:
-        conversation = await self._active_conversation(session_id)
+    async def get_or_create_conversation(self, profile_id: int) -> Conversation:
+        conversation = await self._active_conversation(profile_id)
         if conversation is None:
-            conversation = Conversation(session_id=session_id)
+            conversation = Conversation(profile_id=profile_id)
             self.db.add(conversation)
             await self.db.flush()
         return conversation
 
-    async def get_recent_messages(self, session_id: str, limit: int = 4) -> list[Message]:
+    async def get_recent_messages(self, profile_id: int, limit: int = 4) -> list[Message]:
         """Last `limit` messages of the active conversation, oldest first."""
-        conversation = await self._active_conversation(session_id)
+        conversation = await self._active_conversation(profile_id)
         if conversation is None:
             return []
         result = await self.db.execute(
@@ -122,8 +122,8 @@ class MemoryService:
         )
         return list(reversed(result.scalars().all()))
 
-    async def save_user_message(self, session_id: str, content: str) -> Message:
-        conversation = await self.get_or_create_conversation(session_id)
+    async def save_user_message(self, profile_id: int, content: str) -> Message:
+        conversation = await self.get_or_create_conversation(profile_id)
         message = Message(conversation_id=conversation.id, role="user", content=content)
         self.db.add(message)
         await self.db.flush()
@@ -131,12 +131,12 @@ class MemoryService:
 
     async def save_assistant_message(
         self,
-        session_id: str,
+        profile_id: int,
         content: str,
         recommendations: list[dict] | None = None,
     ) -> tuple[Message, list[Recommendation]]:
         """Persist the reply and one Recommendation row per recommended track."""
-        conversation = await self.get_or_create_conversation(session_id)
+        conversation = await self.get_or_create_conversation(profile_id)
         message = Message(conversation_id=conversation.id, role="assistant", content=content)
         self.db.add(message)
         await self.db.flush()
@@ -145,7 +145,7 @@ class MemoryService:
         for track in recommendations or []:
             artist_key, title_key = track_key(track.get("artist", ""), track.get("title", ""))
             rec = Recommendation(
-                session_id=session_id,
+                profile_id=profile_id,
                 message_id=message.id,
                 source=track.get("source", ""),
                 source_id=track.get("source_id"),
@@ -167,19 +167,19 @@ class MemoryService:
         logger.info("[memory] persisted %d recommendation(s)", len(recs))
         return message, recs
 
-    async def recent_recommendation_labels(self, session_id: str, limit: int = 50) -> list[str]:
+    async def recent_recommendation_labels(self, profile_id: int, limit: int = 50) -> list[str]:
         """Newest-first "Artist — Title" labels for the query prompt. Display
         form, not normalized keys — filtering uses active_blocklist."""
         result = await self.db.execute(
             select(Recommendation.artist, Recommendation.title)
-            .where(Recommendation.session_id == session_id)
+            .where(Recommendation.profile_id == profile_id)
             .order_by(Recommendation.created_at.desc(), Recommendation.id.desc())
             .limit(limit)
         )
         return [f"{artist} — {title}" for artist, title in result.all()]
 
     async def recent_recommendations(
-        self, session_id: str, limit: int
+        self, profile_id: int, limit: int
     ) -> tuple[RecentRecommendation, ...]:
         """Newest-first recent recommendations, the pool a verdict named in chat
         is resolved against."""
@@ -190,7 +190,7 @@ class MemoryService:
                 Recommendation.title,
                 Recommendation.message_id,
             )
-            .where(Recommendation.session_id == session_id)
+            .where(Recommendation.profile_id == profile_id)
             .order_by(Recommendation.created_at.desc(), Recommendation.id.desc())
             .limit(limit)
         )
@@ -198,20 +198,20 @@ class MemoryService:
 
     # -- blocklist / seen tracks -------------------------------------------
 
-    async def persisted_seen_history(self, session_id: str) -> set[tuple[str, str]]:
+    async def persisted_seen_history(self, profile_id: int) -> set[tuple[str, str]]:
         """All persisted seen and recommendation keys, regardless of age.
         ``active_blocklist`` decays because it only governs delivery filtering."""
         keys: set[tuple[str, str]] = set()
         for model in (SeenTrack, Recommendation):
             result = await self.db.execute(
                 select(model.artist, model.title, model.artist_key, model.title_key).where(
-                    model.session_id == session_id
+                    model.profile_id == profile_id
                 )
             )
             keys.update(_stored_track_key(*row) for row in result.all())
         return {key for key in keys if key[0] and key[1]}
 
-    async def rejected_history(self, session_id: str) -> set[tuple[str, str]]:
+    async def rejected_history(self, profile_id: int) -> set[tuple[str, str]]:
         """All permanently rejected recommendation keys for this session."""
         result = await self.db.execute(
             select(
@@ -222,15 +222,15 @@ class MemoryService:
             )
             .join(Feedback, Feedback.recommendation_id == Recommendation.id)
             .where(
-                Recommendation.session_id == session_id,
-                Feedback.session_id == session_id,
+                Recommendation.profile_id == profile_id,
+                Feedback.profile_id == profile_id,
                 Feedback.sentiment == "negative",
             )
         )
         keys = {_stored_track_key(*row) for row in result.all()}
         return {key for key in keys if key[0] and key[1]}
 
-    async def active_blocklist(self, session_id: str) -> set[tuple[str, str]]:
+    async def active_blocklist(self, profile_id: int) -> set[tuple[str, str]]:
         """Normalized (artist_key, title_key) pairs to filter against: recent
         seen and recommendations, plus every rejection regardless of age."""
         cutoff = _decay_cutoff()
@@ -239,12 +239,12 @@ class MemoryService:
         for model in (SeenTrack, Recommendation):
             result = await self.db.execute(
                 select(model.artist, model.title, model.artist_key, model.title_key).where(
-                    model.session_id == session_id, model.created_at >= cutoff
+                    model.profile_id == profile_id, model.created_at >= cutoff
                 )
             )
             keys.update(_stored_track_key(*row) for row in result.all())
 
-        keys.update(await self.rejected_history(session_id))
+        keys.update(await self.rejected_history(profile_id))
 
         # A missing artist or title would match every other track with the same
         # gap, blocking unrelated results.
@@ -253,7 +253,7 @@ class MemoryService:
         return blocklist
 
     async def add_seen_tracks(
-        self, session_id: str, tracks: list[dict], source: str = "playlist_import"
+        self, profile_id: int, tracks: list[dict], source: str = "playlist_import"
     ) -> int:
         """Insert seen tracks with normalized keys; returns how many were new.
         The unique constraint stays the backstop and raises to the caller."""
@@ -269,7 +269,7 @@ class MemoryService:
 
         existing = await self.db.execute(
             select(SeenTrack.artist, SeenTrack.title, SeenTrack.artist_key, SeenTrack.title_key).where(
-                SeenTrack.session_id == session_id
+                SeenTrack.profile_id == profile_id
             )
         )
         existing_keys = {_stored_track_key(*row) for row in existing.all()}
@@ -280,7 +280,7 @@ class MemoryService:
                 continue
             self.db.add(
                 SeenTrack(
-                    session_id=session_id,
+                    profile_id=profile_id,
                     title=track.get("title", ""),
                     artist=track.get("artist", ""),
                     artist_key=artist_key,
@@ -295,23 +295,23 @@ class MemoryService:
 
     # -- exposure ----------------------------------------------------------
 
-    async def artist_exposure(self, session_id: str) -> dict[str, int]:
+    async def artist_exposure(self, profile_id: int) -> dict[str, int]:
         """Recommendation count per artist_key over the exposure window."""
         cutoff = _utcnow() - timedelta(days=EXPOSURE_WINDOW_DAYS)
         result = await self.db.execute(
             select(Recommendation.artist_key).where(
-                Recommendation.session_id == session_id,
+                Recommendation.profile_id == profile_id,
                 Recommendation.created_at >= cutoff,
             )
         )
         return dict(Counter(key for (key,) in result.all() if key))
 
-    async def genre_exposure(self, session_id: str) -> dict[str, int]:
+    async def genre_exposure(self, profile_id: int) -> dict[str, int]:
         """Recommendation count per genre over the exposure window."""
         cutoff = _utcnow() - timedelta(days=EXPOSURE_WINDOW_DAYS)
         result = await self.db.execute(
             select(Recommendation.genres).where(
-                Recommendation.session_id == session_id,
+                Recommendation.profile_id == profile_id,
                 Recommendation.created_at >= cutoff,
             )
         )
@@ -326,7 +326,7 @@ class MemoryService:
                 counts.update(g for g in genres if isinstance(g, str) and g)
         return dict(counts)
 
-    async def artist_sentiments(self, session_id: str) -> dict[str, int]:
+    async def artist_sentiments(self, profile_id: int) -> dict[str, int]:
         """Likes minus dislikes per artist_key across this session's feedback,
         counted per rated recommendation so repeated verdicts stack."""
         result = await self.db.execute(
@@ -337,8 +337,8 @@ class MemoryService:
             )
             .join(Feedback, Feedback.recommendation_id == Recommendation.id)
             .where(
-                Recommendation.session_id == session_id,
-                Feedback.session_id == session_id,
+                Recommendation.profile_id == profile_id,
+                Feedback.profile_id == profile_id,
                 Feedback.sentiment.in_(SENTIMENTS),
             )
         )
@@ -354,10 +354,10 @@ class MemoryService:
 
     # -- feedback ----------------------------------------------------------
 
-    async def feedback_count_since(self, session_id: str, since: datetime | None) -> int:
+    async def feedback_count_since(self, profile_id: int, since: datetime | None) -> int:
         """Verdicts this session recorded after `since`; all of them when None."""
         statement = select(func.count()).select_from(Feedback).where(
-            Feedback.session_id == session_id,
+            Feedback.profile_id == profile_id,
             Feedback.sentiment.in_(SENTIMENTS),
         )
         if since is not None:
@@ -365,7 +365,7 @@ class MemoryService:
         return await self.db.scalar(statement) or 0
 
     async def feedback_tracks_since(
-        self, session_id: str, since: datetime | None, limit: int = 30
+        self, profile_id: int, since: datetime | None, limit: int = 30
     ) -> tuple[list[str], list[str]]:
         """(liked, disliked) track lines rated after `since`, newest first, capped."""
         statement = (
@@ -377,8 +377,8 @@ class MemoryService:
             )
             .join(Feedback, Feedback.recommendation_id == Recommendation.id)
             .where(
-                Recommendation.session_id == session_id,
-                Feedback.session_id == session_id,
+                Recommendation.profile_id == profile_id,
+                Feedback.profile_id == profile_id,
                 Feedback.sentiment.in_(SENTIMENTS),
             )
             .order_by(Feedback.created_at.desc(), Feedback.id.desc())
@@ -396,13 +396,13 @@ class MemoryService:
         return liked, disliked
 
     async def newest_recommendation(
-        self, session_id: str, source: str, source_id: str
+        self, profile_id: int, source: str, source_id: str
     ) -> Recommendation | None:
         """The session's most recent recommendation of that catalog track."""
         result = await self.db.execute(
             select(Recommendation)
             .where(
-                Recommendation.session_id == session_id,
+                Recommendation.profile_id == profile_id,
                 Recommendation.source == source,
                 Recommendation.source_id == source_id,
             )
@@ -413,24 +413,24 @@ class MemoryService:
 
     async def record_feedback(
         self,
-        session_id: str,
+        profile_id: int,
         recommendation_id: int,
         sentiment: str,
         comment: str | None = None,
     ) -> Feedback:
-        """Upsert the verdict on (recommendation_id, session_id): a resubmission
+        """Upsert the verdict on (recommendation_id, profile_id): a resubmission
         replaces the stored sentiment and comment in either direction."""
         if sentiment not in SENTIMENTS:
             raise ValueError(f"sentiment must be one of {sorted(SENTIMENTS)}, got {sentiment!r}")
         statement = sqlite_insert(Feedback).values(
-            session_id=session_id,
+            profile_id=profile_id,
             recommendation_id=recommendation_id,
             sentiment=sentiment,
             comment=comment,
         )
         await self.db.execute(
             statement.on_conflict_do_update(
-                index_elements=[Feedback.recommendation_id, Feedback.session_id],
+                index_elements=[Feedback.recommendation_id, Feedback.profile_id],
                 set_={
                     "sentiment": statement.excluded.sentiment,
                     "comment": statement.excluded.comment,
@@ -445,7 +445,7 @@ class MemoryService:
             select(Feedback)
             .where(
                 Feedback.recommendation_id == recommendation_id,
-                Feedback.session_id == session_id,
+                Feedback.profile_id == profile_id,
             )
             .execution_options(populate_existing=True)
         )

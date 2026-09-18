@@ -14,6 +14,8 @@ from app.models.profile_proposal import ProfileProposal  # noqa: F401
 from app.models.recommendation import Recommendation  # noqa: F401
 from app.models.seen_track import SeenTrack  # noqa: F401
 from app.models.persistence_job import PersistenceJob  # noqa: F401
+from app.models.user import User  # noqa: F401
+from app.models.auth_session import AuthSession  # noqa: F401
 from app.services.persistence_handler import persist_response_job
 from app.services.persistence_outbox import PersistenceOutbox
 from app.services.request_telemetry import emit_persistence_job
@@ -75,3 +77,38 @@ async def db(session_factory):
 async def outbox(db):
     """The outbox bound to the current test database session."""
     yield db.sync_session.info["sonora.persistence_outbox"]
+
+
+@pytest.fixture
+def make_user(db):
+    """Insert a bare User row and return its id, the fk ownership key every
+    profile now requires."""
+    async def _make(user_id: str = "test-user") -> str:
+        user = User(id=user_id, email=f"{user_id}@test", password_hash="x")
+        db.add(user)
+        await db.flush()
+        return user.id
+    return _make
+
+
+@pytest.fixture
+def make_profile(db, make_user):
+    """Insert a User and its UserProfile row, return the profile id."""
+    async def _make(user_id: str = "test-session") -> int:
+        await make_user(user_id)
+        profile = UserProfile(
+            user_id=user_id,
+            profile_text="",
+            display_text="",
+            taste_features="{}",
+            profile_version=1,
+        )
+        db.add(profile)
+        await db.flush()
+        return profile.id
+    return _make
+
+
+@pytest.fixture
+async def profile_id(make_profile):
+    return await make_profile("test-session")

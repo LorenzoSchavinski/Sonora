@@ -12,10 +12,13 @@ import json
 import httpx
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import select
 
 from app.api import profile as profile_api
 from app.models.profile import UserProfile
+from app.models.seen_track import SeenTrack
 from app.services import playlist_import_service as pis
+from tests._profile_helpers import ensure_user
 
 SESSION = "playlist-import"
 
@@ -54,7 +57,7 @@ def _install_http(monkeypatch, handler) -> list[httpx.Request]:
 async def _post_playlist(db, url: str = "https://open.spotify.com/playlist/abc") -> HTTPException:
     with pytest.raises(HTTPException) as raised:
         await profile_api.generate_from_playlist(
-            profile_api.PlaylistProfileRequest(url=url), session_id=SESSION, db=db
+            profile_api.PlaylistProfileRequest(url=url), user_id=SESSION, db=db
         )
     return raised.value
 
@@ -132,17 +135,47 @@ async def test_the_playlist_source_becomes_the_preferred_catalog(db, monkeypatch
 
     monkeypatch.setattr(profile_api, "extract_tracks_from_playlist", extract)
     monkeypatch.setattr(profile_api, "get_llm_for_role", lambda _role: _ProfileLLM())
-    db.add(UserProfile(session_id=SESSION, profile_text="likes rock", preferred_catalog="spotify"))
+    await ensure_user(db, SESSION)
+    profile = UserProfile(user_id=SESSION, profile_text="likes rock", preferred_catalog="spotify")
+    db.add(profile)
     await db.commit()
 
     result = await profile_api.generate_from_playlist(
         profile_api.PlaylistProfileRequest(url="https://music.youtube.com/playlist?list=PL1"),
-        session_id=SESSION,
+        user_id=SESSION,
         db=db,
     )
 
     assert result["preferred_catalog"] == "youtube"
     assert result["profile_version"] == 2
+
+
+async def test_onboarding_with_no_existing_profile_seeds_seen_tracks(db, monkeypatch):
+    """First playlist import for a brand-new user: the profile must be flushed
+    before its id seeds seen_tracks, or the NOT NULL fk rolls back onboarding."""
+    async def extract(_url):
+        tracks = [{"title": f"T{i}", "artist": "A"} for i in range(3)]
+        return tracks, False, "youtube"
+
+    monkeypatch.setattr(profile_api, "extract_tracks_from_playlist", extract)
+    monkeypatch.setattr(profile_api, "get_llm_for_role", lambda _role: _ProfileLLM())
+    await ensure_user(db, SESSION)
+
+    result = await profile_api.generate_from_playlist(
+        profile_api.PlaylistProfileRequest(url="https://music.youtube.com/playlist?list=PL1"),
+        user_id=SESSION,
+        db=db,
+    )
+
+    profile = await db.scalar(select(UserProfile).where(UserProfile.user_id == SESSION))
+    seen = (await db.execute(
+        select(SeenTrack).where(SeenTrack.profile_id == profile.id)
+    )).scalars().all()
+
+    assert result["preferred_catalog"] == "youtube"
+    assert profile.id is not None
+    assert len(seen) == 3
+    assert {track.artist for track in seen} == {"A"}
 
 
 async def test_playlist_not_found_maps_to_a_sanitized_400(db, monkeypatch):
