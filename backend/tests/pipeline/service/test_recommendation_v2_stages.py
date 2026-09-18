@@ -25,6 +25,7 @@ from app.services.memory_service import MemoryService
 from app.services.planner import PlanDecision
 from app.services.proposer import ProposalBatch, ProposedTrack
 from app.services.request_telemetry import RequestRecord
+from tests._profile_helpers import ensure_user
 
 SESSION = "v2-stages"
 BLOCKED = ("Seen Artist", "Seen Song")
@@ -145,8 +146,8 @@ class _V2Run:
                 picks=[], summary="resumo", counts={"delivered": 0}
             )
 
-        async def blocklist_read(_self, session_id):
-            self.blocklist_reads.append(session_id)
+        async def blocklist_read(_self, profile_id):
+            self.blocklist_reads.append(profile_id)
             return set()
 
         monkeypatch.setattr(recommendation_service, "propose_tracks", propose)
@@ -164,13 +165,14 @@ class _V2Run:
         *,
         record: RequestRecord | None = None,
     ) -> dict:
-        profile = UserProfile(session_id=SESSION, profile_text="likes rock")
+        await ensure_user(db, SESSION)
+        profile = UserProfile(user_id=SESSION, profile_text="likes rock")
         db.add(profile)
         await db.flush()
         return await recommendation_service.generate_recommendations(
             "recommend something",
             5,
-            SESSION,
+            profile.id,
             db,
             plan=PlanDecision(),
             constraints=_constraints({track_key(*BLOCKED)}),
@@ -324,7 +326,8 @@ def _proposal_batch(*tracks: ProposedTrack) -> ProposalBatch:
 async def test_v2_empty_verification_propagates_search_error_without_network(
     db, monkeypatch
 ):
-    profile = UserProfile(session_id="v2-outage", profile_text="likes rock")
+    await ensure_user(db, "v2-outage")
+    profile = UserProfile(user_id="v2-outage", profile_text="likes rock")
     db.add(profile)
     await db.flush()
 
@@ -357,7 +360,7 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
     result = await recommendation_service.generate_recommendations(
         "recommend something",
         5,
-        profile.session_id,
+        profile.id,
         db,
         plan=PlanDecision(),
         constraints=_constraints(set()),
@@ -389,7 +392,8 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
 async def test_empty_proposer_batch_skips_verification(db, monkeypatch):
     """A valid proposer answer with zero tracks: verification never ran, so no
     track failed it and the model answering is not a technical failure."""
-    profile = UserProfile(session_id="v2-empty-proposals", profile_text="likes rock")
+    await ensure_user(db, "v2-empty-proposals")
+    profile = UserProfile(user_id="v2-empty-proposals", profile_text="likes rock")
     db.add(profile)
     await db.flush()
 
@@ -418,7 +422,7 @@ async def test_empty_proposer_batch_skips_verification(db, monkeypatch):
     result = await recommendation_service.generate_recommendations(
         "recommend something",
         5,
-        profile.session_id,
+        profile.id,
         db,
         plan=PlanDecision(),
         constraints=_constraints(set()),
@@ -451,7 +455,7 @@ async def test_storefront_hint_follows_the_focus_artist_or_defaults_to_none(
     focus_constraints.gates.focus_artist = focus
     storefronts: list[str | None] = []
 
-    async def sample(_focus, _session_id, _limit, *, blocklist, degraded):
+    async def sample(_focus, _profile_id, _limit, *, blocklist, degraded):
         return _proposal_batch(ProposedTrack(artist="Sobs", title="Telltale Signs"))
 
     async def fake_propose(_plan, _constraints, record=None):
@@ -479,21 +483,23 @@ async def test_storefront_hint_follows_the_focus_artist_or_defaults_to_none(
     monkeypatch.setattr(recommendation_service, "verify_proposals", fake_verify)
     monkeypatch.setattr(recommendation_service, "_respond_v2", fake_respond_v2)
 
-    profile = UserProfile(session_id="v2-storefront-more-by", profile_text="likes rock")
+    await ensure_user(db, "v2-storefront-more-by")
+    profile = UserProfile(user_id="v2-storefront-more-by", profile_text="likes rock")
     db.add(profile)
     await db.flush()
     await recommendation_service.generate_recommendations(
-        "more by Sobs", 5, profile.session_id, db,
+        "more by Sobs", 5, profile.id, db,
         plan=PlanDecision(), constraints=focus_constraints,
     )
 
+    await ensure_user(db, "v2-storefront-proposer")
     other_profile = UserProfile(
-        session_id="v2-storefront-proposer", profile_text="likes rock"
+        user_id="v2-storefront-proposer", profile_text="likes rock"
     )
     db.add(other_profile)
     await db.flush()
     await recommendation_service.generate_recommendations(
-        "recommend something", 5, other_profile.session_id, db,
+        "recommend something", 5, other_profile.id, db,
         plan=PlanDecision(), constraints=_constraints(set()),
     )
 

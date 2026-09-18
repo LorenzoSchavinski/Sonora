@@ -42,8 +42,14 @@ from app.services.constraints import hints, seed_resolution
 from app.services.constraints.model import GroundingContext
 from app.services.memory_service import MemoryService
 from app.services.planner import PlanDecision, PlanFlags, ScopedValues
+from tests._profile_helpers import ensure_user
 
 SESSION = "prompt-content"
+
+
+@pytest.fixture(autouse=True)
+async def _user(db):
+    await ensure_user(db, SESSION)
 USER_MESSAGE = "me recomenda algo"
 K_DELIVER = 5
 PROFILE_FEATURES = (
@@ -401,15 +407,18 @@ def _candidates() -> list[CandidateTrack]:
 
 async def _build(case: Case, db, memory) -> tuple[PlanDecision, ConstraintSet]:
     """The case's request shape through the real constraint builder."""
-    if case.profile:
-        db.add(UserProfile(session_id=SESSION, taste_features=PROFILE_FEATURES))
-        await db.flush()
+    profile = UserProfile(
+        user_id=SESSION, taste_features=PROFILE_FEATURES if case.profile else "{}"
+    )
+    db.add(profile)
+    await db.flush()
+    profile_id = profile.id
     for artist, title in case.history:
         await memory.save_assistant_message(
-            SESSION, "reply", [{"artist": artist, "title": title, "source": "deezer"}]
+            profile_id, "reply", [{"artist": artist, "title": title, "source": "deezer"}]
         )
     decision = PlanDecision(flags=PlanFlags(**case.flags))
-    constraints = await build_constraints(decision, SESSION, memory)
+    constraints = await build_constraints(decision, profile_id, memory)
     assert isinstance(constraints, ConstraintSet), f"{case.id}: conflict override, no prompt"
     return decision, constraints
 
@@ -429,17 +438,19 @@ async def test_proposer_prompt_lists_confirmed_changes_inside_the_listener_profi
     """Accepted "+ / -" lines render under the profile lists, marked as newer
     than them and as winning on conflict; with none accepted the sub block is
     absent rather than empty."""
-    db.add(UserProfile(session_id=SESSION, taste_features=PROFILE_FEATURES))
+    profile = UserProfile(user_id=SESSION, taste_features=PROFILE_FEATURES)
+    db.add(profile)
     await db.flush()
+    profile_id = profile.id
     decision = PlanDecision()
     heading = "Recent confirmed changes (+ added line, - removed line)"
 
-    before = build_proposer_prompt(decision, await build_constraints(decision, SESSION, memory))
+    before = build_proposer_prompt(decision, await build_constraints(decision, profile_id, memory))
     assert heading not in before
 
     db.add(
         ProfileProposal(
-            session_id=SESSION, kind="chat", status="accepted", values="{}",
+            profile_id=profile_id, kind="chat", status="accepted", values="{}",
             expected_version=1, summary="+ jazz\n- rock",
             diff=json.dumps({"added": ["jazz"], "removed": ["rock"]}),
             resolved_at=datetime.now(timezone.utc),
@@ -447,7 +458,7 @@ async def test_proposer_prompt_lists_confirmed_changes_inside_the_listener_profi
     )
     await db.flush()
 
-    text = build_proposer_prompt(decision, await build_constraints(decision, SESSION, memory))
+    text = build_proposer_prompt(decision, await build_constraints(decision, profile_id, memory))
     assert "newer than the profile they summarize; where they conflict, these win" in text
     assert "    + jazz\n    - rock" in text
     assert (

@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Literal
 
-from sqlalchemy import DateTime, Integer, String, Text, text
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -16,7 +16,7 @@ class UserProfile(Base):
     __tablename__ = "user_profiles"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    session_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), unique=True, index=True)
     profile_text: Mapped[str] = mapped_column(Text, default="")
     display_text: Mapped[str] = mapped_column(Text, default="")
     # display_text translated line by line; None until a pt-BR profile fills it.

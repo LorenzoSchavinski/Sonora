@@ -17,9 +17,10 @@ from app.models.feedback import Feedback
 from app.models.profile import UserProfile
 from app.models.recommendation import Recommendation
 from app.models.seen_track import SeenTrack
+from app.models.user import User
 
 _COHORTS_FILE = Path(__file__).with_name("cohorts.json")
-# Namespaced so a fixture reset can never touch a real listener's session.
+# Namespaced so a fixture reset can never touch a real listener's account.
 SESSION_PREFIX = "sonora-campaign-"
 
 
@@ -41,7 +42,7 @@ class Cohort:
     prompt_set: str  # a `group` value in prompts.json
 
     @property
-    def session_id(self) -> str:
+    def user_id(self) -> str:
         return SESSION_PREFIX + self.name
 
 
@@ -64,23 +65,25 @@ def load_cohorts() -> list[Cohort]:
 
 
 async def materialize(db: AsyncSession) -> list[Cohort]:
-    """Reset every campaign session to exactly the fixture data."""
+    """Reset every campaign account to exactly the fixture data."""
     cohorts = load_cohorts()
-    await _delete_sessions(db, [c.session_id for c in cohorts])
+    await _delete_users(db, [c.user_id for c in cohorts])
     for cohort in cohorts:
         profile = cohort.profile
-        db.add(
-            UserProfile(
-                session_id=cohort.session_id,
-                profile_text=profile.profile_text,
-                display_text=profile.display_text,
-                taste_features=json.dumps(profile.taste_features, ensure_ascii=False),
-            )
+        db.add(User(id=cohort.user_id, email=f"{cohort.user_id}@test", password_hash="x"))
+        await db.flush()
+        row = UserProfile(
+            user_id=cohort.user_id,
+            profile_text=profile.profile_text,
+            display_text=profile.display_text,
+            taste_features=json.dumps(profile.taste_features, ensure_ascii=False),
         )
+        db.add(row)
+        await db.flush()
         for artist_key, title_key in profile.seen_pairs:
             db.add(
                 SeenTrack(
-                    session_id=cohort.session_id,
+                    profile_id=row.id,
                     artist=artist_key,
                     title=title_key,
                     artist_key=artist_key,
@@ -93,16 +96,27 @@ async def materialize(db: AsyncSession) -> list[Cohort]:
 
 
 async def teardown(db: AsyncSession) -> None:
-    """Remove every campaign session's rows across all touched tables."""
-    await _delete_sessions(db, [c.session_id for c in load_cohorts()])
+    """Remove every campaign account's rows across all touched tables."""
+    await _delete_users(db, [c.user_id for c in load_cohorts()])
     await db.commit()
 
 
-async def _delete_sessions(db: AsyncSession, session_ids: list[str]) -> None:
+async def _delete_users(db: AsyncSession, user_ids: list[str]) -> None:
+    profile_ids = (
+        (
+            await db.execute(
+                select(UserProfile.id).where(UserProfile.user_id.in_(user_ids))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not profile_ids:
+        return
     conversation_ids = (
         (
             await db.execute(
-                select(Conversation.id).where(Conversation.session_id.in_(session_ids))
+                select(Conversation.id).where(Conversation.profile_id.in_(profile_ids))
             )
         )
         .scalars()
@@ -112,5 +126,7 @@ async def _delete_sessions(db: AsyncSession, session_ids: list[str]) -> None:
         await db.execute(
             delete(Message).where(Message.conversation_id.in_(conversation_ids))
         )
-    for model in (Feedback, Recommendation, SeenTrack, Conversation, UserProfile):
-        await db.execute(delete(model).where(model.session_id.in_(session_ids)))
+    for model in (Feedback, Recommendation, SeenTrack, Conversation):
+        await db.execute(delete(model).where(model.profile_id.in_(profile_ids)))
+    await db.execute(delete(UserProfile).where(UserProfile.id.in_(profile_ids)))
+    await db.execute(delete(User).where(User.id.in_(user_ids)))

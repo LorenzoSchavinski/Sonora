@@ -106,8 +106,11 @@ async def test_wrong_planner_action_fails_grid_gate(monkeypatch):
         async def __aexit__(self, *args):
             return None
 
+    class _FakeProfile:
+        id = 1
+
     async def fake_profile(*args, **kwargs):
-        return object()
+        return _FakeProfile()
 
     async def fake_plan(*args, **kwargs):
         return PlanDecision(action="ask_followup")

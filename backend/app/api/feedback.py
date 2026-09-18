@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.session import get_session_id
+from app.api.identity import get_profile_id
 from app.database import get_db
 from app.services.profile_rewrite import rewrite_if_due, rewrite_response_fields
 from app.services.request_telemetry import RequestRecord, persisting
@@ -29,7 +29,7 @@ class FeedbackRequest(BaseModel):
 @router.post("")
 async def submit_feedback(
     payload: FeedbackRequest,
-    session_id: str = Depends(get_session_id),
+    profile_id: int = Depends(get_profile_id),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Attach a verdict to the caller's newest recommendation of that track."""
@@ -37,19 +37,19 @@ async def submit_feedback(
     try:
         feedback = await apply_track_feedback(
             db,
-            session_id,
+            profile_id,
             source=payload.source,
             source_id=payload.source_id,
             sentiment=payload.sentiment,
             comment=payload.comment,
         )
-        # Another session's track and one never recommended are both 404: neither
+        # Another profile's track and one never recommended are both 404: neither
         # is this caller's to judge.
         if feedback is None:
             raise HTTPException(status_code=404, detail="No such recommendation for this session.")
 
         # Inline, so a rewrite this verdict triggers shares the single commit below.
-        outcome = await rewrite_if_due(db, session_id, record)
+        outcome = await rewrite_if_due(db, profile_id, record)
         if persisting(record):
             await db.commit()
     except HTTPException:

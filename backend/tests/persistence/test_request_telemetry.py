@@ -12,6 +12,7 @@ from app.api import recommendations
 from app.config import Settings
 from app.llm.fallback_telemetry import fallback_counts
 from app.models.profile import UserProfile
+from app.models.user import User
 from app.services import planner, recommendation_service, request_telemetry
 from app.services.persistence_handler import persist_response_job
 from app.services.persistence_outbox import PersistenceOutbox
@@ -19,6 +20,7 @@ from app.services.planner import PlanDecision
 from app.services.reply_text import text
 from app.services.request_telemetry import RequestRecord
 
+from tests._profile_helpers import ensure_user
 from tests.persistence._telemetry_helpers import (
     constraints,
     fake_v2_stages,
@@ -50,15 +52,22 @@ async def test_sqlite_lock_is_transient_no_progress(
             PERSISTENCE_DRAIN_TIMEOUT_SECONDS=0.05,
         ),
     )
+    async with session_factory() as session:
+        session.add(User(id="telemetry-route", email="telemetry-route@test", password_hash="x"))
+        await session.flush()
+        profile = UserProfile(user_id="telemetry-route", profile_text="likes rock")
+        session.add(profile)
+        await session.commit()
+        profile_id = profile.id
     if operation == "claim":
         async with session_factory() as session:
             await outbox.enqueue_and_commit(
-                session, "telemetry-locked-claim", "telemetry-route", {}
+                session, "telemetry-locked-claim", profile_id, {}
             )
     else:
         async with session_factory() as session:
             await outbox.enqueue_and_commit(
-                session, "telemetry-locked-recovery", "telemetry-route", {}
+                session, "telemetry-locked-recovery", profile_id, {}
             )
         claimed = await outbox.claim_next()
         assert claimed is not None
@@ -152,12 +161,14 @@ async def test_the_planner_outage_apology_is_an_error_row(
         raise ValueError(f"Unknown LLM provider '' for role {role!r}")
 
     monkeypatch.setattr(planner, "get_llm_for_role", unavailable)
-    db.add(UserProfile(session_id="telemetry-outage", profile_text="likes rock"))
+    await ensure_user(db, "telemetry-outage")
+    profile = UserProfile(user_id="telemetry-outage", profile_text="likes rock")
+    db.add(profile)
     await db.flush()
 
     result = await recommendations.recommend(
         recommendations.RecommendationsRequest(message="me recomenda algo"),
-        session_id="telemetry-outage",
+        profile_id=profile.id,
         db=db,
     )
     await outbox.drain(timeout=0.5)

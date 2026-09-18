@@ -6,10 +6,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.profile import _unknown_terms, _version_conflict
-from app.api.session import get_session_id
+from app.api.identity import get_profile_id
 from app.database import get_db
+from app.models.profile import UserProfile
 from app.models.profile_proposal import ProfileProposal
-from app.services import profile_service
 from app.services.profile_display import shown_display_text
 from app.services.profile_rewrite import rewrite_if_due, rewrite_response_fields
 from app.services.profile_service import ProfileConflictError
@@ -37,19 +37,19 @@ def _serialize(proposal: ProfileProposal) -> dict:
 @router.post("/confirm")
 async def confirm_proposal(
     payload: ConfirmProposalRequest,
-    session_id: str = Depends(get_session_id),
+    profile_id: int = Depends(get_profile_id),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Accept (optionally edited) or reject the session's pending proposal."""
+    """Accept (optionally edited) or reject the caller's pending proposal."""
     # No telemetry row here; the record only carries the no_persist switch.
     record = RequestRecord()
     try:
         proposal = await ProposalService(db).confirm(
-            session_id, payload.proposal_id, payload.accept, payload.edited, record
+            profile_id, payload.proposal_id, payload.accept, payload.edited, record
         )
         # Inline, so a rewrite this accept triggers shares the single commit below.
         outcome = (
-            await rewrite_if_due(db, session_id, record)
+            await rewrite_if_due(db, profile_id, record)
             if proposal.status == "accepted"
             else None
         )
@@ -58,7 +58,7 @@ async def confirm_proposal(
         fields = rewrite_response_fields(outcome)
         # An applied rewrite already reported the version and text it landed on.
         if proposal.status == "accepted" and not fields["profile_rewritten"]:
-            profile = await profile_service.get_profile(db, session_id)
+            profile = await db.get(UserProfile, profile_id)
             fields |= {
                 "profile_version": profile.profile_version,
                 "display_text": shown_display_text(profile),
@@ -66,7 +66,7 @@ async def confirm_proposal(
     except ProposalNotFound as exc:
         raise HTTPException(status_code=404, detail="No pending proposal with that id.") from exc
     except ProfileConflictError as exc:
-        raise _version_conflict(session_id) from exc
+        raise _version_conflict(profile_id) from exc
     except UnknownTermsError as exc:
         raise _unknown_terms(exc.terms) from exc
     except SQLAlchemyError as exc:

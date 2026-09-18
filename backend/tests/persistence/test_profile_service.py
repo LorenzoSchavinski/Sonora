@@ -18,9 +18,21 @@ from app.services import profile_display, profile_service
 from app.services.profile_service import ProfileUpdate
 from app.services.proposal_service import ProposalService
 from app.services.request_telemetry import NO_PERSIST, RequestRecord, requested
-from tests._profile_helpers import NO_MOVES, ScriptedLLM, bank_window, moves, rock_profile
+from tests._profile_helpers import (
+    NO_MOVES,
+    ScriptedLLM,
+    bank_window,
+    ensure_user,
+    moves,
+    rock_profile,
+)
 
 SESSION = "profile-service"
+
+
+@pytest.fixture(autouse=True)
+async def _user(db):
+    await ensure_user(db, SESSION)
 _CORE_ARTISTS = ["Bring Me The Horizon", "Deftones"]
 
 # An edit's answer: the lines are the user's, so only the list moves count.
@@ -34,10 +46,10 @@ async def _proposal_count(db) -> int:
     return await db.scalar(select(func.count()).select_from(ProfileProposal))
 
 
-async def _hold_proposal(db) -> ProfileProposal:
+async def _hold_proposal(db, profile_id: int) -> ProfileProposal:
     """A chat proposal left pending, prepared against profile_version 1."""
     return await ProposalService(db).propose(
-        SESSION,
+        profile_id,
         ProfileUpdate(expected_version=1, values=(("profile_text", "now likes jazz"),)),
         kind="chat",
         summary=_PENDING_SUMMARY,
@@ -70,8 +82,9 @@ def _install_translator(monkeypatch, *, failing: bool = False) -> list[tuple[lis
     return calls
 
 
-def _portuguese_profile() -> UserProfile:
-    return rock_profile(
+async def _portuguese_profile(db) -> UserProfile:
+    return await rock_profile(
+        db,
         SESSION,
         display_text="rock\nno pagode",
         display_text_pt="rock em português\nsem pagode",
@@ -83,7 +96,8 @@ async def test_partial_profile_update_preserves_existing_fields(db):
     """save_profile merges into the row: only the given fields change, the
     rest (and the version bump) hold."""
     db.add(
-        rock_profile(
+        await rock_profile(
+            db,
             SESSION,
             taste_features='{"genres": ["rock"]}',
             preferred_catalog="spotify",
@@ -121,7 +135,7 @@ async def test_a_generated_profile_drops_an_artist_list_display_line(db, monkeyp
     with caplog.at_level(logging.INFO, logger="app.services.profile_display"):
         result = await profile_api.generate_from_text(
             profile_api.TextProfileRequest(description="I like heavy rock"),
-            session_id=SESSION,
+            user_id=SESSION,
             db=db,
         )
 
@@ -140,7 +154,7 @@ async def test_generating_a_portuguese_profile_stores_english_and_shows_its_tran
 
     result = await profile_api.generate_from_text(
         profile_api.TextProfileRequest(description="curto rock", language="pt-BR"),
-        session_id=SESSION,
+        user_id=SESSION,
         db=db,
     )
 
@@ -161,12 +175,13 @@ async def test_a_language_only_edit_is_a_plain_column_write(db, monkeypatch):
     llm = ScriptedLLM([])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
     calls = _install_translator(monkeypatch)
-    db.add(rock_profile(SESSION))
+    db.add(await rock_profile(db, SESSION))
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
     result = await profile_api.edit_profile(
         profile_api.EditProfileRequest(language="pt-BR"),
-        session_id=SESSION,
+        profile_id=profile_id,
         db=db,
     )
 
@@ -190,12 +205,13 @@ async def test_a_portuguese_edit_keeps_its_lines_and_mirrors_them_into_english(
     llm = ScriptedLLM([_EDIT_ANSWER])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
     calls = _install_translator(monkeypatch)
-    db.add(_portuguese_profile())
+    db.add(await _portuguese_profile(db))
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
     result = await profile_api.edit_profile(
         profile_api.EditProfileRequest(display_text="sem pagode\njazz em português"),
-        session_id=SESSION,
+        profile_id=profile_id,
         db=db,
     )
 
@@ -216,13 +232,14 @@ async def test_a_portuguese_edit_lands_its_new_lines_untranslated_when_deepl_fai
     llm = ScriptedLLM([_EDIT_ANSWER])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
     _install_translator(monkeypatch, failing=True)
-    db.add(_portuguese_profile())
+    db.add(await _portuguese_profile(db))
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
     with caplog.at_level(logging.WARNING, logger="app.services.profile_display"):
         result = await profile_api.edit_profile(
             profile_api.EditProfileRequest(display_text="sem pagode\njazz em português"),
-            session_id=SESSION,
+            profile_id=profile_id,
             db=db,
         )
 
@@ -247,17 +264,19 @@ async def test_profile_edit_keeps_the_lines_verbatim_and_applies_the_list_moves(
     }])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
     db.add(
-        rock_profile(
+        await rock_profile(
+            db,
             SESSION,
             display_text="rock\nno pagode",
             taste_features='{"genres": ["rock"], "avoid": ["pagode"]}',
         )
     )
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
     result = await profile_api.edit_profile(
         profile_api.EditProfileRequest(display_text="no pagode\njazz"),
-        session_id=SESSION,
+        profile_id=profile_id,
         db=db,
     )
 
@@ -294,13 +313,14 @@ async def test_a_hand_edit_keeps_the_artist_list_line_the_user_typed(db, monkeyp
     """The guard is on LLM-written lines only: the user's own words land verbatim."""
     llm = ScriptedLLM([_EDIT_ANSWER])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    db.add(rock_profile(SESSION, taste_features=json.dumps({"artists_core": _CORE_ARTISTS})))
+    db.add(await rock_profile(db, SESSION, taste_features=json.dumps({"artists_core": _CORE_ARTISTS})))
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
     typed = "Reference points: Bring Me The Horizon and Deftones."
 
     result = await profile_api.edit_profile(
         profile_api.EditProfileRequest(display_text=typed),
-        session_id=SESSION,
+        profile_id=profile_id,
         db=db,
     )
 
@@ -311,12 +331,13 @@ async def test_an_unchanged_edit_records_no_addition(db, monkeypatch):
     """Saving the shown summary untouched costs no addition and no profile call."""
     llm = ScriptedLLM([])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    db.add(rock_profile(SESSION))
+    db.add(await rock_profile(db, SESSION))
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
     result = await profile_api.edit_profile(
         profile_api.EditProfileRequest(display_text="rock"),
-        session_id=SESSION,
+        profile_id=profile_id,
         db=db,
     )
 
@@ -330,14 +351,15 @@ async def test_a_catalog_only_edit_records_no_addition(db):
     """Switching the playback catalog says nothing about taste."""
     db.add(
         UserProfile(
-            session_id=SESSION, profile_text="likes rock", preferred_catalog="spotify"
+            user_id=SESSION, profile_text="likes rock", preferred_catalog="spotify"
         )
     )
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
     result = await profile_api.edit_profile(
         profile_api.EditProfileRequest(preferred_catalog="deezer"),
-        session_id=SESSION,
+        profile_id=profile_id,
         db=db,
     )
 
@@ -353,15 +375,16 @@ async def test_a_disabled_catalog_is_refused_before_any_write(db, monkeypatch):
     monkeypatch.setattr(profile_api, "enabled_providers", lambda: ["deezer", "itunes"])
     db.add(
         UserProfile(
-            session_id=SESSION, profile_text="likes rock", preferred_catalog="deezer"
+            user_id=SESSION, profile_text="likes rock", preferred_catalog="deezer"
         )
     )
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
     with pytest.raises(HTTPException) as raised:
         await profile_api.edit_profile(
             profile_api.EditProfileRequest(preferred_catalog="spotify"),
-            session_id=SESSION,
+            profile_id=profile_id,
             db=db,
         )
 
@@ -376,15 +399,16 @@ async def test_a_pending_proposal_blocks_a_display_text_edit(db, monkeypatch):
     no profile write, no profile call, no addition."""
     llm = ScriptedLLM([])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    db.add(rock_profile(SESSION))
+    db.add(await rock_profile(db, SESSION))
     await db.flush()
-    pending = await _hold_proposal(db)
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
+    pending = await _hold_proposal(db, profile_id)
     await db.commit()
 
     with pytest.raises(HTTPException) as raised:
         await profile_api.edit_profile(
             profile_api.EditProfileRequest(display_text="now jazz only"),
-            session_id=SESSION,
+            profile_id=profile_id,
             db=db,
         )
 
@@ -409,15 +433,16 @@ async def test_a_pending_proposal_blocks_regenerating_the_profile_from_text(db, 
     so the request is refused before it spends a profile call."""
     llm = ScriptedLLM([])
     monkeypatch.setattr(profile_api, "get_llm_for_role", lambda _role: llm)
-    db.add(rock_profile(SESSION))
+    db.add(await rock_profile(db, SESSION))
     await db.flush()
-    pending = await _hold_proposal(db)
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
+    pending = await _hold_proposal(db, profile_id)
     await db.commit()
 
     with pytest.raises(HTTPException) as raised:
         await profile_api.generate_from_text(
             profile_api.TextProfileRequest(description="I like jazz"),
-            session_id=SESSION,
+            user_id=SESSION,
             db=db,
         )
 
@@ -443,16 +468,17 @@ async def test_an_edit_goes_through_once_the_proposal_is_resolved(db, monkeypatc
     monkeypatch.setattr(
         profile_service, "get_llm_for_role", lambda _role: ScriptedLLM([_EDIT_ANSWER])
     )
-    db.add(rock_profile(SESSION))
+    db.add(await rock_profile(db, SESSION))
     await db.flush()
-    pending = await _hold_proposal(db)
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
+    pending = await _hold_proposal(db, profile_id)
     await db.commit()
-    await ProposalService(db).confirm(SESSION, pending.id, accept, None, None)
+    await ProposalService(db).confirm(profile_id, pending.id, accept, None, None)
     await db.commit()
 
     result = await profile_api.edit_profile(
         profile_api.EditProfileRequest(display_text="now jazz only"),
-        session_id=SESSION,
+        profile_id=profile_id,
         db=db,
     )
 
@@ -468,13 +494,15 @@ async def test_an_edit_that_fills_the_window_rewrites_the_profile(db, monkeypatc
         [_EDIT_ANSWER, {"profile_text": "reconciled taste", "display_text": "jazz and blues"}]
     )
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    db.add(rock_profile(SESSION))
-    await bank_window(db, SESSION, accepted=4, verdicts=10)
+    db.add(await rock_profile(db, SESSION))
+    await db.flush()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
+    await bank_window(db, profile_id, accepted=4, verdicts=10)
     await db.commit()
 
     result = await profile_api.edit_profile(
         profile_api.EditProfileRequest(display_text="now jazz only"),
-        session_id=SESSION,
+        profile_id=profile_id,
         db=db,
     )
 
@@ -496,13 +524,14 @@ async def test_profile_edit_lands_its_lines_when_no_provider_answers(
         profile_service, "get_llm_for_role", lambda _role: ScriptedLLM([RuntimeError("down")])
     )
     monkeypatch.setattr(profile_service, "get_fallback_llm_for_role", lambda _role: None)
-    db.add(rock_profile(SESSION, taste_features='{"genres": ["rock"]}'))
+    db.add(await rock_profile(db, SESSION, taste_features='{"genres": ["rock"]}'))
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
     with caplog.at_level(logging.WARNING, logger="app.services.profile_service"):
         result = await profile_api.edit_profile(
             profile_api.EditProfileRequest(display_text="now jazz only"),
-            session_id=SESSION,
+            profile_id=profile_id,
             db=db,
         )
 
@@ -530,11 +559,12 @@ async def test_a_chat_proposal_with_no_usable_line_is_a_noop_not_a_failure(db, m
         "get_llm_for_role",
         lambda _role: ScriptedLLM([{"added": [], "removed": ["not shown"]}]),
     )
-    db.add(rock_profile(SESSION))
+    db.add(await rock_profile(db, SESSION))
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
     record = RequestRecord()
 
-    update = await profile_service.update_from_feedback(db, SESSION, "oi", record)
+    update = await profile_service.update_from_feedback(db, profile_id, "oi", record)
 
     assert update.is_noop
     assert update.expected_version == 1
@@ -550,10 +580,11 @@ async def test_a_chat_proposal_falls_back_when_the_primary_answers_a_non_object(
     fallback = ScriptedLLM([{"added": ["jazz"], "removed": []}])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: primary)
     monkeypatch.setattr(profile_service, "get_fallback_llm_for_role", lambda _role: fallback)
-    db.add(rock_profile(SESSION))
+    db.add(await rock_profile(db, SESSION))
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
-    update = await profile_service.update_from_feedback(db, SESSION, "agora curto jazz")
+    update = await profile_service.update_from_feedback(db, profile_id, "agora curto jazz")
 
     assert update.diff.added == ("jazz",)
     assert primary.calls == 1
@@ -564,10 +595,11 @@ async def test_a_chat_proposal_is_none_when_no_provider_answers(db, monkeypatch)
         profile_service, "get_llm_for_role", lambda _role: ScriptedLLM([RuntimeError("down")])
     )
     monkeypatch.setattr(profile_service, "get_fallback_llm_for_role", lambda _role: None)
-    db.add(rock_profile(SESSION))
+    db.add(await rock_profile(db, SESSION))
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
-    assert await profile_service.update_from_feedback(db, SESSION, "curto jazz") is None
+    assert await profile_service.update_from_feedback(db, profile_id, "curto jazz") is None
 
 
 async def test_a_chat_proposal_strips_lines_and_drops_what_it_cannot_apply(
@@ -581,14 +613,15 @@ async def test_a_chat_proposal_strips_lines_and_drops_what_it_cannot_apply(
     )
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
     db.add(
-        rock_profile(
-            SESSION, display_text="rock \n no pagode", taste_features='{"genres": ["rock"]}'
+        await rock_profile(
+            db, SESSION, display_text="rock \n no pagode", taste_features='{"genres": ["rock"]}'
         )
     )
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
     with caplog.at_level(logging.WARNING, logger="app.services.profile_service"):
-        update = await profile_service.update_from_feedback(db, SESSION, "agora curto jazz")
+        update = await profile_service.update_from_feedback(db, profile_id, "agora curto jazz")
 
     assert (update.diff.added, update.diff.removed) == (("jazz",), ("rock",))
     assert dict(update.values) == {"display_text": "no pagode\njazz"}
@@ -609,15 +642,17 @@ async def test_a_chat_proposal_lifts_a_liked_genre_out_of_avoid_and_into_genres(
     }])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
     db.add(
-        rock_profile(
+        await rock_profile(
+            db,
             SESSION,
             profile_text="likes rock, hates pagode",
             taste_features='{"genres": ["rock"], "avoid": ["sertanejo", "Pagode"]}',
         )
     )
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
-    update = await profile_service.update_from_feedback(db, SESSION, "acho que curto muito pagode")
+    update = await profile_service.update_from_feedback(db, profile_id, "acho que curto muito pagode")
 
     # The removal names the entry by its stored spelling; the genre is canonical.
     assert update.diff.avoid.remove == ("Pagode",)
@@ -642,11 +677,12 @@ async def test_a_chat_proposal_drops_terms_outside_the_vocabulary(db, monkeypatc
         ),
     }])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    db.add(rock_profile(SESSION))
+    db.add(await rock_profile(db, SESSION))
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
     with caplog.at_level(logging.WARNING, logger="app.services.profile_service"):
-        update = await profile_service.update_from_feedback(db, SESSION, "curto jazz")
+        update = await profile_service.update_from_feedback(db, profile_id, "curto jazz")
 
     assert update.diff.genres.add == ("jazz",)
     assert update.diff.instruments.add == ("piano",)
@@ -663,7 +699,7 @@ async def test_a_chat_proposal_drops_terms_outside_the_vocabulary(db, monkeypatc
 async def test_concurrent_profile_updates_do_not_lose_version(db):
     """Two editors load the same version; the second to apply loses with
     ProfileConflictError rather than silently overwriting the first."""
-    db.add(UserProfile(session_id=SESSION, profile_text="likes rock"))
+    db.add(UserProfile(user_id=SESSION, profile_text="likes rock"))
     await db.commit()
 
     factory = async_sessionmaker(
@@ -706,16 +742,17 @@ async def test_full_rewrite_proposes_the_new_profile_against_the_read_version(
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
     db.add(
         UserProfile(
-            session_id=SESSION,
+            user_id=SESSION,
             profile_text="likes rock",
             taste_features='{"genres": ["rock"]}',
             profile_version=3,
         )
     )
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
     proposal = await profile_service.rewrite_profile(
-        db, SESSION, ["stop recommending pagode"], [], []
+        db, profile_id, ["stop recommending pagode"], [], []
     )
 
     assert proposal.expected_version == 3
@@ -735,16 +772,17 @@ async def test_no_persist_leaves_an_edit_unapplied(db, session_factory, monkeypa
         profile_service, "get_llm_for_role", lambda _role: ScriptedLLM([_EDIT_ANSWER])
     )
     db.add(
-        rock_profile(
-            SESSION, taste_features='{"genres": ["rock"]}', preferred_catalog="spotify"
+        await rock_profile(
+            db, SESSION, taste_features='{"genres": ["rock"]}', preferred_catalog="spotify"
         )
     )
     await db.commit()
+    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
     record = RequestRecord(arms=requested(NO_PERSIST))
     outcome = profile_service.ProfileEditOutcome()
 
     profile = await profile_service.update_from_edit(
-        db, SESSION, "now jazz only", record, outcome=outcome
+        db, profile_id, "now jazz only", record, outcome=outcome
     )
 
     # Nothing was written, so there is no applied edit for the caller to record.
@@ -756,7 +794,7 @@ async def test_no_persist_leaves_an_edit_unapplied(db, session_factory, monkeypa
     assert profile.preferred_catalog == "spotify"
     async with session_factory() as session:
         stored = await session.scalar(
-            select(UserProfile).where(UserProfile.session_id == SESSION)
+            select(UserProfile).where(UserProfile.user_id == SESSION)
         )
     assert stored.profile_text == "likes rock"
     assert stored.display_text == "rock"

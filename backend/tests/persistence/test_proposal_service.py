@@ -3,6 +3,7 @@ the stored diff always carries every list.
 """
 import json
 
+import pytest
 from sqlalchemy import func, select
 
 from app.models.profile import UserProfile
@@ -16,8 +17,14 @@ from app.services.proposal_service import (
     proposal_fields,
     stored_diff,
 )
+from tests._profile_helpers import ensure_user
 
 SESSION = "proposal-service"
+
+
+@pytest.fixture(autouse=True)
+async def _user(db):
+    await ensure_user(db, SESSION)
 
 
 def _update(display_text: str) -> ProfileUpdate:
@@ -27,7 +34,7 @@ def _update(display_text: str) -> ProfileUpdate:
     )
 
 
-async def test_a_proposal_stores_its_diff_whole_and_serves_it_as_fields(db):
+async def test_a_proposal_stores_its_diff_whole_and_serves_it_as_fields(db, profile_id):
     """Every list is present with both directions, so the client reads one shape
     whether or not a list moved."""
     update = ProfileUpdate(
@@ -36,7 +43,7 @@ async def test_a_proposal_stores_its_diff_whole_and_serves_it_as_fields(db):
         diff=ProfileDiff(added=("jazz",), avoid=FeatureMoves(remove=("pagode",))),
     )
 
-    proposal = await ProposalService(db).propose(SESSION, update, kind="chat", summary="+ jazz")
+    proposal = await ProposalService(db).propose(profile_id, update, kind="chat", summary="+ jazz")
 
     expected_diff = {
         "added": ["jazz"],
@@ -57,7 +64,7 @@ async def test_a_proposal_stores_its_diff_whole_and_serves_it_as_fields(db):
 async def _translated_profile(db) -> UserProfile:
     """A pt-BR profile holding its summary in both languages, line for line."""
     profile = UserProfile(
-        session_id=SESSION,
+        user_id=SESSION,
         profile_text="likes rock",
         display_text="rock\nno pagode",
         display_text_pt="rock em português\nsem pagode",
@@ -84,7 +91,7 @@ async def test_a_translated_profile_reads_its_pending_proposal_in_portuguese(db,
         values=(("display_text", "no pagode\njazz"),),
         diff=ProfileDiff(added=("jazz",), removed=("rock",), genres=FeatureMoves(add=("jazz",))),
     )
-    proposal = await ProposalService(db).propose(SESSION, update, kind="chat", summary="+ jazz")
+    proposal = await ProposalService(db).propose(profile.id, update, kind="chat", summary="+ jazz")
 
     fields = await pending_fields(proposal, profile)
 
@@ -105,7 +112,7 @@ async def test_a_failed_card_translation_shows_the_english_lines(db, monkeypatch
         values=(("display_text", "rock\nno pagode\njazz"),),
         diff=ProfileDiff(added=("jazz",)),
     )
-    proposal = await ProposalService(db).propose(SESSION, update, kind="chat", summary="+ jazz")
+    proposal = await ProposalService(db).propose(profile.id, update, kind="chat", summary="+ jazz")
 
     fields = await pending_fields(proposal, profile)
 
@@ -117,7 +124,7 @@ async def test_an_english_profile_reads_its_proposal_as_stored(db, monkeypatch):
         raise AssertionError("an English profile never translates")
 
     monkeypatch.setattr(profile_display, "translate_lines", translate_lines)
-    profile = UserProfile(session_id=SESSION, profile_text="likes rock", display_text="rock")
+    profile = UserProfile(user_id=SESSION, profile_text="likes rock", display_text="rock")
     db.add(profile)
     await db.flush()
     update = ProfileUpdate(
@@ -125,37 +132,38 @@ async def test_an_english_profile_reads_its_proposal_as_stored(db, monkeypatch):
         values=(("display_text", "jazz"),),
         diff=ProfileDiff(added=("jazz",), removed=("rock",)),
     )
-    proposal = await ProposalService(db).propose(SESSION, update, kind="chat", summary="+ jazz")
+    proposal = await ProposalService(db).propose(profile.id, update, kind="chat", summary="+ jazz")
 
     fields = await pending_fields(proposal, profile)
 
     assert (fields["added"], fields["removed"]) == (["jazz"], ["rock"])
 
 
-async def test_a_newer_proposal_supersedes_the_pending_one(db):
+async def test_a_newer_proposal_supersedes_the_pending_one(db, profile_id):
     service = ProposalService(db)
 
-    first = await service.propose(SESSION, _update("jazz"), kind="chat", summary="jazz")
-    assert await service.pending(SESSION) is first
+    first = await service.propose(profile_id, _update("jazz"), kind="chat", summary="jazz")
+    assert await service.pending(profile_id) is first
 
-    second = await service.propose(SESSION, _update("blues"), kind="chat", summary="blues")
+    second = await service.propose(profile_id, _update("blues"), kind="chat", summary="blues")
     await db.refresh(first)
 
-    assert await service.pending(SESSION) is second
+    assert await service.pending(profile_id) is second
     assert first.status == "superseded"
     assert first.resolved_at is not None
     assert second.status == "pending"
     pending_count = await db.scalar(
         select(func.count()).select_from(ProfileProposal).where(
-            ProfileProposal.session_id == SESSION,
+            ProfileProposal.profile_id == profile_id,
             ProfileProposal.status == "pending",
         )
     )
     assert pending_count == 1
 
 
-async def test_pending_is_scoped_to_the_session(db):
+async def test_pending_is_scoped_to_the_session(db, profile_id, make_profile):
     service = ProposalService(db)
-    await service.propose(SESSION, _update("jazz"), kind="chat", summary="jazz")
+    await service.propose(profile_id, _update("jazz"), kind="chat", summary="jazz")
 
-    assert await service.pending("other-session") is None
+    other_profile_id = await make_profile("other-session")
+    assert await service.pending(other_profile_id) is None

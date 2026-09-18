@@ -24,18 +24,30 @@ def _by_name(cohorts):
     return {cohort.name: cohort for cohort in cohorts}
 
 
-async def _profile(db, session_id: str) -> UserProfile | None:
+async def _profile(db, user_id: str) -> UserProfile | None:
     result = await db.execute(
-        select(UserProfile).where(UserProfile.session_id == session_id)
+        select(UserProfile).where(UserProfile.user_id == user_id)
     )
     return result.scalar_one_or_none()
 
 
-async def _campaign_rows(db, model) -> int:
+async def _profile_id(db, user_id: str) -> int:
+    return (await _profile(db, user_id)).id
+
+
+async def _campaign_profile_ids(db) -> list[int]:
     result = await db.execute(
-        select(func.count())
-        .select_from(model)
-        .where(model.session_id.like(f"{SESSION_PREFIX}%"))
+        select(UserProfile.id).where(UserProfile.user_id.like(f"{SESSION_PREFIX}%"))
+    )
+    return list(result.scalars().all())
+
+
+async def _campaign_rows(db, model) -> int:
+    profile_ids = await _campaign_profile_ids(db)
+    if not profile_ids:
+        return 0
+    result = await db.execute(
+        select(func.count()).select_from(model).where(model.profile_id.in_(profile_ids))
     )
     return result.scalar_one()
 
@@ -44,13 +56,13 @@ async def test_materialize_creates_every_cohort_session(db):
     cohorts = await materialize(db)
     assert {c.name for c in cohorts} == {"cold", "heavy", "niche_brpt", "contradictory"}
     for cohort in cohorts:
-        assert cohort.session_id.startswith(SESSION_PREFIX)
-        assert await _profile(db, cohort.session_id) is not None
+        assert cohort.user_id.startswith(SESSION_PREFIX)
+        assert await _profile(db, cohort.user_id) is not None
 
     # materialize is a reset, not an append: running it again must not double
     # the cohort session rows.
     await materialize(db)
-    assert await _campaign_rows(db, UserProfile) == 4
+    assert len(await _campaign_profile_ids(db)) == 4
     assert await _campaign_rows(db, SeenTrack) == _HEAVY_BLOCKLIST_SIZE
 
 
@@ -58,18 +70,19 @@ async def test_cold_cohort_has_an_empty_profile(db):
     """Profile-neutral means no genres, no core artists, and no blocklist
     history."""
     cold = _by_name(await materialize(db))["cold"]
-    profile = await _profile(db, cold.session_id)
+    profile = await _profile(db, cold.user_id)
     assert profile.profile_text == ""
     assert json.loads(profile.taste_features) == {}
-    assert await MemoryService(db).active_blocklist(cold.session_id) == set()
+    assert await MemoryService(db).active_blocklist(profile.id) == set()
 
 
 async def test_heavy_cohort_carries_the_captured_blocklist(db):
     heavy = _by_name(await materialize(db))["heavy"]
-    blocklist = await MemoryService(db).active_blocklist(heavy.session_id)
+    profile = await _profile(db, heavy.user_id)
+    blocklist = await MemoryService(db).active_blocklist(profile.id)
     assert len(blocklist) == _HEAVY_BLOCKLIST_SIZE
     assert ("tokyo tefutefu", "ao") in blocklist
-    features = json.loads((await _profile(db, heavy.session_id)).taste_features)
+    features = json.loads(profile.taste_features)
     assert "TOKYO TEFUTEFU" in features["artists_core"]
     assert "j-rock" in features["genres"]
 
@@ -81,19 +94,20 @@ async def test_contradictory_cohort_is_a_prompt_set_on_its_own_session(db):
     contradictory = cohorts["contradictory"]
     assert contradictory.prompt_set == "contradictory"
     assert contradictory.profile.name == "niche_brpt"
-    assert contradictory.session_id != cohorts["niche_brpt"].session_id
+    assert contradictory.user_id != cohorts["niche_brpt"].user_id
 
 
 async def test_teardown_removes_every_trace(db):
     cohorts = await materialize(db)
+    profile_id = await _profile_id(db, cohorts[0].user_id)
     # A stray write (e.g. a turn run without NO_PERSIST) goes with the fixtures.
-    conversation = Conversation(session_id=cohorts[0].session_id)
+    conversation = Conversation(profile_id=profile_id)
     db.add(conversation)
     await db.flush()
     db.add(Message(conversation_id=conversation.id, role="user", content="stray"))
     db.add(
         Recommendation(
-            session_id=cohorts[0].session_id,
+            profile_id=profile_id,
             source="deezer",
             title="Stray",
             artist="Stray",
@@ -103,10 +117,17 @@ async def test_teardown_removes_every_trace(db):
         )
     )
     await db.commit()
+    profile_ids = await _campaign_profile_ids(db)
 
     await teardown(db)
 
-    for model in (UserProfile, SeenTrack, Conversation, Recommendation):
-        assert await _campaign_rows(db, model) == 0
+    assert await db.scalar(
+        select(func.count()).select_from(UserProfile).where(UserProfile.user_id.like(f"{SESSION_PREFIX}%"))
+    ) == 0
+    for model in (SeenTrack, Conversation, Recommendation):
+        count = await db.scalar(
+            select(func.count()).select_from(model).where(model.profile_id.in_(profile_ids))
+        )
+        assert count == 0
     messages = (await db.execute(select(func.count()).select_from(Message))).scalar_one()
     assert messages == 0

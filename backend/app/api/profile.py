@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.session import get_session_id
+from app.api.identity import find_profile_id, get_profile_id, get_user_id
 from app.catalog.search.providers import enabled_providers
 from app.database import get_db
 from app.llm.base import LLMMessage
@@ -74,9 +74,9 @@ def _database_failure(exc: SQLAlchemyError) -> HTTPException:
     return HTTPException(status_code=503, detail=_DATABASE_UNAVAILABLE)
 
 
-def _version_conflict(session_id: str) -> HTTPException:
+def _version_conflict(profile_id: object) -> HTTPException:
     """The 409 every router answers a ProfileConflictError with."""
-    logger.warning("profile version conflict for session %s", session_id)
+    logger.warning("profile version conflict for %s", profile_id)
     return HTTPException(
         status_code=409,
         detail={"code": "version_conflict", "message": "Profile was updated elsewhere."},
@@ -100,14 +100,16 @@ def _internal_failure(exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail=_INTERNAL_FAILURE)
 
 
-async def _refuse_pending_proposal(db: AsyncSession, session_id: str) -> None:
+async def _refuse_pending_proposal(db: AsyncSession, profile_id: int | None) -> None:
     """409 while a proposal awaits the user: a profile write would bump the
     version it was prepared against and leave its confirm to CAS-fail."""
+    if profile_id is None:
+        return
     try:
-        pending = await ProposalService(db).pending(session_id)
+        pending = await ProposalService(db).pending(profile_id)
         if pending is None:
             return
-        profile = await profile_service.get_profile(db, session_id)
+        profile = await db.get(UserProfile, profile_id)
     except SQLAlchemyError as exc:
         raise _database_failure(exc) from exc
     raise HTTPException(
@@ -179,27 +181,28 @@ class EditProfileRequest(BaseModel):
 @router.post("/generate-from-text")
 async def generate_from_text(
     payload: TextProfileRequest,
-    session_id: str = Depends(get_session_id),
+    user_id: str = Depends(get_user_id),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Generate a taste profile from a free-text description."""
     # These routes emit no telemetry row, but they hold the same no_persist
     # switch the pipeline writes under, so every commit site checks it.
     record = RequestRecord()
-    await _refuse_pending_proposal(db, session_id)
+    profile_id = await find_profile_id(user_id, db)
+    await _refuse_pending_proposal(db, profile_id)
     messages = build_profile_generation_prompt(payload.description)
     data = await _generate_profile(messages, "text")
 
     try:
         profile = await profile_service.save_profile(
-            db, session_id, data, language=payload.language
+            db, user_id, data, language=payload.language
         )
         if persisting(record):
             await db.commit()
     except HTTPException:
         raise
     except ProfileConflictError as exc:
-        raise _version_conflict(session_id) from exc
+        raise _version_conflict(profile_id) from exc
     except SQLAlchemyError as exc:
         raise _database_failure(exc) from exc
     except Exception as exc:
@@ -210,14 +213,15 @@ async def generate_from_text(
 @router.post("/generate-from-playlist")
 async def generate_from_playlist(
     payload: PlaylistProfileRequest,
-    session_id: str = Depends(get_session_id),
+    user_id: str = Depends(get_user_id),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Generate a taste profile from a public Spotify or YouTube Music playlist URL."""
     record = RequestRecord()
     if not payload.url.strip():
         raise HTTPException(status_code=400, detail="URL required")
-    await _refuse_pending_proposal(db, session_id)
+    profile_id = await find_profile_id(user_id, db)
+    await _refuse_pending_proposal(db, profile_id)
     try:
         tracks, truncated, source = await extract_tracks_from_playlist(payload.url)
     except PlaylistProviderError as exc:
@@ -246,16 +250,16 @@ async def generate_from_playlist(
     try:
         # The playlist's own catalog becomes the playback preference.
         profile = await profile_service.save_profile(
-            db, session_id, data, language=payload.language, preferred_catalog=source
+            db, user_id, data, language=payload.language, preferred_catalog=source
         )
         # The imported playlist counts as already heard.
-        await MemoryService(db).add_seen_tracks(session_id, tracks, source="playlist_import")
+        await MemoryService(db).add_seen_tracks(profile.id, tracks, source="playlist_import")
         if persisting(record):
             await db.commit()
     except HTTPException:
         raise
     except ProfileConflictError as exc:
-        raise _version_conflict(session_id) from exc
+        raise _version_conflict(profile_id) from exc
     except SQLAlchemyError as exc:
         raise _database_failure(exc) from exc
     except Exception as exc:
@@ -265,26 +269,22 @@ async def generate_from_playlist(
 
 @router.get("/me")
 async def get_me(
-    session_id: str = Depends(get_session_id),
+    profile_id: int = Depends(get_profile_id),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     try:
-        profile = await profile_service.get_profile(db, session_id)
-    except HTTPException:
-        raise
+        profile = await db.get(UserProfile, profile_id)
     except SQLAlchemyError as exc:
         raise _database_failure(exc) from exc
     except Exception as exc:
         raise _internal_failure(exc) from exc
-    if profile is None:
-        raise HTTPException(status_code=404, detail="No profile for this session yet.")
     return _serialize(profile)
 
 
 @router.post("/edit")
 async def edit_profile(
     payload: EditProfileRequest,
-    session_id: str = Depends(get_session_id),
+    profile_id: int = Depends(get_profile_id),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     lists = payload.lists
@@ -295,17 +295,7 @@ async def edit_profile(
         and not lists
     ):
         raise HTTPException(status_code=400, detail="Nothing to update.")
-    try:
-        profile = await profile_service.get_profile(db, session_id)
-    except HTTPException:
-        raise
-    except SQLAlchemyError as exc:
-        raise _database_failure(exc) from exc
-    except Exception as exc:
-        raise _internal_failure(exc) from exc
-    if profile is None:
-        raise HTTPException(status_code=404, detail="No profile for this session yet.")
-    await _refuse_pending_proposal(db, session_id)
+    await _refuse_pending_proposal(db, profile_id)
 
     if lists and payload.expected_version is None:
         raise HTTPException(
@@ -337,7 +327,7 @@ async def edit_profile(
         if payload.display_text is not None or lists:
             profile = await profile_service.update_from_edit(
                 db,
-                session_id,
+                profile_id,
                 payload.display_text,
                 record,
                 preferred_catalog=payload.preferred_catalog,
@@ -349,19 +339,19 @@ async def edit_profile(
         else:
             profile = await profile_service.update_preferences(
                 db,
-                session_id,
+                profile_id,
                 record,
                 outcome,
                 preferred_catalog=payload.preferred_catalog,
                 language=payload.language,
             )
         if profile is None:
-            raise HTTPException(status_code=404, detail="No profile for this session yet.")
+            raise HTTPException(status_code=404, detail="No profile for this user yet.")
         if outcome.applied is not None:
             # A hand-written edit counts toward the rewrite window exactly as an
             # accepted chat proposal does.
             await ProposalService(db).record_applied(
-                session_id,
+                profile_id,
                 kind="edit",
                 status="accepted",
                 values=outcome.applied.values,
@@ -369,14 +359,14 @@ async def edit_profile(
                 summary="\n".join(outcome.applied.diff.lines()),
                 diff=outcome.applied.diff,
             )
-            rewrite = await rewrite_if_due(db, session_id, record)
+            rewrite = await rewrite_if_due(db, profile_id, record)
         # Profile row, recorded addition and any rewrite land together or not at all.
         if persisting(record):
             await db.commit()
     except HTTPException:
         raise
     except ProfileConflictError as exc:
-        raise _version_conflict(session_id) from exc
+        raise _version_conflict(profile_id) from exc
     except SQLAlchemyError as exc:
         raise _database_failure(exc) from exc
     except Exception as exc:

@@ -51,6 +51,7 @@ from app.services.request_telemetry import (
     persisting,
     requested,
 )
+from tests._profile_helpers import ensure_user
 
 SESSION = "arms"
 # Stand-in for builder._HANG_GUARD_S: these tests are not about the guard itself.
@@ -257,7 +258,7 @@ _PLAN_JSON = json.dumps(
 
 
 async def _run_v2(
-    db, outbox, monkeypatch, session_id: str, constraints: ConstraintSet, record
+    db, outbox, monkeypatch, user_id: str, constraints: ConstraintSet, record
 ):
     """The real v2 tail with the LLM and catalog fan-outs stubbed, so
     persistence, the funnel and the arm sites run for real.
@@ -275,7 +276,7 @@ async def _run_v2(
             malformed=0,
         )
 
-    async def discography(_focus, _session_id, _desired, *, blocklist, degraded):
+    async def discography(_focus, _profile_id, _desired, *, blocklist, degraded):
         return await propose(None, None)
 
     async def verify(
@@ -310,11 +311,12 @@ async def _run_v2(
         recommendation_service.responder, "respond_no_candidates", unreachable
     )
 
-    profile = UserProfile(session_id=session_id, profile_text="likes rock")
+    await ensure_user(db, user_id)
+    profile = UserProfile(user_id=user_id, profile_text="likes rock")
     db.add(profile)
     await db.flush()
     result = await recommendation_service.generate_recommendations(
-        "recommend something", 5, session_id, db,
+        "recommend something", 5, profile.id, db,
         plan=PlanDecision(), constraints=constraints, record=record,
         outbox=outbox,
     )
@@ -403,20 +405,21 @@ async def test_no_persist_prepares_without_mutating_the_profile(
 ):
     """The proposal is returned, while the loaded object and DB stay unchanged."""
     _stub_profile_llm(monkeypatch)
-    db.add(
-        UserProfile(
-            session_id=SESSION,
-            profile_text="likes rock",
-            display_text="rock",
-            taste_features='{"genres": ["rock"]}',
-            preferred_catalog="spotify",
-        )
+    await ensure_user(db, SESSION)
+    profile = UserProfile(
+        user_id=SESSION,
+        profile_text="likes rock",
+        display_text="rock",
+        taste_features='{"genres": ["rock"]}',
+        preferred_catalog="spotify",
     )
+    db.add(profile)
     await db.commit()
+    profile_id = profile.id
     record = RequestRecord(arms=requested(NO_PERSIST))
     loaded = await profile_service.get_profile(db, SESSION)
 
-    updated = await profile_service.update_from_feedback(db, SESSION, "curto jazz", record)
+    updated = await profile_service.update_from_feedback(db, profile_id, "curto jazz", record)
 
     assert updated is not None
     assert dict(updated.values) == {"display_text": "jazz"}
@@ -488,13 +491,17 @@ async def test_explicit_deferral_carries_the_enrichment_cache_row_to_the_job(
 ):
     _stub_cascade(monkeypatch, {"genres": ["Art Rock"]})
 
+    await ensure_user(db, SESSION)
+    profile = UserProfile(user_id=SESSION, profile_text="likes rock")
+    db.add(profile)
+    await db.flush()
     record = RequestRecord(defer_enrichment_cache=True)
     await enrichment_v2.enrich_candidates([_enrich_candidate()], db, record)
 
     assert await _count(db, EnrichmentCache) == 0
     assert len(record.enrichment_cache) == 1
     await record.finalize(
-        session_id=SESSION,
+        profile_id=profile.id,
         db=db,
         persistence_payload={
             "kind": "assistant_response",

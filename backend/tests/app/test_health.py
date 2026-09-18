@@ -131,3 +131,10 @@ async def test_lifespan_refuses_to_start_on_unready_schema_or_empty_planner_mode
     if not schema_ready:
         credentials_check.assert_not_called()
         autostart_musicbrainz.assert_not_called()
+
+
+async def test_health_is_reachable_without_a_bearer(client):
+    response = await client.get("/health")
+
+    assert response.status_code == 200
+    assert "schema" in response.json()

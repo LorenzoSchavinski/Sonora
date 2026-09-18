@@ -1,5 +1,7 @@
 """The fixed replies: every key answers in every profile language, and the
 Portuguese twin is a real translation rather than the English string."""
+from string import Formatter
+
 import pytest
 
 from app.models.profile import LANGUAGES
@@ -16,15 +18,13 @@ def test_every_key_has_a_distinct_reply_per_language(key):
     assert len(set(replies.values())) == len(LANGUAGES)
 
 
-@pytest.mark.parametrize("key,placeholder", [
-    ("profile_proposal", "{summary}"),
-    ("conflict_artist", "{artist}"),
-    ("conflict_genre", "{genre}"),
-    ("conflict_avoid", "{genre}"),
-])
-@pytest.mark.parametrize("language", LANGUAGES)
-def test_templates_keep_their_placeholder_in_every_language(key, placeholder, language):
-    assert placeholder in text(key, language)
+@pytest.mark.parametrize("key", sorted(reply_text._REPLIES))
+def test_templates_keep_their_placeholders_in_every_language(key):
+    def placeholders(language):
+        parsed = Formatter().parse(text(key, language))
+        return frozenset(name for _, name, _, _ in parsed if name is not None)
+
+    assert len({placeholders(language) for language in LANGUAGES}) == 1
 
 
 def test_the_portuguese_replies_are_informal():

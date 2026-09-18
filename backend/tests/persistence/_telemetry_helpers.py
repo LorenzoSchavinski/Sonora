@@ -9,6 +9,7 @@ from app.catalog.search.candidate import CandidateTrack
 from app.llm.fallback_telemetry import record_fallback, record_truncation
 from app.models.profile import UserProfile
 from app.services import recommendation_service
+from tests._profile_helpers import ensure_user
 from app.services.catalog_verifier import VerificationBatch, VerificationCounts
 from app.services.constraints.model import (
     ConstraintSet,
@@ -104,7 +105,7 @@ def fake_v2_stages(monkeypatch) -> None:
 
 
 def pipeline(monkeypatch) -> None:
-    async def generate(_message, _limit, _session_id, _db, **_kwargs):
+    async def generate(_message, _limit, _profile_id, _db, **_kwargs):
         return {"items": [], "summary": "ok", "source_counts": {}}
 
     monkeypatch.setattr(
@@ -127,7 +128,7 @@ async def route(
     truncations: int = 0,
 ) -> dict:
     """The real route, with the planner scripted to `decision`."""
-    async def plan(_session_id, _message, _db, record=None, recent_recommendations=()):
+    async def plan(_profile_id, _message, _db, record=None, recent_recommendations=()):
         for role in fallback_roles:
             record_fallback(role)
         for _ in range(truncations):
@@ -138,11 +139,13 @@ async def route(
     monkeypatch.setattr(recommendations.planner, "plan", plan)
     if patch is not None:
         patch(monkeypatch)
-    db.add(UserProfile(session_id="telemetry-route", profile_text="likes rock"))
+    await ensure_user(db, "telemetry-route")
+    profile = UserProfile(user_id="telemetry-route", profile_text="likes rock")
+    db.add(profile)
     await db.flush()
     result = await recommendations.recommend(
         recommendations.RecommendationsRequest(message="mais Beatles, sem Beatles"),
-        session_id="telemetry-route",
+        profile_id=profile.id,
         db=db,
     )
     # FastAPI tears down the dependency after the route returns. Release any

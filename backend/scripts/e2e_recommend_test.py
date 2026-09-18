@@ -101,7 +101,7 @@ async def _load_profiles(db: AsyncSession) -> list[UserProfile]:
 def _choose_profile_index(profiles: list[UserProfile], preselected: int | None) -> int:
     print(f"\nStored profiles ({len(profiles)}):\n")
     for i, p in enumerate(profiles, start=1):
-        print(f"[{i}] session={p.session_id}")
+        print(f"[{i}] user={p.user_id}")
         print(f"    {_snippet(p.display_text or p.profile_text)}\n")
     if preselected is not None:
         return preselected - 1
@@ -155,7 +155,7 @@ def _print_timings(record: RequestRecord) -> None:
 async def _run_prompt(
     db: AsyncSession,
     profile: UserProfile,
-    session_id: str,
+    profile_id: int,
     label: str,
     message: str,
     outbox: PersistenceOutbox | None = None,
@@ -170,13 +170,13 @@ async def _run_prompt(
     record = RequestRecord()
     try:
         with record.stage("planner"):
-            decision = await planner.plan(session_id, message, db, record)
+            decision = await planner.plan(profile_id, message, db, record)
         print(f"  planner: action={decision.action} flags=[{', '.join(_active_flag_names(decision.flags))}]")
 
         if decision.action == "recommend":
             memory = MemoryService(db)
             with record.stage("constraint_builder"):
-                constraints = await build_constraints(decision, session_id, memory, record)
+                constraints = await build_constraints(decision, profile_id, memory, record)
             if isinstance(constraints, ConflictOverride):
                 # The row reports the action actually answered, same as the route.
                 record.planner_action = "ask_followup"
@@ -184,7 +184,7 @@ async def _run_prompt(
                 print(f"  constraint conflict -> {constraints.followup_question}")
                 return
             result = await recommendation_service.generate_recommendations(
-                message, None, session_id, db,
+                message, None, profile_id, db,
                 plan=decision,
                 constraints=constraints,
                 record=record,
@@ -238,21 +238,21 @@ async def _run_prompt(
         record.emit()
 
 
-async def _cleanup(db: AsyncSession, session_id: str, watermark: datetime) -> None:
+async def _cleanup(db: AsyncSession, profile_id: int, watermark: datetime) -> None:
     conv_ids = (
-        (await db.execute(select(Conversation.id).where(Conversation.session_id == session_id)))
+        (await db.execute(select(Conversation.id).where(Conversation.profile_id == profile_id)))
         .scalars().all()
     )
     # Delete order follows the FKs: recommendations.message_id references
     # messages.id, so messages go last. This harness never writes Feedback.
     rec_result = await db.execute(
         delete(Recommendation)
-        .where(Recommendation.session_id == session_id, Recommendation.created_at >= watermark)
+        .where(Recommendation.profile_id == profile_id, Recommendation.created_at >= watermark)
         .returning(Recommendation.id)
     )
     job_result = await db.execute(
         delete(PersistenceJob)
-        .where(PersistenceJob.session_id == session_id, PersistenceJob.created_at >= watermark)
+        .where(PersistenceJob.profile_id == profile_id, PersistenceJob.created_at >= watermark)
         .returning(PersistenceJob.id)
     )
     msg_result = await db.execute(
@@ -318,8 +318,8 @@ async def main() -> None:
                 print("No profiles found in the DB. Create one via /generate first.")
                 return
             profile = profiles[_choose_profile_index(profiles, args.profile)]
-            session_id = profile.session_id  # captured now, while profile is fresh
-            print(f"\nUsing session {session_id}")
+            user_id = profile.user_id  # captured now, while profile is fresh
+            print(f"\nUsing user {user_id}")
 
             prompts = _build_test_prompts(profile)
             # Taken once, before the first rep: cleanup deletes everything written
@@ -339,7 +339,7 @@ async def main() -> None:
                         await _run_prompt(
                             db,
                             profile,
-                            session_id,
+                            profile.id,
                             f"[rep {rep}/{args.reps}] {label}",
                             message,
                             outbox,
@@ -355,7 +355,7 @@ async def main() -> None:
             if args.keep:
                 print("\n--keep set: this run's messages and recommendations were left in place.")
             else:
-                await _cleanup(db, profile.session_id, watermark)
+                await _cleanup(db, profile.id, watermark)
     finally:
         await outbox.stop()
 

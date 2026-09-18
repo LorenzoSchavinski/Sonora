@@ -163,7 +163,7 @@ def _v2_payload(job: PersistenceJob) -> dict[str, Any]:
         "schema_version",
         "kind",
         "request_id",
-        "session_id",
+        "profile_id",
         "emission_id",
         "recommendations",
         "enrichment_cache",
@@ -179,7 +179,7 @@ def _v2_payload(job: PersistenceJob) -> dict[str, Any]:
     kind = _string(payload["kind"], "kind", allow_empty=False)
     if kind not in _V2_KINDS:
         raise MalformedPayloadError("persistence payload kind is invalid")
-    if payload["request_id"] != job.request_id or payload["session_id"] != job.session_id:
+    if payload["request_id"] != job.request_id or payload["profile_id"] != job.profile_id:
         raise MalformedPayloadError("persistence payload identity does not match the job")
     _string(payload["emission_id"], "emission_id", allow_empty=False)
 
@@ -259,10 +259,10 @@ async def persist_response_job(db: AsyncSession, job: PersistenceJob) -> None:
     values = _validated_payload(job)
     memory = MemoryService(db)
     if values["user_message"] is not None:
-        await memory.save_user_message(job.session_id, values["user_message"]["content"])
+        await memory.save_user_message(job.profile_id, values["user_message"]["content"])
     if values["assistant_message"] is not None:
         await memory.save_assistant_message(
-            job.session_id,
+            job.profile_id,
             values["assistant_message"]["content"],
             values["recommendations"],
         )

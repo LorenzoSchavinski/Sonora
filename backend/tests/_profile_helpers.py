@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from app.models.profile import UserProfile
 from app.models.profile_proposal import ProfileProposal
+from app.models.user import User
 from app.services.memory_service import MemoryService
 from app.services.profile_diff import TASTE_LISTS
 
@@ -39,20 +40,29 @@ class ScriptedLLM:
         return outcome
 
 
-def rock_profile(session_id: str, **fields) -> UserProfile:
+async def ensure_user(db, user_id: str) -> str:
+    """Insert a User row for a test-chosen id, idempotent within one session."""
+    if await db.get(User, user_id) is None:
+        db.add(User(id=user_id, email=f"{user_id}@test", password_hash="x"))
+        await db.flush()
+    return user_id
+
+
+async def rock_profile(db, user_id: str, **fields) -> UserProfile:
     """A version-1 profile whose summary is one line of rock, any field overridden."""
+    await ensure_user(db, user_id)
     return UserProfile(
-        session_id=session_id,
+        user_id=user_id,
         **{"profile_text": "likes rock", "display_text": "rock", **fields},
     )
 
 
-async def bank_window(db, session_id: str, *, accepted: int, verdicts: int) -> None:
+async def bank_window(db, profile_id: int, *, accepted: int, verdicts: int) -> None:
     """Changes already accepted and tracks already rated in the rewrite window."""
     for i in range(accepted):
         db.add(
             ProfileProposal(
-                session_id=session_id,
+                profile_id=profile_id,
                 kind="chat",
                 status="accepted",
                 values="{}",
@@ -63,7 +73,7 @@ async def bank_window(db, session_id: str, *, accepted: int, verdicts: int) -> N
         )
     memory = MemoryService(db)
     _, recs = await memory.save_assistant_message(
-        session_id,
+        profile_id,
         "reply",
         [
             {
@@ -76,5 +86,5 @@ async def bank_window(db, session_id: str, *, accepted: int, verdicts: int) -> N
         ],
     )
     for rec in recs:
-        await memory.record_feedback(session_id, rec.id, "positive")
+        await memory.record_feedback(profile_id, rec.id, "positive")
     await db.flush()
