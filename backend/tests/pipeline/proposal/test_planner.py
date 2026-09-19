@@ -8,7 +8,6 @@ import pytest
 from app.llm.base import LLMResponse
 from app.llm.fallback_telemetry import fallback_counts
 from app.services import planner
-from app.services.memory_service import MemoryService
 from app.services.planner import ScopedValues, TrackFeedback, parse_plan
 from app.services.request_telemetry import RequestRecord
 
@@ -182,7 +181,7 @@ def test_unusable_output_raises_for_the_retry_path(raw):
 
 # -- plan() failure policy -------------------------------------------------
 
-async def test_missing_provider_falls_back_without_persisting_the_user_message(db, monkeypatch):
+async def test_a_missing_provider_classifies_as_an_outage(db, monkeypatch):
     """A keyless role raises from get_llm_for_role and must classify as an
     outage rather than escape as an error."""
     def unavailable(role):
@@ -190,12 +189,10 @@ async def test_missing_provider_falls_back_without_persisting_the_user_message(d
 
     monkeypatch.setattr(planner, "get_llm_for_role", unavailable)
 
-    decision = await planner.plan("plan-session", "me recomenda algo", db)
+    decision = await planner.plan("plan-session", 1, "me recomenda algo", db)
 
     assert decision.action == "chitchat"
     assert decision.fallback_reason == "provider_error"
-    recent = await MemoryService(db).get_recent_messages("plan-session")
-    assert recent == []
 
 
 class _RateLimitError(Exception):
@@ -234,7 +231,9 @@ async def test_track_feedback_is_reported_among_the_active_flags(db, monkeypatch
     monkeypatch.setattr(planner, "get_llm_for_role", lambda role: _FakeLLM([raw]))
     record = RequestRecord()
 
-    decision = await planner.plan("plan-session-feedback", "adorei a última", db, record)
+    decision = await planner.plan(
+        "plan-session-feedback", 1, "adorei a última", db, record
+    )
 
     assert decision.action == "recommend"
     assert decision.track_feedback == (TrackFeedback("Slowdive", "Alison", "positive"),)
@@ -289,7 +288,9 @@ async def test_no_configured_fallback_leaves_the_retry_as_the_whole_story(
     monkeypatch.setattr(planner, "get_llm_for_role", lambda role: primary)
     _, lookups = fallback_llm(None)
 
-    decision = await planner.plan("plan-session-no-fallback", "me recomenda algo", db)
+    decision = await planner.plan(
+        "plan-session-no-fallback", 1, "me recomenda algo", db
+    )
 
     assert primary.calls == 2
     assert lookups == ["planner"]
@@ -305,7 +306,7 @@ async def test_fallback_answers_after_the_primary_exhausts_its_retry(
     monkeypatch.setattr(planner, "get_llm_for_role", lambda role: primary)
     fallback, _ = fallback_llm([_payload()])
 
-    decision = await planner.plan("plan-session-fallback", "me recomenda algo", db)
+    decision = await planner.plan("plan-session-fallback", 1, "me recomenda algo", db)
 
     assert primary.calls == 2
     assert fallback.calls == 1

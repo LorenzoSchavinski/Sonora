@@ -18,7 +18,8 @@ from app.catalog.search.providers import enabled_providers
 from app.catalog.text_normalize import normalize_dedup_key
 from app.config import get_settings
 from app.llm.prompts.responder_prompt import ShortageFacts
-from app.services import ranker_v2, responder
+from app.models.conversation import Conversation
+from app.services import conversation_service, ranker_v2, responder
 from app.services.artist_discography import more_by_artist_proposals
 from app.services.candidate_roles import (
     MORE_BY_ARTIST,
@@ -164,6 +165,7 @@ async def generate_recommendations(
     limit: int | None,
     profile_id: int,
     db: AsyncSession,
+    conversation: Conversation,
     plan: PlanDecision,
     constraints: ConstraintSet,
     record: RequestRecord | None = None,
@@ -237,7 +239,7 @@ async def generate_recommendations(
             return await _finish_v2(
                 message, plan, constraints, [], final_limit,
                 source_counts, memory, profile_id, db, gate_batch=[], record=record,
-                outbox=outbox, language=language,
+                conversation=conversation, outbox=outbox, language=language,
             )
         proposals = batch.tracks
         proposer_counts = _proposer_drop_counts(batch)
@@ -269,7 +271,7 @@ async def generate_recommendations(
         return await _finish_v2(
             message, plan, constraints, [], final_limit,
             source_counts, memory, profile_id, db, gate_batch=[], record=record,
-            outbox=outbox, language=language,
+            conversation=conversation, outbox=outbox, language=language,
         )
 
     # The builder already read the blocklist this turn, so reuse it instead of
@@ -326,6 +328,7 @@ async def generate_recommendations(
         message, plan, constraints, top_ranked, final_limit,
         source_counts, memory, profile_id, db, gate_batch=kept, ranked=ranked,
         record=record,
+        conversation=conversation,
         outbox=outbox,
         language=language,
     )
@@ -358,14 +361,15 @@ async def _finalize_delivery(
     record: RequestRecord,
     profile_id: int,
     db: AsyncSession,
-    summary: str,
+    conversation_id: int,
+    message_id: int | None,
     items: list[dict],
     recommendations: list[dict],
     *,
-    user_message: str,
     outbox=None,
 ) -> None:
-    """Commit only the durable enqueue after response evidence is complete."""
+    """Commit only the durable enqueue of what hangs off a reply already in the
+    transcript, after response evidence is complete."""
     record.set_response_delivery(items)
     with record.stage("persist") if persisting(record) else _nullcontext():
         await record.finalize(
@@ -373,8 +377,8 @@ async def _finalize_delivery(
             db=db,
             persistence_payload={
                 "kind": "assistant_recommendation_response",
-                "user_message": {"content": user_message},
-                "assistant_message": {"content": summary},
+                "conversation_id": conversation_id,
+                "message_id": message_id,
                 "recommendations": recommendations,
             },
             outbox=outbox,
@@ -395,6 +399,7 @@ async def _finish_v2(
     gate_batch: Sequence[CandidateTrack],
     ranked: Sequence[CandidateTrack] = (),
     record: RequestRecord,
+    conversation: Conversation,
     outbox=None,
     language: str,
 ) -> dict:
@@ -462,18 +467,27 @@ async def _finish_v2(
         _candidate_to_item(pick.candidate, pick.justification)
         for pick in response.picks
     ]
+    # Before the enqueue: the transcript must outlive a failure to enqueue what
+    # hangs off it, and the reply's id is what those rows key on.
+    message_id = (
+        await conversation_service.record_turn(
+            db, conversation, user_message, response.summary
+        )
+        if persisting(record)
+        else None
+    )
     try:
         await _finalize_delivery(
             record,
             profile_id,
             db,
-            response.summary,
+            conversation.id,
+            message_id,
             items,
             [
                 _candidate_to_recommendation(pick.candidate, pick.justification)
                 for pick in response.picks
             ],
-            user_message=user_message,
             outbox=outbox,
         )
     except PersistenceEnqueueError:
@@ -492,6 +506,8 @@ async def _finish_v2(
         # delivered — that is `RequestRecord.delivered_sources`.
         "source_counts": source_counts,
         "verification_counts": funnel,
+        "conversation_id": conversation.id,
+        "message_id": message_id,
     }
 
 
@@ -936,7 +952,7 @@ def _candidate_to_item(cand: CandidateTrack, reason: str) -> dict:
 
 
 def _candidate_to_recommendation(cand: CandidateTrack, reason: str) -> dict:
-    """Shape MemoryService.save_assistant_message persists as a Recommendation row."""
+    """Shape MemoryService.save_recommendations persists as a Recommendation row."""
     return {
         "source": cand.source,
         "source_id": cand.source_id,

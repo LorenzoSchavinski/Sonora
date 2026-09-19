@@ -1,5 +1,5 @@
-"""The feedback route: a verdict lands on the caller's own newest recommendation
-of that (source, source_id), and nothing else is reachable.
+"""The feedback route: a verdict lands on the newest recommendation of that
+(source, source_id) in the chat it was shown in, and nothing else is reachable.
 """
 from datetime import datetime, timedelta, timezone
 
@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from app.api import feedback as feedback_api
 from app.catalog.text_normalize import track_key
+from app.models.conversation import Conversation, Message
 from app.models.feedback import Feedback
 from app.models.profile import UserProfile
 from app.models.recommendation import Recommendation
@@ -25,17 +26,28 @@ class _RewriteLLM:
         return {"profile_text": "now leans jazz", "display_text": "jazz"}
 
 
-async def _profile(db, user_id: str = SESSION) -> int:
+async def _chat_in(db, user_id: str = SESSION) -> Conversation:
+    """A profile and the chat its recommendations were shown in."""
     await ensure_user(db, user_id)
     profile = UserProfile(user_id=user_id, profile_text="", display_text="")
     db.add(profile)
     await db.flush()
-    return profile.id
+    conversation = Conversation(profile_id=profile.id)
+    db.add(conversation)
+    await db.flush()
+    return conversation
 
 
-async def _seed(db, profile_id: int, source_id: str, title: str, **extra) -> Recommendation:
+async def _seed(
+    db, conversation: Conversation, source_id: str, title: str, **extra
+) -> Recommendation:
+    """One delivered track: the reply that carried it plus its row."""
+    message = Message(conversation_id=conversation.id, role="assistant", content="here")
+    db.add(message)
+    await db.flush()
     recommendation = Recommendation(
-        profile_id=profile_id,
+        profile_id=conversation.profile_id,
+        message_id=message.id,
         source="deezer",
         source_id=source_id,
         title=title,
@@ -50,35 +62,42 @@ async def _seed(db, profile_id: int, source_id: str, title: str, **extra) -> Rec
     return recommendation
 
 
-async def _rate_many(db, profile_id: int, count: int) -> None:
+async def _rate_many(db, conversation: Conversation, count: int) -> None:
     """`count` verdicts already banked in the session's rewrite window."""
     memory = MemoryService(db)
     for i in range(count):
-        recommendation = await _seed(db, profile_id, f"prior-{i}", f"Prior {i}")
-        await memory.record_feedback(profile_id, recommendation.id, "positive")
+        recommendation = await _seed(db, conversation, f"prior-{i}", f"Prior {i}")
+        await memory.record_feedback(
+            conversation.profile_id, recommendation.id, "positive"
+        )
 
 
 async def _post(
     db,
-    profile_id: int,
+    conversation: Conversation,
     source_id: str,
     sentiment: str,
     comment: str | None = None,
+    profile_id: int | None = None,
 ) -> dict:
     return await feedback_api.submit_feedback(
         feedback_api.FeedbackRequest(
-            source="deezer", source_id=source_id, sentiment=sentiment, comment=comment
+            conversation_id=conversation.id,
+            source="deezer",
+            source_id=source_id,
+            sentiment=sentiment,
+            comment=comment,
         ),
-        profile_id=profile_id,
+        profile_id=conversation.profile_id if profile_id is None else profile_id,
         db=db,
     )
 
 
 async def test_positive_feedback_attaches_to_the_callers_recommendation(db):
-    profile_id = await _profile(db)
-    recommendation = await _seed(db, profile_id, "d1", "Loved Song")
+    conversation = await _chat_in(db)
+    recommendation = await _seed(db, conversation, "d1", "Loved Song")
 
-    body = await _post(db, profile_id, "d1", "positive")
+    body = await _post(db, conversation, "d1", "positive")
 
     assert body["recommendation_id"] == recommendation.id
     assert body["sentiment"] == "positive"
@@ -90,50 +109,53 @@ async def test_positive_feedback_attaches_to_the_callers_recommendation(db):
 
 
 async def test_negative_feedback_blocks_the_track(db):
-    profile_id = await _profile(db)
-    await _seed(db, profile_id, "d2", "Hated Song")
+    conversation = await _chat_in(db)
+    await _seed(db, conversation, "d2", "Hated Song")
 
-    await _post(db, profile_id, "d2", "negative")
+    await _post(db, conversation, "d2", "negative")
 
-    assert track_key("Rec Artist", "Hated Song") in await MemoryService(db).active_blocklist(profile_id)
+    blocklist = await MemoryService(db).active_blocklist(conversation.profile_id)
+    assert track_key("Rec Artist", "Hated Song") in blocklist
 
 
 async def test_another_sessions_recommendation_is_not_found(db):
-    profile_id = await _profile(db)
-    other_id = await _profile(db, "other-session")
-    await _seed(db, other_id, "d3", "Their Song")
+    conversation = await _chat_in(db)
+    theirs = await _chat_in(db, "other-session")
+    await _seed(db, theirs, "d3", "Their Song")
 
     with pytest.raises(HTTPException) as raised:
-        await _post(db, profile_id, "d3", "positive")
+        await _post(db, theirs, "d3", "positive", profile_id=conversation.profile_id)
 
     assert raised.value.status_code == 404
 
 
 async def test_unknown_source_id_is_not_found(db):
-    profile_id = await _profile(db)
+    conversation = await _chat_in(db)
     with pytest.raises(HTTPException) as raised:
-        await _post(db, profile_id, "never-recommended", "positive")
+        await _post(db, conversation, "never-recommended", "positive")
 
     assert raised.value.status_code == 404
 
 
 async def test_feedback_attaches_to_the_newest_duplicate(db):
-    profile_id = await _profile(db)
+    conversation = await _chat_in(db)
     now = datetime.now(timezone.utc)
-    await _seed(db, profile_id, "d4", "Repeat Song", created_at=now - timedelta(days=3))
-    newest = await _seed(db, profile_id, "d4", "Repeat Song", created_at=now)
+    await _seed(
+        db, conversation, "d4", "Repeat Song", created_at=now - timedelta(days=3)
+    )
+    newest = await _seed(db, conversation, "d4", "Repeat Song", created_at=now)
 
-    body = await _post(db, profile_id, "d4", "positive")
+    body = await _post(db, conversation, "d4", "positive")
 
     assert body["recommendation_id"] == newest.id
 
 
 async def test_resubmitting_without_a_comment_clears_the_stored_one(db):
-    profile_id = await _profile(db)
-    await _seed(db, profile_id, "d5", "Commented Song")
+    conversation = await _chat_in(db)
+    await _seed(db, conversation, "d5", "Commented Song")
 
-    await _post(db, profile_id, "d5", "positive", comment="x")
-    body = await _post(db, profile_id, "d5", "positive")
+    await _post(db, conversation, "d5", "positive", comment="x")
+    body = await _post(db, conversation, "d5", "positive")
 
     # populate_existing: read the row back rather than the identity map's copy.
     stored = await db.get(Feedback, body["id"], populate_existing=True)
@@ -145,15 +167,14 @@ async def test_the_verdict_that_fills_the_window_rewrites_the_profile(db, monkey
     monkeypatch.setattr(
         profile_service, "get_llm_for_role", lambda _role: _RewriteLLM()
     )
-    await ensure_user(db, SESSION)
-    profile = UserProfile(user_id=SESSION, profile_text="likes rock", display_text="rock")
-    db.add(profile)
+    conversation = await _chat_in(db)
+    profile = await db.get(UserProfile, conversation.profile_id)
+    profile.profile_text, profile.display_text = "likes rock", "rock"
     await db.flush()
-    profile_id = profile.id
-    await _rate_many(db, profile_id, 29)
-    await _seed(db, profile_id, "d30", "Thirtieth Song")
+    await _rate_many(db, conversation, 29)
+    await _seed(db, conversation, "d30", "Thirtieth Song")
 
-    body = await _post(db, profile_id, "d30", "positive")
+    body = await _post(db, conversation, "d30", "positive")
 
     assert body["profile_rewritten"] is True
     assert body["display_text"] == "jazz"

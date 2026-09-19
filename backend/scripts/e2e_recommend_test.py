@@ -47,7 +47,7 @@ from app.models.conversation import Conversation, Message  # noqa: E402
 from app.models.persistence_job import PersistenceJob  # noqa: E402
 from app.models.profile import UserProfile  # noqa: E402
 from app.models.recommendation import Recommendation  # noqa: E402
-from app.services import planner, recommendation_service  # noqa: E402
+from app.services import conversation_service, planner, recommendation_service  # noqa: E402
 from app.services.constraints import ConflictOverride, build_constraints  # noqa: E402
 from app.services.memory_service import MemoryService  # noqa: E402
 from app.services.persistence_handler import persist_response_job  # noqa: E402
@@ -169,14 +169,20 @@ async def _run_prompt(
     # the planner chose.
     record = RequestRecord()
     try:
+        conversation = await conversation_service.create_or_reuse_draft(db, profile_id)
         with record.stage("planner"):
-            decision = await planner.plan(profile_id, message, db, record)
+            decision = await planner.plan(
+                profile_id, conversation.id, message, db, record
+            )
         print(f"  planner: action={decision.action} flags=[{', '.join(_active_flag_names(decision.flags))}]")
 
         if decision.action == "recommend":
             memory = MemoryService(db)
             with record.stage("constraint_builder"):
-                constraints = await build_constraints(decision, profile_id, memory, record)
+                constraints = await build_constraints(
+                    decision, profile_id, memory, record,
+                    conversation_id=conversation.id,
+                )
             if isinstance(constraints, ConflictOverride):
                 # The row reports the action actually answered, same as the route.
                 record.planner_action = "ask_followup"
@@ -184,7 +190,7 @@ async def _run_prompt(
                 print(f"  constraint conflict -> {constraints.followup_question}")
                 return
             result = await recommendation_service.generate_recommendations(
-                message, None, profile_id, db,
+                message, None, profile_id, db, conversation,
                 plan=decision,
                 constraints=constraints,
                 record=record,

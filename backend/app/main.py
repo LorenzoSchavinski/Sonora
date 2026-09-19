@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.auth import router as auth_router
+from app.api.conversations import router as conversations_router
 from app.api.feedback import router as feedback_router
 from app.api.profile import router as profile_router
 from app.api.profile_confirm import router as profile_confirm_router
@@ -215,6 +216,7 @@ app.include_router(profile_router, prefix="/api")
 app.include_router(profile_confirm_router, prefix="/api")
 app.include_router(recommendations_router, prefix="/api")
 app.include_router(feedback_router, prefix="/api")
+app.include_router(conversations_router, prefix="/api")
 
 _BASE = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=_BASE / "static"), name="static")

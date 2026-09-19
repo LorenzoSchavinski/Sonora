@@ -16,7 +16,7 @@ from app.services.profile_rewrite import ProfileRewriter
 from app.services.profile_service import ProfileUpdate
 from app.services.proposal_service import ProposalService
 from app.services.request_telemetry import NO_PERSIST, RequestRecord, requested
-from tests._profile_helpers import ScriptedLLM, rock_profile
+from tests._profile_helpers import ScriptedLLM, delivered_reply, rock_profile
 
 SESSION = "rewrite-trigger"
 
@@ -92,9 +92,9 @@ async def _rate(
 ) -> None:
     """`count` verdicts on fresh recommendations, optionally backdated."""
     memory = MemoryService(db)
-    _, recs = await memory.save_assistant_message(
+    _, recs = await delivered_reply(
+        db,
         profile_id,
-        "reply",
         [
             {
                 "title": f"{label} {i}",

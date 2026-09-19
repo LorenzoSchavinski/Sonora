@@ -7,6 +7,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     DateTime,
+    ForeignKey,
     ForeignKeyConstraint,
     Index,
     Integer,
@@ -38,7 +39,7 @@ class Base(DeclarativeBase):
 
 
 SCHEMA_BASELINE = "0001"
-SCHEMA_HEAD = "0008"
+SCHEMA_HEAD = "0009"
 MIGRATION_COMMAND = "uv run python backend/alembic/migrate.py"
 
 
@@ -529,6 +530,30 @@ def _define_0008_user_accounts(metadata: MetaData) -> None:
     )
 
 
+def _define_0009_conversation_titles_and_links(metadata: MetaData) -> None:
+    """A conversation carries a title and its last activity; a message and a
+    proposal each point at the other's row."""
+    Table(
+        "conversations",
+        metadata,
+        Column("id", Integer(), nullable=False),
+        Column("profile_id", Integer(), nullable=False),
+        Column("title", String(length=40), nullable=True),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+        Column("updated_at", DateTime(timezone=True), nullable=False),
+        ForeignKeyConstraint(["profile_id"], ["user_profiles.id"]),
+        Index("ix_conversations_profile_id", "profile_id"),
+        PrimaryKeyConstraint("id"),
+    )
+    # ADD COLUMN appends, so both links sit last on disk whatever the models say.
+    metadata.tables["messages"].append_column(
+        Column("proposal_id", Integer(), ForeignKey("profile_proposals.id"), nullable=True)
+    )
+    metadata.tables["profile_proposals"].append_column(
+        Column("conversation_id", Integer(), ForeignKey("conversations.id"), nullable=True)
+    )
+
+
 _FROZEN_0001_METADATA = MetaData()
 _define_baseline_schema(_FROZEN_0001_METADATA)
 
@@ -569,6 +594,12 @@ for _table in _FROZEN_0007_METADATA.tables.values():
         _table.to_metadata(_FROZEN_0008_METADATA)
 _define_0008_user_accounts(_FROZEN_0008_METADATA)
 
+_FROZEN_0009_METADATA = MetaData()
+for _table in _FROZEN_0008_METADATA.tables.values():
+    if _table.name != "conversations":
+        _table.to_metadata(_FROZEN_0009_METADATA)
+_define_0009_conversation_titles_and_links(_FROZEN_0009_METADATA)
+
 _SCHEMA_METADATA = {
     SCHEMA_BASELINE: _FROZEN_0001_METADATA,
     "0002": _FROZEN_0002_METADATA,
@@ -578,6 +609,7 @@ _SCHEMA_METADATA = {
     "0006": _FROZEN_0006_METADATA,
     "0007": _FROZEN_0007_METADATA,
     "0008": _FROZEN_0008_METADATA,
+    "0009": _FROZEN_0009_METADATA,
 }
 
 

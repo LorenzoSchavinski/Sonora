@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Literal
 
 from sqlalchemy import (
@@ -16,14 +16,11 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.utc_time import utc_now
 
 PERSISTENCE_PAYLOAD_VERSION = 2
 PERSISTENCE_JOB_STATES = frozenset({"queued", "running", "succeeded", "failed"})
 PersistenceJobState = Literal["queued", "running", "succeeded", "failed"]
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 class PersistenceJob(Base):
@@ -75,21 +72,21 @@ class PersistenceJob(Base):
     )
     next_attempt_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=_utc_now,
+        default=utc_now,
         server_default=text("CURRENT_TIMESTAMP"),
         nullable=False,
     )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=_utc_now,
+        default=utc_now,
         server_default=text("CURRENT_TIMESTAMP"),
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=_utc_now,
-        onupdate=_utc_now,
+        default=utc_now,
+        onupdate=utc_now,
         server_default=text("CURRENT_TIMESTAMP"),
         nullable=False,
     )

@@ -274,11 +274,19 @@ async def get_me(
 ) -> dict:
     try:
         profile = await db.get(UserProfile, profile_id)
+        # A client resuming mid-proposal needs the question and the chat it was
+        # asked in; every other route only refuses while one is open.
+        pending = await ProposalService(db).pending(profile_id)
+        shown = (
+            None
+            if pending is None
+            else await pending_fields(pending, profile) | {"status": pending.status}
+        )
     except SQLAlchemyError as exc:
         raise _database_failure(exc) from exc
     except Exception as exc:
         raise _internal_failure(exc) from exc
-    return _serialize(profile)
+    return _serialize(profile) | {"pending_proposal": shown}
 
 
 @router.post("/edit")

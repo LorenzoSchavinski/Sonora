@@ -13,7 +13,12 @@ from app.config import Settings
 from app.llm.fallback_telemetry import fallback_counts
 from app.models.profile import UserProfile
 from app.models.user import User
-from app.services import planner, recommendation_service, request_telemetry
+from app.services import (
+    conversation_service,
+    planner,
+    recommendation_service,
+    request_telemetry,
+)
 from app.services.persistence_handler import persist_response_job
 from app.services.persistence_outbox import PersistenceOutbox
 from app.services.planner import PlanDecision
@@ -165,9 +170,12 @@ async def test_the_planner_outage_apology_is_an_error_row(
     profile = UserProfile(user_id="telemetry-outage", profile_text="likes rock")
     db.add(profile)
     await db.flush()
+    conversation = await conversation_service.create_or_reuse_draft(db, profile.id)
 
     result = await recommendations.recommend(
-        recommendations.RecommendationsRequest(message="me recomenda algo"),
+        recommendations.RecommendationsRequest(
+            conversation_id=conversation.id, message="me recomenda algo"
+        ),
         profile_id=profile.id,
         db=db,
     )

@@ -5,8 +5,10 @@ Not a test file itself — pytest never collects `_`-prefixed modules.
 """
 from datetime import datetime, timezone
 
+from app.models.conversation import Conversation, Message
 from app.models.profile import UserProfile
 from app.models.profile_proposal import ProfileProposal
+from app.models.recommendation import Recommendation
 from app.models.user import User
 from app.services.memory_service import MemoryService
 from app.services.profile_diff import TASTE_LISTS
@@ -57,6 +59,27 @@ async def rock_profile(db, user_id: str, **fields) -> UserProfile:
     )
 
 
+async def delivered_reply(
+    db,
+    profile_id: int,
+    tracks: list[dict],
+    *,
+    content: str = "reply",
+    conversation_id: int | None = None,
+) -> tuple[Message, list[Recommendation]]:
+    """One assistant reply and the recommendation rows hanging off it, as a turn
+    leaves them: the route writes the message and the outbox writes the rows.
+    Without a chat it gets a new one, so callers never share one by accident."""
+    memory = MemoryService(db)
+    if conversation_id is None:
+        conversation = Conversation(profile_id=profile_id)
+        db.add(conversation)
+        await db.flush()
+        conversation_id = conversation.id
+    message = await memory.save_assistant_message(conversation_id, content)
+    return message, await memory.save_recommendations(profile_id, message.id, tracks)
+
+
 async def bank_window(db, profile_id: int, *, accepted: int, verdicts: int) -> None:
     """Changes already accepted and tracks already rated in the rewrite window."""
     for i in range(accepted):
@@ -71,10 +94,9 @@ async def bank_window(db, profile_id: int, *, accepted: int, verdicts: int) -> N
                 resolved_at=datetime.now(timezone.utc),
             )
         )
-    memory = MemoryService(db)
-    _, recs = await memory.save_assistant_message(
+    _, recs = await delivered_reply(
+        db,
         profile_id,
-        "reply",
         [
             {
                 "title": f"Song {i}",
@@ -85,6 +107,7 @@ async def bank_window(db, profile_id: int, *, accepted: int, verdicts: int) -> N
             for i in range(verdicts)
         ],
     )
+    memory = MemoryService(db)
     for rec in recs:
         await memory.record_feedback(profile_id, rec.id, "positive")
     await db.flush()

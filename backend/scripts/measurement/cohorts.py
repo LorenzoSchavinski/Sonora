@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.conversation import Conversation, Message
 from app.models.feedback import Feedback
 from app.models.profile import UserProfile
+from app.models.profile_proposal import ProfileProposal
 from app.models.recommendation import Recommendation
 from app.models.seen_track import SeenTrack
 from app.models.user import User
@@ -126,7 +127,9 @@ async def _delete_users(db: AsyncSession, user_ids: list[str]) -> None:
         await db.execute(
             delete(Message).where(Message.conversation_id.in_(conversation_ids))
         )
-    for model in (Feedback, Recommendation, SeenTrack, Conversation):
+    # ProfileProposal before Conversation: a proposal references the chat it was
+    # made in.
+    for model in (Feedback, Recommendation, SeenTrack, ProfileProposal, Conversation):
         await db.execute(delete(model).where(model.profile_id.in_(profile_ids)))
     await db.execute(delete(UserProfile).where(UserProfile.id.in_(profile_ids)))
     await db.execute(delete(User).where(User.id.in_(user_ids)))

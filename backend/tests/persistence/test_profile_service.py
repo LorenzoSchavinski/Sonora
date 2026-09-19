@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 import pytest
 
 from app.api import profile as profile_api
+from app.models.conversation import Conversation
 from app.models.profile import UserProfile
 from app.models.profile_proposal import ProfileProposal
 from app.services import profile_display, profile_service
@@ -47,12 +48,17 @@ async def _proposal_count(db) -> int:
 
 
 async def _hold_proposal(db, profile_id: int) -> ProfileProposal:
-    """A chat proposal left pending, prepared against profile_version 1."""
+    """A chat proposal left pending in the chat that asked, prepared against
+    profile_version 1."""
+    conversation = Conversation(profile_id=profile_id)
+    db.add(conversation)
+    await db.flush()
     return await ProposalService(db).propose(
         profile_id,
         ProfileUpdate(expected_version=1, values=(("profile_text", "now likes jazz"),)),
         kind="chat",
         summary=_PENDING_SUMMARY,
+        conversation_id=conversation.id,
     )
 
 
@@ -420,6 +426,7 @@ async def test_a_pending_proposal_blocks_a_display_text_edit(db, monkeypatch):
             "added": [],
             "removed": [],
             "features": NO_MOVES,
+            "conversation_id": pending.conversation_id,
         }
     }
     assert llm.calls == 0
@@ -454,6 +461,7 @@ async def test_a_pending_proposal_blocks_regenerating_the_profile_from_text(db, 
             "added": [],
             "removed": [],
             "features": NO_MOVES,
+            "conversation_id": pending.conversation_id,
         }
     }
     assert llm.calls == 0

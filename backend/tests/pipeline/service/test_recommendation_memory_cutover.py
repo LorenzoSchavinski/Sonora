@@ -125,32 +125,6 @@ async def test_known_history_sources_are_distinct(db):
     assert core_track.artist_in_profile is True
 
 
-async def test_recent_recommendation_labels_are_newest_first(db):
-    profile = await _profile(db)
-    await ensure_user(db, "other-session")
-    other = UserProfile(user_id="other-session", profile_text="")
-    db.add(other)
-    await db.flush()
-    svc = MemoryService(db)
-    for i in range(3):
-        await svc.save_assistant_message(
-            profile.id, "reply", [{"title": f"Song {i}", "artist": "Artist", "source": "deezer"}]
-        )
-    await svc.save_assistant_message(
-        other.id, "reply", [{"title": "Foreign", "artist": "Artist", "source": "deezer"}]
-    )
-
-    assert await svc.recent_recommendation_labels(profile.id) == [
-        "Artist — Song 2",
-        "Artist — Song 1",
-        "Artist — Song 0",
-    ]
-    assert await svc.recent_recommendation_labels(profile.id, limit=2) == [
-        "Artist — Song 2",
-        "Artist — Song 1",
-    ]
-
-
 async def test_playlist_import_track_shape_is_stored(db):
     """The dicts extract_tracks_from_playlist yields feed add_seen_tracks as-is."""
     profile = await _profile(db)

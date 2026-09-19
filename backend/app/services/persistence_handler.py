@@ -19,9 +19,7 @@ from app.services.memory_service import MemoryService
 from app.services.persistence_outbox import MalformedPayloadError
 from app.services.request_telemetry import validate_durable_telemetry_payload
 
-_V2_KINDS = frozenset(
-    {"assistant_response", "assistant_recommendation_response", "user_message_only"}
-)
+_V2_KINDS = frozenset({"assistant_response", "assistant_recommendation_response"})
 _CACHE_RECORD_FIELDS = frozenset(
     {"genres", "tags", "country", "release_year", "instruments", "bpm"}
 )
@@ -57,10 +55,10 @@ def _string(value: Any, name: str, *, allow_empty: bool = True) -> str:
     return value
 
 
-def _message(value: Any, name: str) -> dict[str, str]:
-    if not isinstance(value, Mapping) or set(value) != {"content"}:
-        raise MalformedPayloadError(f"persistence field {name} has an invalid shape")
-    return {"content": _string(value["content"], f"{name}.content")}
+def _row_id(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise MalformedPayloadError(f"persistence field {name} must be a row id")
+    return value
 
 
 def _recommendations(value: Any) -> list[dict[str, Any]]:
@@ -165,14 +163,15 @@ def _v2_payload(job: PersistenceJob) -> dict[str, Any]:
         "request_id",
         "profile_id",
         "emission_id",
+        "conversation_id",
+        "message_id",
         "recommendations",
         "enrichment_cache",
         "response_delivery",
         "evidence",
         "telemetry",
     }
-    optional = {"user_message", "assistant_message"}
-    if set(payload) - required - optional or not required <= set(payload):
+    if set(payload) != required:
         raise MalformedPayloadError("persistence payload v2 has invalid fields")
     if type(payload["schema_version"]) is not int or payload["schema_version"] != 2:
         raise MalformedPayloadError("persistence payload schema version is not v2")
@@ -182,22 +181,8 @@ def _v2_payload(job: PersistenceJob) -> dict[str, Any]:
     if payload["request_id"] != job.request_id or payload["profile_id"] != job.profile_id:
         raise MalformedPayloadError("persistence payload identity does not match the job")
     _string(payload["emission_id"], "emission_id", allow_empty=False)
-
-    user_message = _message(payload["user_message"], "user_message") if "user_message" in payload else None
-    assistant = (
-        _message(payload["assistant_message"], "assistant_message")
-        if "assistant_message" in payload
-        else None
-    )
-    if kind == "user_message_only":
-        if user_message is None or assistant is not None:
-            raise MalformedPayloadError("user_message_only payload is incomplete")
-        if payload["recommendations"]:
-            raise MalformedPayloadError("user_message_only payload has recommendations")
-    elif assistant is None:
-        raise MalformedPayloadError("assistant response payload has no assistant message")
-    if kind == "assistant_recommendation_response" and assistant is None:
-        raise MalformedPayloadError("assistant recommendation payload has no assistant message")
+    _row_id(payload["conversation_id"], "conversation_id")
+    message_id = _row_id(payload["message_id"], "message_id")
 
     recommendations = _recommendations(payload["recommendations"])
     if kind == "assistant_response" and recommendations:
@@ -214,8 +199,7 @@ def _v2_payload(job: PersistenceJob) -> dict[str, Any]:
         )
     _clone_json(payload, "payload")
     return {
-        "user_message": user_message,
-        "assistant_message": assistant,
+        "message_id": message_id,
         "recommendations": recommendations,
         "enrichment_cache": cache,
     }
@@ -255,16 +239,11 @@ async def _upsert_cache(db: AsyncSession, entries: list[Mapping[str, Any]]) -> N
 
 
 async def persist_response_job(db: AsyncSession, job: PersistenceJob) -> None:
-    """Validate and apply a response job without committing it."""
+    """Validate and apply a response job without committing it. The turn's
+    messages are already durable; this writes what hangs off the reply."""
     values = _validated_payload(job)
-    memory = MemoryService(db)
-    if values["user_message"] is not None:
-        await memory.save_user_message(job.profile_id, values["user_message"]["content"])
-    if values["assistant_message"] is not None:
-        await memory.save_assistant_message(
-            job.profile_id,
-            values["assistant_message"]["content"],
-            values["recommendations"],
-        )
+    await MemoryService(db).save_recommendations(
+        job.profile_id, values["message_id"], values["recommendations"]
+    )
     await _upsert_cache(db, values["enrichment_cache"])
     await db.flush()

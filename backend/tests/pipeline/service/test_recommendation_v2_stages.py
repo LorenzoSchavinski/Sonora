@@ -8,7 +8,7 @@ from sqlalchemy.exc import OperationalError
 from app.catalog.search.candidate import CandidateTrack
 from app.catalog.text_normalize import track_key
 from app.models.profile import UserProfile
-from app.services import recommendation_service, shortage_causes
+from app.services import conversation_service, recommendation_service, shortage_causes
 from app.services.catalog_verifier import VerificationBatch, VerificationCounts
 from app.services.candidate_roles import MORE_BY_ARTIST, seed_neighbor
 from app.services.constraints.model import (
@@ -174,6 +174,7 @@ class _V2Run:
             5,
             profile.id,
             db,
+            await conversation_service.create_or_reuse_draft(db, profile.id),
             plan=PlanDecision(),
             constraints=_constraints({track_key(*BLOCKED)}),
             record=record,
@@ -362,6 +363,7 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
         5,
         profile.id,
         db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(),
         constraints=_constraints(set()),
     )
@@ -424,6 +426,7 @@ async def test_empty_proposer_batch_skips_verification(db, monkeypatch):
         5,
         profile.id,
         db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(),
         constraints=_constraints(set()),
     )
@@ -489,6 +492,7 @@ async def test_storefront_hint_follows_the_focus_artist_or_defaults_to_none(
     await db.flush()
     await recommendation_service.generate_recommendations(
         "more by Sobs", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=focus_constraints,
     )
 
@@ -500,6 +504,7 @@ async def test_storefront_hint_follows_the_focus_artist_or_defaults_to_none(
     await db.flush()
     await recommendation_service.generate_recommendations(
         "recommend something", 5, other_profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, other_profile.id),
         plan=PlanDecision(), constraints=_constraints(set()),
     )
 

@@ -1,12 +1,16 @@
 from app.config import Settings
 from app.models.profile import UserProfile
 from app.models.user import User
+from app.services import conversation_service
+from app.services.memory_service import MemoryService
 from app.services.persistence_handler import persist_response_job
 from app.services.persistence_outbox import PersistenceOutbox
 from app.services.request_telemetry import RequestRecord, emit_persistence_job
 
 
-def _valid_v2_payload(request_id: str, profile_id: int) -> dict:
+def _valid_v2_payload(
+    request_id: str, profile_id: int, conversation_id: int, message_id: int
+) -> dict:
     emission_id = f"emission-{request_id}"
     return {
         "schema_version": 2,
@@ -14,7 +18,8 @@ def _valid_v2_payload(request_id: str, profile_id: int) -> dict:
         "request_id": request_id,
         "profile_id": profile_id,
         "emission_id": emission_id,
-        "assistant_message": {"content": "here you go"},
+        "conversation_id": conversation_id,
+        "message_id": message_id,
         "recommendations": [],
         "enrichment_cache": [],
         "response_delivery": {
@@ -38,8 +43,20 @@ async def test_start_recovers_interrupted_running_and_processes_queued(
             taste_features="{}", profile_version=1,
         )
         session.add(profile)
+        await session.flush()
+        conversation = await conversation_service.create_or_reuse_draft(
+            session, profile.id
+        )
+        first = await MemoryService(session).save_assistant_message(
+            conversation.id, "here you go"
+        )
+        second = await MemoryService(session).save_assistant_message(
+            conversation.id, "here you go"
+        )
         await session.commit()
         profile_id = profile.id
+        chat_id = conversation.id
+        message_ids = (first.id, second.id)
 
     """Exercises raw start()/claim_next() sequencing, so this needs its own
     outbox rather than the `db`/`outbox` fixture's already-started worker,
@@ -57,13 +74,19 @@ async def test_start_recovers_interrupted_running_and_processes_queued(
     )
     async with session_factory() as session:
         await local_outbox.enqueue_and_commit(
-            session, "recover", profile_id, _valid_v2_payload("recover", profile_id)
+            session,
+            "recover",
+            profile_id,
+            _valid_v2_payload("recover", profile_id, chat_id, message_ids[0]),
         )
     claimed = await local_outbox.claim_next()
     assert claimed is not None and claimed.state == "running"
     async with session_factory() as session:
         await local_outbox.enqueue_and_commit(
-            session, "queued", profile_id, _valid_v2_payload("queued", profile_id)
+            session,
+            "queued",
+            profile_id,
+            _valid_v2_payload("queued", profile_id, chat_id, message_ids[1]),
         )
 
     await local_outbox.start()

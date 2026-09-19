@@ -5,27 +5,23 @@ what applied rather than what was asked for, and nothing may be on by default.
 Every provider seam is stubbed and the frames a delivering pipeline must not
 fall into raise instead of faking.
 """
-import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import func, select
 
-from app.api import recommendations
 from app.catalog import enrichment_v2
 from app.catalog.search.candidate import CandidateTrack
 from app.catalog.text_normalize import track_key
-from app.llm.base import LLMResponse
 from app.llm.prompts.proposer_prompt import build_proposer_prompt
 from app.models.conversation import Message
 from app.models.enrichment_cache import CACHE_PAYLOAD_VERSION, EnrichmentCache
 from app.models.profile import UserProfile
 from app.models.recommendation import Recommendation
 from app.services import (
-    planner,
+    conversation_service,
     profile_service,
-    proposer,
     recommendation_service,
 )
 from app.services.catalog_verifier import VerificationBatch, VerificationCounts
@@ -62,20 +58,6 @@ NAIVE_ITEM_RULE = "Every item must be recognizable and well-known."
 
 async def _count(db, model) -> int:
     return await db.scalar(select(func.count()).select_from(model))
-
-
-class _ScriptedLLM:
-    """One canned response whatever the call looks like, recording the prompt
-    it was given — the arms are prompt-level, so the prompt is the evidence."""
-
-    def __init__(self, content: str, prompts: list[str] | None = None):
-        self._content = content
-        self._prompts = prompts
-
-    async def generate(self, messages, **_kwargs) -> LLMResponse:
-        if self._prompts is not None:
-            self._prompts.append(messages[-1].content)
-        return LLMResponse(content=self._content)
 
 
 def _candidate(artist: str, title: str) -> CandidateTrack:
@@ -223,7 +205,9 @@ async def test_the_hints_arm_reaches_the_fan_out_from_the_builder(db, monkeypatc
     decision = PlanDecision(flags=PlanFlags(similar_to_artists=["Radiohead"]))
     record = RequestRecord(arms=requested(HINTS_OFF))
 
-    constraints = await build_constraints(decision, SESSION, MemoryService(db), record)
+    constraints = await build_constraints(
+        decision, SESSION, MemoryService(db), record, conversation_id=1
+    )
 
     assert constraints.grounding.seed_artists[0].resolved is True  # grounding intact
     assert constraints.grounding.hints == []
@@ -235,26 +219,6 @@ async def test_the_hints_arm_reaches_the_fan_out_from_the_builder(db, monkeypatc
 #
 # One section per store a request touches. The turn still answers and every read
 # still sees real state; only the write is dropped.
-
-
-_PLAN_JSON = json.dumps(
-    {
-        "action": "recommend",
-        "followup_question": None,
-        "feedback_summary": None,
-        "flags": {
-            "similar_to_artists": [],
-            "similar_to_songs": [],
-            "more_by_artist": None,
-            "exclude_artists": [],
-            "exclude_genres": [],
-            "genres_wanted": {"values": [], "exclusive": False},
-            "countries": {"values": [], "exclusive": False},
-            "wants_novelty": False,
-            "wants_fresh": False,
-        },
-    }
-)
 
 
 async def _run_v2(
@@ -315,34 +279,20 @@ async def _run_v2(
     profile = UserProfile(user_id=user_id, profile_text="likes rock")
     db.add(profile)
     await db.flush()
+    conversation = await conversation_service.create_or_reuse_draft(db, profile.id)
     result = await recommendation_service.generate_recommendations(
-        "recommend something", 5, profile.id, db,
+        "recommend something", 5, profile.id, db, conversation,
         plan=PlanDecision(), constraints=constraints, record=record,
         outbox=outbox,
     )
     return result
 
 
-
-
-async def test_no_persist_keeps_the_user_message_out_of_the_history(
-    db, monkeypatch
+async def test_no_persist_writes_no_transcript_or_recommendation_rows(
+    db, outbox, monkeypatch
 ):
-    """The turn's first write, and the one the next run would read back as
-    planner context."""
-    monkeypatch.setattr(planner, "get_llm_for_role", lambda _role: _ScriptedLLM(_PLAN_JSON))
-    record = RequestRecord(arms=requested(NO_PERSIST))
-
-    decision = await planner.plan(SESSION, "me recomenda algo", db, record)
-
-    assert decision.action == "recommend"
-    assert await _count(db, Message) == 0
-    assert record.arms == {NO_PERSIST: True}
-
-
-async def test_no_persist_writes_no_recommendation_rows(db, outbox, monkeypatch):
-    """These rows are the active blocklist and the exposure counts, so writing
-    them would make a campaign watch its own drift."""
+    """The recommendation rows are the active blocklist and the exposure counts,
+    so writing them would make a campaign watch its own drift."""
     record = RequestRecord(arms=requested(NO_PERSIST))
 
     result = await _run_v2(
@@ -368,7 +318,7 @@ async def test_without_the_switch_the_recommendation_rows_are_written(
 
     job = await outbox.wait_for_job(record.request_id, timeout=1.0)
     assert job is not None and job.state == "succeeded"
-    assert job.payload["user_message"]["content"] == "recommend something"
+    assert job.payload["message_id"] == result["message_id"]
     assert result["items"]
     async with session_factory() as session:
         assert await _count(session, Recommendation) == len(result["items"])
@@ -495,6 +445,8 @@ async def test_explicit_deferral_carries_the_enrichment_cache_row_to_the_job(
     profile = UserProfile(user_id=SESSION, profile_text="likes rock")
     db.add(profile)
     await db.flush()
+    conversation = await conversation_service.create_or_reuse_draft(db, profile.id)
+    reply = await MemoryService(db).save_assistant_message(conversation.id, "ok")
     record = RequestRecord(defer_enrichment_cache=True)
     await enrichment_v2.enrich_candidates([_enrich_candidate()], db, record)
 
@@ -505,7 +457,8 @@ async def test_explicit_deferral_carries_the_enrichment_cache_row_to_the_job(
         db=db,
         persistence_payload={
             "kind": "assistant_response",
-            "assistant_message": {"content": "ok"},
+            "conversation_id": conversation.id,
+            "message_id": reply.id,
             "recommendations": [],
         },
         outbox=outbox,
