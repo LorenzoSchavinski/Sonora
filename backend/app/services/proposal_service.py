@@ -1,6 +1,5 @@
 """Profile changes held until the user accepts, edits, or rejects them."""
 import json
-from datetime import datetime, timezone
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from sqlalchemy import select, update
@@ -25,6 +24,7 @@ from app.services.profile_service import (
 )
 from app.services.request_telemetry import RequestRecord
 from app.services.taste_lists import UnknownTermsError, normalize_list, unknown_terms
+from app.utc_time import utc_now
 
 
 class ProposalNotFound(Exception):
@@ -89,10 +89,6 @@ async def _merge_edited(
     return merged
 
 
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 def _applied_diff(profile: UserProfile, values: dict[str, object]) -> ProfileDiff:
     """What an edited accept changes against the profile, as the log claims it."""
     shown = profile.display_text or ""
@@ -119,9 +115,11 @@ def proposal_fields(proposal: ProfileProposal, shown: ProfileDiff) -> dict:
 
 
 async def pending_fields(proposal: ProfileProposal, profile: UserProfile | None) -> dict:
-    """proposal_fields for a proposal read back while it awaits the user; with no
-    profile to read it in, the diff stays English."""
-    return proposal_fields(proposal, await shown_diff(profile, stored_diff(proposal)))
+    """proposal_fields for a proposal read back while it awaits the user, plus the
+    chat to answer it in; with no profile to read it in, the diff stays English."""
+    return proposal_fields(proposal, await shown_diff(profile, stored_diff(proposal))) | {
+        "conversation_id": proposal.conversation_id
+    }
 
 
 class ProposalService:
@@ -144,6 +142,7 @@ class ProposalService:
         update_: ProfileUpdate,
         kind: ProposalKind,
         summary: str,
+        conversation_id: int | None = None,
     ) -> ProfileProposal:
         """Hold a new pending proposal, superseding the profile's current one.
         Commit is the caller's."""
@@ -153,7 +152,7 @@ class ProposalService:
                 ProfileProposal.profile_id == profile_id,
                 ProfileProposal.status == "pending",
             )
-            .values(status="superseded", resolved_at=_utc_now())
+            .values(status="superseded", resolved_at=utc_now())
         )
         proposal = ProfileProposal(
             profile_id=profile_id,
@@ -163,6 +162,7 @@ class ProposalService:
             expected_version=update_.expected_version,
             summary=summary,
             diff=json.dumps(update_.diff.as_json()),
+            conversation_id=conversation_id,
         )
         self.db.add(proposal)
         await self.db.flush()
@@ -189,7 +189,7 @@ class ProposalService:
             expected_version=expected_version,
             summary=summary,
             diff=json.dumps(diff.as_json()) if diff is not None else None,
-            resolved_at=_utc_now(),
+            resolved_at=utc_now(),
         )
         self.db.add(proposal)
         await self.db.flush()
@@ -216,7 +216,7 @@ class ProposalService:
             raise ProposalNotFound(f"no pending proposal {proposal_id} for this profile")
         if not accept:
             proposal.status = "rejected"
-            proposal.resolved_at = _utc_now()
+            proposal.resolved_at = utc_now()
             return proposal
 
         profile = await self.db.get(UserProfile, profile_id)
@@ -231,5 +231,5 @@ class ProposalService:
             proposal.diff = json.dumps(_applied_diff(profile, values).as_json())
         await _apply_update(self.db, profile, values, record, commit=False)
         proposal.status = "accepted"
-        proposal.resolved_at = _utc_now()
+        proposal.resolved_at = utc_now()
         return proposal

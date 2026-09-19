@@ -3,12 +3,14 @@ recording one writes.
 """
 import logging
 
-from app.services.memory_service import MemoryService, RecentRecommendation
+from app.services.memory_service import RecentRecommendation
 from app.services.planner import TrackFeedback
 from app.services.track_feedback import apply_track_feedback, match_recent, recent_labels
+from tests._profile_helpers import delivered_reply
+
 
 def _recent(
-    artist: str, title: str, rec_id: int = 1, message_id: int | None = None
+    artist: str, title: str, rec_id: int = 1, message_id: int = 1
 ) -> RecentRecommendation:
     return RecentRecommendation(id=rec_id, artist=artist, title=title, message_id=message_id)
 
@@ -41,24 +43,9 @@ def test_recent_labels_number_each_reply_from_one_oldest_reply_first():
     ]
 
 
-def test_recent_labels_keep_rows_without_a_reply_in_one_group():
-    """Rows never attached to a message number as a single run, wherever they sit."""
-    recent = [
-        _recent("Second Loose", "Second Song"),
-        _recent("In A Reply", "Reply Song", message_id=1),
-        _recent("First Loose", "First Song"),
-    ]
-
-    assert recent_labels(recent) == [
-        "1. First Loose — First Song",
-        "2. Second Loose — Second Song",
-        "1. In A Reply — Reply Song",
-    ]
-
-
 def test_a_verdict_copied_off_a_label_matches_its_recommendation():
     """The planner copies artist and title out of the line, without the number."""
-    recent = [_recent("Slowdive", "Alison", message_id=1)]
+    recent = [_recent("Slowdive", "Alison")]
     artist, title = recent_labels(recent)[0].split(". ", 1)[1].split(" — ")
 
     assert match_recent([TrackFeedback(artist, title, "positive")], recent) == [
@@ -105,6 +92,7 @@ async def test_a_verdict_on_a_track_never_recommended_records_nothing(db):
     feedback = await apply_track_feedback(
         db,
         999999,
+        1,
         source="deezer",
         source_id="never-recommended",
         sentiment="positive",
@@ -114,13 +102,14 @@ async def test_a_verdict_on_a_track_never_recommended_records_nothing(db):
 
 
 async def test_a_verdict_lands_on_the_recommendation_it_names(db, profile_id):
-    _, recs = await MemoryService(db).save_assistant_message(
-        profile_id, "reply", [_track("Loved Song", "Rec Artist", "d1")]
+    message, recs = await delivered_reply(
+        db, profile_id, [_track("Loved Song", "Rec Artist", "d1")]
     )
 
     feedback = await apply_track_feedback(
         db,
         profile_id,
+        message.conversation_id,
         source="deezer",
         source_id="d1",
         sentiment="positive",
@@ -130,16 +119,35 @@ async def test_a_verdict_lands_on_the_recommendation_it_names(db, profile_id):
     assert (feedback.recommendation_id, feedback.sentiment) == (recs[0].id, "positive")
 
 
-async def test_resubmitting_a_verdict_flips_the_stored_one(db, profile_id):
-    await MemoryService(db).save_assistant_message(
-        profile_id, "reply", [_track("Soured Song", "Rec Artist", "d2")]
+async def test_a_verdict_from_another_chat_records_nothing(db, profile_id):
+    """The same track sits in several chats; a verdict belongs to the card it
+    was tapped on, so a chat it was never shown in resolves to nothing."""
+    await delivered_reply(db, profile_id, [_track("Loved Song", "Rec Artist", "d1")])
+    elsewhere, _ = await delivered_reply(db, profile_id, [])
+
+    feedback = await apply_track_feedback(
+        db,
+        profile_id,
+        elsewhere.conversation_id,
+        source="deezer",
+        source_id="d1",
+        sentiment="positive",
     )
 
+    assert feedback is None
+
+
+async def test_resubmitting_a_verdict_flips_the_stored_one(db, profile_id):
+    message, _ = await delivered_reply(
+        db, profile_id, [_track("Soured Song", "Rec Artist", "d2")]
+    )
+    chat_id = message.conversation_id
+
     liked = await apply_track_feedback(
-        db, profile_id, source="deezer", source_id="d2", sentiment="positive"
+        db, profile_id, chat_id, source="deezer", source_id="d2", sentiment="positive"
     )
     disliked = await apply_track_feedback(
-        db, profile_id, source="deezer", source_id="d2", sentiment="negative"
+        db, profile_id, chat_id, source="deezer", source_id="d2", sentiment="negative"
     )
 
     assert disliked.id == liked.id

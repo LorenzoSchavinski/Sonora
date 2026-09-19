@@ -34,7 +34,7 @@ class RecentRecommendation:
     id: int
     artist: str
     title: str
-    message_id: int | None
+    message_id: int
 
 
 def _utcnow() -> datetime:
@@ -92,61 +92,54 @@ class MemoryService:
 
     # -- conversations / messages ------------------------------------------
 
-    async def _active_conversation(self, profile_id: int) -> Conversation | None:
-        result = await self.db.execute(
-            select(Conversation)
-            .where(Conversation.profile_id == profile_id, Conversation.is_active)
-            .order_by(Conversation.created_at.desc(), Conversation.id.desc())
-            .limit(1)
-        )
-        return result.scalar_one_or_none()
-
-    async def get_or_create_conversation(self, profile_id: int) -> Conversation:
-        conversation = await self._active_conversation(profile_id)
-        if conversation is None:
-            conversation = Conversation(profile_id=profile_id)
-            self.db.add(conversation)
-            await self.db.flush()
-        return conversation
-
-    async def get_recent_messages(self, profile_id: int, limit: int = 4) -> list[Message]:
-        """Last `limit` messages of the active conversation, oldest first."""
-        conversation = await self._active_conversation(profile_id)
-        if conversation is None:
-            return []
+    async def get_recent_messages(
+        self, profile_id: int, conversation_id: int, limit: int = 4
+    ) -> list[Message]:
+        """Last `limit` messages of that chat, oldest first. Scoped by profile
+        too, so a conversation id from elsewhere reads nothing."""
         result = await self.db.execute(
             select(Message)
-            .where(Message.conversation_id == conversation.id)
+            .join(Conversation, Conversation.id == Message.conversation_id)
+            .where(
+                Message.conversation_id == conversation_id,
+                Conversation.profile_id == profile_id,
+            )
             .order_by(Message.created_at.desc(), Message.id.desc())
             .limit(limit)
         )
         return list(reversed(result.scalars().all()))
 
-    async def save_user_message(self, profile_id: int, content: str) -> Message:
-        conversation = await self.get_or_create_conversation(profile_id)
-        message = Message(conversation_id=conversation.id, role="user", content=content)
+    async def save_user_message(self, conversation_id: int, content: str) -> Message:
+        message = Message(conversation_id=conversation_id, role="user", content=content)
         self.db.add(message)
         await self.db.flush()
         return message
 
     async def save_assistant_message(
-        self,
-        profile_id: int,
-        content: str,
-        recommendations: list[dict] | None = None,
-    ) -> tuple[Message, list[Recommendation]]:
-        """Persist the reply and one Recommendation row per recommended track."""
-        conversation = await self.get_or_create_conversation(profile_id)
-        message = Message(conversation_id=conversation.id, role="assistant", content=content)
+        self, conversation_id: int, content: str, proposal_id: int | None = None
+    ) -> Message:
+        """Persist the reply. Its recommendation rows are written separately, by
+        the durable job the same turn enqueued."""
+        message = Message(
+            conversation_id=conversation_id,
+            role="assistant",
+            content=content,
+            proposal_id=proposal_id,
+        )
         self.db.add(message)
         await self.db.flush()
+        return message
 
+    async def save_recommendations(
+        self, profile_id: int, message_id: int, recommendations: list[dict]
+    ) -> list[Recommendation]:
+        """One Recommendation row per track the reply delivered."""
         recs: list[Recommendation] = []
-        for track in recommendations or []:
+        for track in recommendations:
             artist_key, title_key = track_key(track.get("artist", ""), track.get("title", ""))
             rec = Recommendation(
                 profile_id=profile_id,
-                message_id=message.id,
+                message_id=message_id,
                 source=track.get("source", ""),
                 source_id=track.get("source_id"),
                 title=track.get("title", ""),
@@ -165,24 +158,13 @@ class MemoryService:
         if recs:
             await self.db.flush()
         logger.info("[memory] persisted %d recommendation(s)", len(recs))
-        return message, recs
-
-    async def recent_recommendation_labels(self, profile_id: int, limit: int = 50) -> list[str]:
-        """Newest-first "Artist — Title" labels for the query prompt. Display
-        form, not normalized keys — filtering uses active_blocklist."""
-        result = await self.db.execute(
-            select(Recommendation.artist, Recommendation.title)
-            .where(Recommendation.profile_id == profile_id)
-            .order_by(Recommendation.created_at.desc(), Recommendation.id.desc())
-            .limit(limit)
-        )
-        return [f"{artist} — {title}" for artist, title in result.all()]
+        return recs
 
     async def recent_recommendations(
-        self, profile_id: int, limit: int
+        self, profile_id: int, conversation_id: int, limit: int
     ) -> tuple[RecentRecommendation, ...]:
-        """Newest-first recent recommendations, the pool a verdict named in chat
-        is resolved against."""
+        """Newest-first recent recommendations of that chat, the pool a verdict
+        named in it is resolved against."""
         result = await self.db.execute(
             select(
                 Recommendation.id,
@@ -190,7 +172,11 @@ class MemoryService:
                 Recommendation.title,
                 Recommendation.message_id,
             )
-            .where(Recommendation.profile_id == profile_id)
+            .join(Message, Message.id == Recommendation.message_id)
+            .where(
+                Recommendation.profile_id == profile_id,
+                Message.conversation_id == conversation_id,
+            )
             .order_by(Recommendation.created_at.desc(), Recommendation.id.desc())
             .limit(limit)
         )
@@ -396,13 +382,15 @@ class MemoryService:
         return liked, disliked
 
     async def newest_recommendation(
-        self, profile_id: int, source: str, source_id: str
+        self, profile_id: int, conversation_id: int, source: str, source_id: str
     ) -> Recommendation | None:
-        """The session's most recent recommendation of that catalog track."""
+        """The chat's most recent recommendation of that catalog track."""
         result = await self.db.execute(
             select(Recommendation)
+            .join(Message, Message.id == Recommendation.message_id)
             .where(
                 Recommendation.profile_id == profile_id,
+                Message.conversation_id == conversation_id,
                 Recommendation.source == source,
                 Recommendation.source_id == source_id,
             )

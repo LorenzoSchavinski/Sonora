@@ -20,16 +20,19 @@ RECENT_RECOMMENDATIONS_LIMIT = 10
 async def apply_track_feedback(
     db: AsyncSession,
     profile_id: int,
+    conversation_id: int,
     *,
     source: str,
     source_id: str,
     sentiment: str,
     comment: str | None = None,
 ) -> Feedback | None:
-    """Attach a verdict to the profile's newest recommendation of that catalog
-    track, None when it was never recommended here. Commit is the caller's."""
+    """Attach a verdict to that chat's newest recommendation of the catalog
+    track, None when it was never recommended there. Commit is the caller's."""
     memory = MemoryService(db)
-    recommendation = await memory.newest_recommendation(profile_id, source, source_id)
+    recommendation = await memory.newest_recommendation(
+        profile_id, conversation_id, source, source_id
+    )
     if recommendation is None:
         return None
     return await memory.record_feedback(profile_id, recommendation.id, sentiment, comment)
@@ -38,7 +41,7 @@ async def apply_track_feedback(
 def recent_labels(recent: Sequence[RecentRecommendation]) -> list[str]:
     """The recent picks as the planner block lists them: oldest reply first,
     numbered from 1 within each reply. `recent` is newest-first."""
-    replies: dict[int | None, list[RecentRecommendation]] = {}
+    replies: dict[int, list[RecentRecommendation]] = {}
     for recommendation in reversed(recent):
         replies.setdefault(recommendation.message_id, []).append(recommendation)
     return [

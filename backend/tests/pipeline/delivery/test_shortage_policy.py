@@ -9,7 +9,7 @@ import pytest
 from app.catalog.mb_lookup import MusicBrainzUnavailable
 from app.catalog.search.candidate import CandidateTrack
 from app.models.profile import LANGUAGES, UserProfile
-from app.services import recommendation_service, shortage_causes
+from app.services import conversation_service, recommendation_service, shortage_causes
 from app.services.candidate_roles import UNVERIFIED_COUNTRY, UNVERIFIED_GENRE
 from app.services.catalog_verifier import VerificationBatch, VerificationCounts
 from app.services.constraints.model import (
@@ -482,6 +482,7 @@ async def test_proposer_failure_reports_its_funnel_counter_and_marks_the_record(
     record = RequestRecord()
     result = await recommendation_service.generate_recommendations(
         "recommend something", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=_constraints(), record=record,
     )
 
@@ -691,6 +692,7 @@ async def test_discography_outage_is_not_an_artist_without_recordings(db, monkey
     await db.flush()
     result = await recommendation_service.generate_recommendations(
         "more by Björk", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=constraints,
     )
 
@@ -728,6 +730,7 @@ async def test_cleaned_to_zero_reaches_the_responder_as_its_own_cause(db, monkey
     await db.flush()
     result = await recommendation_service.generate_recommendations(
         "recommend something", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=_constraints(),
     )
 
@@ -767,6 +770,7 @@ async def test_a_served_fallback_grounds_a_focus_mb_could_not(db, monkeypatch):
     await db.flush()
     await recommendation_service.generate_recommendations(
         "more by Sobs", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=_constraints(focus=focus),
     )
 
@@ -805,6 +809,7 @@ async def test_an_unreachable_fallback_is_not_an_unknown_artist(db, monkeypatch)
     await db.flush()
     result = await recommendation_service.generate_recommendations(
         "more by Sobs", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=_constraints(focus=focus),
     )
 
@@ -977,6 +982,7 @@ async def test_post_rank_zero_path_routes_into_no_candidates(db, monkeypatch):
     await db.flush()
     result = await recommendation_service.generate_recommendations(
         "recommend something", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=_constraints(),
     )
 

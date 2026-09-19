@@ -42,9 +42,11 @@ from app.services.constraints import hints, seed_resolution
 from app.services.constraints.model import GroundingContext
 from app.services.memory_service import MemoryService
 from app.services.planner import PlanDecision, PlanFlags, ScopedValues
-from tests._profile_helpers import ensure_user
+from tests._profile_helpers import delivered_reply, ensure_user
 
 SESSION = "prompt-content"
+# The chat these builder calls run in; only the pending avoid question keys on it.
+CHAT = 1
 
 
 @pytest.fixture(autouse=True)
@@ -414,11 +416,13 @@ async def _build(case: Case, db, memory) -> tuple[PlanDecision, ConstraintSet]:
     await db.flush()
     profile_id = profile.id
     for artist, title in case.history:
-        await memory.save_assistant_message(
-            profile_id, "reply", [{"artist": artist, "title": title, "source": "deezer"}]
+        await delivered_reply(
+            db, profile_id, [{"artist": artist, "title": title, "source": "deezer"}]
         )
     decision = PlanDecision(flags=PlanFlags(**case.flags))
-    constraints = await build_constraints(decision, profile_id, memory)
+    constraints = await build_constraints(
+        decision, profile_id, memory, conversation_id=CHAT
+    )
     assert isinstance(constraints, ConstraintSet), f"{case.id}: conflict override, no prompt"
     return decision, constraints
 
@@ -445,7 +449,10 @@ async def test_proposer_prompt_lists_confirmed_changes_inside_the_listener_profi
     decision = PlanDecision()
     heading = "Recent confirmed changes (+ added line, - removed line)"
 
-    before = build_proposer_prompt(decision, await build_constraints(decision, profile_id, memory))
+    before = build_proposer_prompt(
+        decision,
+        await build_constraints(decision, profile_id, memory, conversation_id=CHAT),
+    )
     assert heading not in before
 
     db.add(
@@ -458,7 +465,10 @@ async def test_proposer_prompt_lists_confirmed_changes_inside_the_listener_profi
     )
     await db.flush()
 
-    text = build_proposer_prompt(decision, await build_constraints(decision, profile_id, memory))
+    text = build_proposer_prompt(
+        decision,
+        await build_constraints(decision, profile_id, memory, conversation_id=CHAT),
+    )
     assert "newer than the profile they summarize; where they conflict, these win" in text
     assert "    + jazz\n    - rock" in text
     assert (

@@ -186,6 +186,7 @@ async def build_constraints(
     memory: MemoryService,
     record: RequestRecord | None = None,
     *,
+    conversation_id: int,
     language: str = "en",
     lifted_avoid: str | None = None,
 ) -> ConstraintSet | ConflictOverride:
@@ -204,7 +205,7 @@ async def build_constraints(
     ]
     avoided = _avoided_genre(flags.genres_wanted.values, profile_avoid)
     if avoided is not None:
-        remember(profile_id, avoided)
+        remember(profile_id, conversation_id, avoided)
         return ConflictOverride(
             followup_question=text("conflict_avoid", language).format(genre=avoided),
             reason="avoid_conflict",

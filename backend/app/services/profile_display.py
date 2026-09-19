@@ -2,7 +2,7 @@
 English canonical, display_text_pt its line-by-line translation."""
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from app.models.profile import UserProfile
@@ -85,19 +85,31 @@ async def translation_values(
     return {}
 
 
-async def shown_diff(profile: UserProfile | None, diff: ProfileDiff) -> ProfileDiff:
-    """The diff as the user reads it: lines the profile holds map onto their
-    translation, new lines are translated; feature moves stay English."""
+async def shown_diffs(
+    profile: UserProfile | None, diffs: Sequence[ProfileDiff]
+) -> list[ProfileDiff]:
+    """The diffs as the user reads them: lines the profile holds map onto their
+    translation, new lines are translated; feature moves stay English. Every new
+    line across the diffs goes in one translation call."""
     if profile is None or not _translated(profile):
-        return diff
+        return list(diffs)
     shown = dict(zip(display_lines(profile.display_text), display_lines(profile.display_text_pt)))
-    new = [line for line in diff.added if line not in shown]
-    shown |= dict(zip(new, await translate_lines(new, "pt-BR") or new))
-    return replace(
-        diff,
-        added=tuple(shown[line] for line in diff.added),
-        removed=tuple(shown.get(line, line) for line in diff.removed),
+    new = list(
+        dict.fromkeys(line for diff in diffs for line in diff.added if line not in shown)
     )
+    shown |= dict(zip(new, await translate_lines(new, "pt-BR") or new))
+    return [
+        replace(
+            diff,
+            added=tuple(shown[line] for line in diff.added),
+            removed=tuple(shown.get(line, line) for line in diff.removed),
+        )
+        for diff in diffs
+    ]
+
+
+async def shown_diff(profile: UserProfile | None, diff: ProfileDiff) -> ProfileDiff:
+    return (await shown_diffs(profile, [diff]))[0]
 
 
 async def english_edit(

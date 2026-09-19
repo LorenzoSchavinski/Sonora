@@ -364,6 +364,7 @@ async def _plan_via_fallback(
 
 async def plan(
     profile_id: int,
+    conversation_id: int,
     user_message: str,
     db: AsyncSession,
     record: RequestRecord | None = None,
@@ -377,7 +378,7 @@ async def plan(
     memory = MemoryService(db)
     # Read before this request enters the durable conversation, so the message
     # being planned never appears in its own context window.
-    recent = await memory.get_recent_messages(profile_id)
+    recent = await memory.get_recent_messages(profile_id, conversation_id)
     profile = await db.get(UserProfile, profile_id)
     language = "en" if profile is None else profile.language
 

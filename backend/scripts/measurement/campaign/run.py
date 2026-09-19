@@ -27,7 +27,12 @@ from app.config import get_settings  # noqa: E402
 from app.database import SessionLocal  # noqa: E402
 from app.llm.roles import role_assignment  # noqa: E402
 from app.logging_config import configure_logging  # noqa: E402
-from app.services import planner, profile_service, recommendation_service  # noqa: E402
+from app.services import (  # noqa: E402
+    conversation_service,
+    planner,
+    profile_service,
+    recommendation_service,
+)
 from app.services.constraints import ConflictOverride, build_constraints  # noqa: E402
 from app.services.memory_service import MemoryService  # noqa: E402
 from app.services.request_telemetry import (  # noqa: E402
@@ -195,9 +200,12 @@ async def run_turn(unit: Unit, record: RequestRecord, alias_mode: str) -> list[s
                         f"the campaign materializes on start, so the fixtures were "
                         f"torn down mid-run"
                     )
+                conversation = await conversation_service.create_or_reuse_draft(
+                    db, profile.id
+                )
                 with record.stage("planner"):
                     decision = await planner.plan(
-                        profile.id, unit.case.prompt, db, record
+                        profile.id, conversation.id, unit.case.prompt, db, record
                     )
                 if decision.fallback_reason == "provider_error":
                     raise ProviderOutage("planner outage after retries")
@@ -211,6 +219,7 @@ async def run_turn(unit: Unit, record: RequestRecord, alias_mode: str) -> list[s
                             profile.id,
                             MemoryService(db),
                             record,
+                            conversation_id=conversation.id,
                         )
                     if isinstance(constraints, ConflictOverride):
                         # The row records the action actually answered, same as the route.
@@ -218,7 +227,7 @@ async def run_turn(unit: Unit, record: RequestRecord, alias_mode: str) -> list[s
                         record.conflict_override = constraints.reason
                         return []
                     await recommendation_service.generate_recommendations(
-                        unit.case.prompt, None, profile.id, db,
+                        unit.case.prompt, None, profile.id, db, conversation,
                         plan=decision, constraints=constraints, record=record,
                     )
                     if record.funnel.get("proposer_failed"):

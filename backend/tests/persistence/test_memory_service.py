@@ -6,7 +6,10 @@ from sqlalchemy.exc import IntegrityError
 
 from app.catalog.text_normalize import track_key
 from app.models.feedback import Feedback
+from app.services import conversation_service
 from app.services.memory_service import MemoryService
+from tests._profile_helpers import delivered_reply
+
 
 def _track(title: str, artist: str, **extra) -> dict:
     return {
@@ -27,15 +30,24 @@ async def other_profile_id(make_profile):
     return await make_profile("other-session")
 
 
-async def test_messages_order_and_limit(db, profile_id):
-    """Recent-message labels come back oldest-to-newest, capped at the limit —
-    the order the user sees replayed back in the chat history."""
+@pytest.fixture
+async def chat_id(db, profile_id) -> int:
+    return (await conversation_service.create_or_reuse_draft(db, profile_id)).id
+
+
+async def test_messages_are_scoped_to_their_chat_and_capped(db, profile_id, chat_id):
+    """Recent messages come back oldest-to-newest within one chat, capped at the
+    limit: another chat's turns are not this one's context."""
     svc = MemoryService(db)
     for i in range(6):
-        await svc.save_user_message(profile_id, f"msg {i}")
-    recent = await svc.get_recent_messages(profile_id, limit=4)
+        await svc.save_user_message(chat_id, f"msg {i}")
+    other_chat = await conversation_service.create_or_reuse_draft(db, profile_id)
+    await svc.save_user_message(other_chat.id, "elsewhere")
+
+    recent = await svc.get_recent_messages(profile_id, chat_id, limit=4)
+
     assert [m.content for m in recent] == ["msg 2", "msg 3", "msg 4", "msg 5"]
-    assert await svc.get_recent_messages(999999) == []
+    assert await svc.get_recent_messages(999999, chat_id) == []
 
 
 async def test_blocklist_includes_recent_seen_and_recs(db, profile_id, other_profile_id):
@@ -43,7 +55,7 @@ async def test_blocklist_includes_recent_seen_and_recs(db, profile_id, other_pro
     next batch — the "don't repeat yourself" guarantee the user notices."""
     svc = MemoryService(db)
     await svc.add_seen_tracks(profile_id, [_track("Seen Song", "Seen Artist")])
-    await svc.save_assistant_message(profile_id, "reply", [_track("Rec Song", "Rec Artist")])
+    await delivered_reply(db, profile_id, [_track("Rec Song", "Rec Artist")])
     blocklist = await svc.active_blocklist(profile_id)
     assert ("seen artist", "seen song") in blocklist
     assert ("rec artist", "rec song") in blocklist
@@ -51,26 +63,38 @@ async def test_blocklist_includes_recent_seen_and_recs(db, profile_id, other_pro
     assert await svc.active_blocklist(other_profile_id) == set()
 
 
-async def test_recent_recommendations_come_back_newest_first_and_capped(db, profile_id, other_profile_id):
-    """The pool a verdict named in chat resolves against: this session's latest
-    picks, newest first, carrying what a verdict is written against."""
+async def test_a_recommendation_in_another_chat_still_blocks(db, profile_id, chat_id):
+    """The blocklist is the whole session's: never recommending a track twice
+    holds across chats, even though a verdict can only name one chat's picks."""
     svc = MemoryService(db)
-    first_reply, first_recs = await svc.save_assistant_message(
-        profile_id, "reply", [_track("First Song", "First Artist")]
-    )
-    second_reply, second_recs = await svc.save_assistant_message(
-        profile_id,
-        "reply",
-        [
-            _track("Second Song", "Second Artist"),
-            _track("Third Song", "Third Artist"),
-        ],
-    )
-    await svc.save_assistant_message(
-        other_profile_id, "reply", [_track("Their Song", "Their Artist")]
+    await delivered_reply(
+        db, profile_id, [_track("Elsewhere Song", "Elsewhere Artist")]
     )
 
-    recent = await svc.recent_recommendations(profile_id, 10)
+    assert track_key("Elsewhere Artist", "Elsewhere Song") in await svc.active_blocklist(
+        profile_id
+    )
+    assert await svc.recent_recommendations(profile_id, chat_id, 10) == ()
+
+
+async def test_recent_recommendations_come_back_newest_first_and_capped(
+    db, profile_id, chat_id, other_profile_id
+):
+    """The pool a verdict named in chat resolves against: this chat's latest
+    picks, newest first, carrying what a verdict is written against."""
+    svc = MemoryService(db)
+    first_reply, first_recs = await delivered_reply(
+        db, profile_id, [_track("First Song", "First Artist")], conversation_id=chat_id
+    )
+    second_reply, second_recs = await delivered_reply(
+        db,
+        profile_id,
+        [_track("Second Song", "Second Artist"), _track("Third Song", "Third Artist")],
+        conversation_id=chat_id,
+    )
+    await delivered_reply(db, other_profile_id, [_track("Their Song", "Their Artist")])
+
+    recent = await svc.recent_recommendations(profile_id, chat_id, 10)
 
     assert [(r.artist, r.title) for r in recent] == [
         ("Third Artist", "Third Song"),
@@ -83,16 +107,18 @@ async def test_recent_recommendations_come_back_newest_first_and_capped(db, prof
         first_recs[0].id,
     ]
     assert [r.message_id for r in recent] == [second_reply.id, second_reply.id, first_reply.id]
-    assert [r.title for r in await svc.recent_recommendations(profile_id, 1)] == ["Third Song"]
-    assert await svc.recent_recommendations(999999, 10) == ()
+    assert [r.title for r in await svc.recent_recommendations(profile_id, chat_id, 1)] == [
+        "Third Song"
+    ]
+    assert await svc.recent_recommendations(999999, chat_id, 10) == ()
 
 
 async def test_positive_feedback_lifts_an_earlier_rejection(db, profile_id):
     """The user changed their mind: a later thumbs-up releases the track from
     the rejection block, even though the recommendation is past decay."""
     svc = MemoryService(db)
-    _, recs = await svc.save_assistant_message(
-        profile_id, "reply", [_track("Hated Song", "Hated Artist")]
+    _, recs = await delivered_reply(
+        db, profile_id, [_track("Hated Song", "Hated Artist")]
     )
     rec = recs[0]
     rec.created_at = _old(months=24)
@@ -111,8 +137,8 @@ async def test_negative_feedback_blocks_a_previously_liked_track(db, profile_id)
     """The flip the other way: a thumbs-down over an earlier thumbs-up rejects
     the track for good, past the seen-track decay window."""
     svc = MemoryService(db)
-    _, recs = await svc.save_assistant_message(
-        profile_id, "reply", [_track("Soured Song", "Soured Artist")]
+    _, recs = await delivered_reply(
+        db, profile_id, [_track("Soured Song", "Soured Artist")]
     )
     rec = recs[0]
     rec.created_at = _old(months=24)
@@ -129,9 +155,9 @@ async def test_artist_sentiments_net_per_artist_within_the_session(db, profile_i
     """Every verdict on an artist stacks into one net score the ranker nudges
     with, and another session's ratings never leak into it."""
     svc = MemoryService(db)
-    _, recs = await svc.save_assistant_message(
+    _, recs = await delivered_reply(
+        db,
         profile_id,
-        "reply",
         [
             _track("A One", "Artist A"),
             _track("A Two", "Artist A"),
@@ -142,8 +168,8 @@ async def test_artist_sentiments_net_per_artist_within_the_session(db, profile_i
     await svc.record_feedback(profile_id, recs[1].id, "positive")
     await svc.record_feedback(profile_id, recs[2].id, "negative")
 
-    _, other_recs = await svc.save_assistant_message(
-        other_profile_id, "reply", [_track("A Three", "Artist A")]
+    _, other_recs = await delivered_reply(
+        db, other_profile_id, [_track("A Three", "Artist A")]
     )
     await svc.record_feedback(other_profile_id, other_recs[0].id, "negative")
 
@@ -153,8 +179,7 @@ async def test_artist_sentiments_net_per_artist_within_the_session(db, profile_i
 
 async def test_the_sentiment_check_refuses_an_unknown_verdict(db, profile_id):
     """The table itself holds the vocabulary, not only record_feedback."""
-    svc = MemoryService(db)
-    _, recs = await svc.save_assistant_message(profile_id, "reply", [_track("Song", "Artist")])
+    _, recs = await delivered_reply(db, profile_id, [_track("Song", "Artist")])
     db.add(Feedback(profile_id=profile_id, recommendation_id=recs[0].id, sentiment="mixed"))
 
     with pytest.raises(IntegrityError):
@@ -165,8 +190,8 @@ async def test_feedback_reads_skip_verdicts_outside_the_vocabulary(db, profile_i
     """The reads key on the vocabulary too, so a row that slipped past the
     CHECK counts nowhere rather than as a dislike."""
     svc = MemoryService(db)
-    _, recs = await svc.save_assistant_message(
-        profile_id, "reply", [_track("Good Song", "Artist A"), _track("Odd Song", "Artist A")]
+    _, recs = await delivered_reply(
+        db, profile_id, [_track("Good Song", "Artist A"), _track("Odd Song", "Artist A")]
     )
     await svc.record_feedback(profile_id, recs[0].id, "positive")
     # Lifted on this connection only, to plant the row the CHECK refuses.
@@ -182,14 +207,14 @@ async def test_feedback_reads_skip_verdicts_outside_the_vocabulary(db, profile_i
 async def test_feedback_count_since_windows_on_the_cutoff_and_the_session(db, profile_id, other_profile_id):
     """Only verdicts recorded after the cutoff, and never another session's."""
     svc = MemoryService(db)
-    _, recs = await svc.save_assistant_message(
-        profile_id, "reply", [_track("Old Song", "Old Artist"), _track("New Song", "New Artist")]
+    _, recs = await delivered_reply(
+        db, profile_id, [_track("Old Song", "Old Artist"), _track("New Song", "New Artist")]
     )
     old = await svc.record_feedback(profile_id, recs[0].id, "positive")
     old.created_at = _old(months=3)
     await svc.record_feedback(profile_id, recs[1].id, "negative")
-    _, other_recs = await svc.save_assistant_message(
-        other_profile_id, "reply", [_track("Other Song", "Other Artist")]
+    _, other_recs = await delivered_reply(
+        db, other_profile_id, [_track("Other Song", "Other Artist")]
     )
     await svc.record_feedback(other_profile_id, other_recs[0].id, "positive")
     await db.flush()
@@ -203,9 +228,9 @@ async def test_feedback_count_since_windows_on_the_cutoff_and_the_session(db, pr
 async def test_feedback_tracks_since_splits_the_verdicts_newest_first(db, profile_id, other_profile_id):
     """Each side is its own newest-first capped list, with genres inline."""
     svc = MemoryService(db)
-    _, recs = await svc.save_assistant_message(
+    _, recs = await delivered_reply(
+        db,
         profile_id,
-        "reply",
         [
             _track("First Like", "Liked Artist", genres=["Jazz", "Bebop"]),
             _track("Second Like", "Liked Artist"),
@@ -214,8 +239,8 @@ async def test_feedback_tracks_since_splits_the_verdicts_newest_first(db, profil
     )
     for rec, sentiment in zip(recs, ("positive", "positive", "negative")):
         await svc.record_feedback(profile_id, rec.id, sentiment)
-    _, other_recs = await svc.save_assistant_message(
-        other_profile_id, "reply", [_track("Other Like", "Other Artist")]
+    _, other_recs = await delivered_reply(
+        db, other_profile_id, [_track("Other Like", "Other Artist")]
     )
     await svc.record_feedback(other_profile_id, other_recs[0].id, "positive")
 
@@ -235,8 +260,8 @@ async def test_feedback_tracks_since_splits_the_verdicts_newest_first(db, profil
 async def test_feedback_tracks_since_drops_verdicts_before_the_cutoff(db, profile_id):
     """Only what was rated after the last rewrite feeds the next one."""
     svc = MemoryService(db)
-    _, recs = await svc.save_assistant_message(
-        profile_id, "reply", [_track("Old Song", "Old Artist"), _track("New Song", "New Artist")]
+    _, recs = await delivered_reply(
+        db, profile_id, [_track("Old Song", "Old Artist"), _track("New Song", "New Artist")]
     )
     old = await svc.record_feedback(profile_id, recs[0].id, "positive")
     old.created_at = _old(months=3)
@@ -254,8 +279,8 @@ async def test_resubmitted_feedback_updates_a_single_row(db, profile_id):
     """Re-rating the same recommendation overwrites the stored verdict instead
     of stacking a second row behind the unique constraint."""
     svc = MemoryService(db)
-    _, recs = await svc.save_assistant_message(
-        profile_id, "reply", [_track("Twice Song", "Twice Artist")]
+    _, recs = await delivered_reply(
+        db, profile_id, [_track("Twice Song", "Twice Artist")]
     )
     rec = recs[0]
 

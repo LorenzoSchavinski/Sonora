@@ -1,10 +1,11 @@
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Literal
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.utc_time import utc_now
 
 # "chat" and "edit" both count as accepted additions toward the rewrite window;
 # "rewrite" closes a window and anchors the next.
@@ -20,10 +21,6 @@ def _in_list(vocabulary: frozenset[str]) -> str:
     """Sorted, so the text matches the literals migration 0003 and the frozen
     head metadata spell out."""
     return ", ".join(f"'{value}'" for value in sorted(vocabulary))
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 class ProfileProposal(Base):
@@ -63,10 +60,14 @@ class ProfileProposal(Base):
     diff: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=_utc_now,
+        default=utc_now,
         server_default=text("CURRENT_TIMESTAMP"),
         nullable=False,
     )
     resolved_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    # The conversation the proposal was made in; None for a hand edit or a rewrite.
+    conversation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("conversations.id"), nullable=True
     )

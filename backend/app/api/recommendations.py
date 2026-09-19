@@ -15,8 +15,15 @@ from app.api.identity import get_profile_id
 from app.catalog.mb_lookup import MusicBrainzUnavailable
 from app.database import get_db
 from app.llm.fallback_telemetry import drain_counts
+from app.models.conversation import Conversation
 from app.models.profile import UserProfile
-from app.services import planner, profile_service, recommendation_service, responder
+from app.services import (
+    conversation_service,
+    planner,
+    profile_service,
+    recommendation_service,
+    responder,
+)
 from app.services.constraints import ConflictOverride, build_constraints
 from app.services.constraints.pending_conflict import confirms, take
 from app.services.fuzzy_genre import genres_overlap
@@ -55,6 +62,7 @@ _INTERNAL_FAILURE = "Internal server error."
 
 
 class RecommendationsRequest(BaseModel):
+    conversation_id: int
     message: str
     limit: int | None = Field(None)
 
@@ -68,9 +76,15 @@ class RecommendationsRequest(BaseModel):
         return value
 
 
-def _envelope(summary: str) -> dict:
+def _envelope(summary: str, conversation_id: int, message_id: int | None) -> dict:
     """The recommend response shape with no items, for every other action."""
-    return {"items": [], "summary": summary, "source_counts": {}}
+    return {
+        "items": [],
+        "summary": summary,
+        "source_counts": {},
+        "conversation_id": conversation_id,
+        "message_id": message_id,
+    }
 
 
 def _record_response_status(record: RequestRecord) -> str:
@@ -110,21 +124,29 @@ async def _run_persistence_enqueue(
 
 
 async def _reply(
-    memory: MemoryService,
     db: AsyncSession,
+    conversation: Conversation,
     profile_id: int,
     summary: str,
     record: RequestRecord,
     *,
-    user_message: str | None = None,
+    user_message: str,
+    proposal_id: int | None = None,
     outbox=None,
 ) -> dict:
-    """Persist the assistant reply (no recommendation rows) and wrap it.
+    """Write the turn into the transcript and wrap the reply.
 
     no_persist suppresses the write only; the listener still gets the reply.
     """
     _fold_request_counters(record)
     record.set_response_delivery([])
+    message_id = (
+        await conversation_service.record_turn(
+            db, conversation, user_message, summary, proposal_id=proposal_id
+        )
+        if persisting(record)
+        else None
+    )
     try:
         await _run_persistence_enqueue(
             record,
@@ -133,12 +155,8 @@ async def _reply(
                 db=db,
                 persistence_payload={
                     "kind": "assistant_response",
-                    **(
-                        {"user_message": {"content": user_message}}
-                        if user_message is not None
-                        else {}
-                    ),
-                    "assistant_message": {"content": summary},
+                    "conversation_id": conversation.id,
+                    "message_id": message_id,
                     "recommendations": [],
                 },
                 outbox=outbox,
@@ -152,13 +170,14 @@ async def _reply(
             "(request_id=%s)",
             record.request_id,
         )
-    return _envelope(summary)
+    return _envelope(summary, conversation.id, message_id)
 
 
 async def _chitchat_text(
     message: str,
     memory: MemoryService,
     profile_id: int,
+    conversation_id: int,
     record: RequestRecord,
     language: str,
 ) -> str:
@@ -166,9 +185,9 @@ async def _chitchat_text(
 
     Same retry, backoff and fallback chain as the recommend modes.
     """
-    recent = await memory.get_recent_messages(profile_id)
-    # plan() already persisted this turn, so the tail of the history is the
-    # message being answered — it belongs in the prompt only as the current one.
+    recent = await memory.get_recent_messages(profile_id, conversation_id)
+    # A turn that died after writing its question left the transcript ending on
+    # that message; it belongs in the prompt only as the current one.
     if recent and recent[-1].role == "user" and recent[-1].content == message:
         recent = recent[:-1]
     try:
@@ -185,38 +204,30 @@ async def _chitchat_text(
         return text("chitchat_fallback", language)
 
 
-async def _enqueue_failed_user_message(
+async def _save_failed_user_message(
     message: str,
-    profile_id: int,
+    conversation: Conversation,
     db: AsyncSession,
     record: RequestRecord,
 ) -> None:
-    """Keep a failed turn's user message durable without inventing a reply."""
+    """Keep a failed turn's user message in the transcript without inventing a
+    reply. Nothing to write once the turn already recorded itself."""
     if (
-        not message
+        not persisting(record)
         or _record_response_status(record) != "not_delivered"
         or _record_persistence_state(record) != "not_started"
     ):
         return
-    finalize = getattr(record, "finalize", None)
-    if not callable(finalize):
-        return
-    _fold_request_counters(record)
     try:
-        await _run_persistence_enqueue(
-            record,
-            lambda: finalize(
-                profile_id=profile_id,
-                db=db,
-                persistence_payload={
-                    "kind": "user_message_only",
-                    "user_message": {"content": message},
-                    "recommendations": [],
-                },
-            ),
-        )
-    except PersistenceEnqueueError:
-        logger.warning("failed turn user message could not be enqueued")
+        await MemoryService(db).save_user_message(conversation.id, message)
+        conversation_service.set_title_if_empty(conversation, message)
+        conversation_service.touch(conversation)
+        await db.commit()
+    except SQLAlchemyError:
+        # The turn already failed; the database it failed on cannot keep its
+        # question either.
+        await db.rollback()
+        logger.warning("failed turn user message could not be written")
 
 
 @router.post("")
@@ -236,6 +247,13 @@ async def recommend(
             pending = (
                 None if profile is None else await ProposalService(db).pending(profile_id)
             )
+            conversation = (
+                None
+                if profile is None
+                else await conversation_service.get_owned(
+                    db, profile_id, payload.conversation_id
+                )
+            )
     except HTTPException:
         record.emit()
         raise
@@ -245,13 +263,11 @@ async def recommend(
         raise
     except SQLAlchemyError as exc:
         record.failed(exc)
-        await _enqueue_failed_user_message(message, profile_id, db, record)
         record.emit()
         logger.warning("initial profile lookup failed: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail=_DATABASE_FAILURE) from exc
     except BaseException as exc:
         record.failed(exc)
-        await _enqueue_failed_user_message(message, profile_id, db, record)
         record.emit()
         logger.exception("initial profile lookup failed")
         raise HTTPException(status_code=500, detail=_INTERNAL_FAILURE) from exc
@@ -275,13 +291,15 @@ async def recommend(
         # Emitted in the `finally`, not at any single exit: every planner action
         # owes exactly one row.
         try:
-            return await _planned_reply(message, payload.limit, profile_id, db, record, profile)
+            return await _planned_reply(
+                message, payload.limit, profile_id, db, record, profile, conversation
+            )
         except BaseException as exc:
             # A turn that crashed or was cancelled emits a row like any other;
             # without this it would count as completed, with partial timings.
             record.failed(exc)
             if not isinstance(exc, asyncio.CancelledError):
-                await _enqueue_failed_user_message(message, profile_id, db, record)
+                await _save_failed_user_message(message, conversation, db, record)
             raise
         finally:
             # Per-request LLM tallies live in request-scoped ContextVars; folded
@@ -315,11 +333,15 @@ async def recommend(
 
 
 def _confirmed_avoid(
-    profile_id: int, message: str, decision: PlanDecision, record: RequestRecord
+    profile_id: int,
+    conversation_id: int,
+    message: str,
+    decision: PlanDecision,
+    record: RequestRecord,
 ) -> tuple[PlanDecision, str | None]:
     """The avoid term the listener just said yes to, with the turn made a recommend
     carrying it: a bare "sim" gives the planner no cue to flag."""
-    term = take(profile_id)
+    term = take(profile_id, conversation_id)
     if term is None or not confirms(message):
         return decision, None
     wanted = decision.flags.genres_wanted
@@ -341,6 +363,7 @@ async def _recommend(
     profile_id: int,
     db: AsyncSession,
     record: RequestRecord,
+    conversation: Conversation,
     preferred_catalog: str,
     language: str,
     lifted_avoid: str | None,
@@ -350,6 +373,7 @@ async def _recommend(
     with record.stage("constraint_builder"):
         constraints = await build_constraints(
             decision, profile_id, memory, record,
+            conversation_id=conversation.id,
             language=language, lifted_avoid=lifted_avoid,
         )
     # The builder's conflict override is authoritative: same ask_followup
@@ -358,15 +382,15 @@ async def _recommend(
         record.planner_action = "ask_followup"
         record.conflict_override = constraints.reason
         return await _reply(
-            memory,
             db,
+            conversation,
             profile_id,
             constraints.followup_question,
             record,
             user_message=message,
         )
     return await recommendation_service.generate_recommendations(
-        message, limit, profile_id, db,
+        message, limit, profile_id, db, conversation,
         plan=decision, constraints=constraints, record=record,
         preferred_catalog=preferred_catalog, language=language,
     )
@@ -403,6 +427,7 @@ async def _planned_reply(
     db: AsyncSession,
     record: RequestRecord,
     profile: UserProfile,
+    conversation: Conversation,
 ) -> dict:
     """The message-carrying route: plan, then the pipeline or a fixed reply."""
     preferred_catalog, language = profile.preferred_catalog, profile.language
@@ -428,11 +453,16 @@ async def _planned_reply(
             )
             recent = ()
         else:
-            recent = await memory.recent_recommendations(profile_id, RECENT_RECOMMENDATIONS_LIMIT)
+            recent = await memory.recent_recommendations(
+                profile_id, conversation.id, RECENT_RECOMMENDATIONS_LIMIT
+            )
         decision = await planner.plan(
-            profile_id, message, db, record, recent_recommendations=recent_labels(recent)
+            profile_id, conversation.id, message, db, record,
+            recent_recommendations=recent_labels(recent),
         )
-    decision, lifted_avoid = _confirmed_avoid(profile_id, message, decision, record)
+    decision, lifted_avoid = _confirmed_avoid(
+        profile_id, conversation.id, message, decision, record
+    )
     # A verdict rides along whatever the turn asked for, so it lands before the
     # action branch and its result travels on every reply.
     rewrite_fields = rewrite_response_fields(
@@ -441,7 +471,7 @@ async def _planned_reply(
 
     if decision.action == "recommend":
         reply = await _recommend(
-            decision, message, limit, profile_id, db, record,
+            decision, message, limit, profile_id, db, record, conversation,
             preferred_catalog, language, lifted_avoid,
         )
         return reply | rewrite_fields
@@ -449,8 +479,8 @@ async def _planned_reply(
     if decision.action == "ask_followup":
         question = decision.followup_question or text("fallback_followup", language)
         reply = await _reply(
-            memory,
             db,
+            conversation,
             profile_id,
             question,
             record,
@@ -469,8 +499,8 @@ async def _planned_reply(
             record.degraded = True
         if updated is None or updated.is_noop:
             reply = await _reply(
-                memory,
                 db,
+                conversation,
                 profile_id,
                 text("profile_apology" if updated is None else "profile_nothing_new", language),
                 record,
@@ -479,19 +509,22 @@ async def _planned_reply(
             return reply | rewrite_fields
         shown = await shown_diff(profile, updated.diff)
         proposal = await ProposalService(db).propose(
-            profile_id, updated, kind="chat", summary="\n".join(shown.lines())
+            profile_id,
+            updated,
+            kind="chat",
+            summary="\n".join(shown.lines()),
+            conversation_id=conversation.id,
         )
-        if persisting(record):
-            # Before the reply is enqueued: it announces a proposal the next turn
-            # must already be able to read.
-            await db.commit()
+        # The reply's own transcript write commits the proposal with it, so the
+        # message announcing it can carry its id.
         reply = await _reply(
-            memory,
             db,
+            conversation,
             profile_id,
             text("profile_proposal", language).format(summary=proposal.summary),
             record,
             user_message=message,
+            proposal_id=proposal.id,
         )
         return reply | {"proposal": proposal_fields(proposal, shown)} | rewrite_fields
 
@@ -501,18 +534,20 @@ async def _planned_reply(
         record.outcome = "error"
         record.error = "planner_provider_outage"
         reply = await _reply(
-            memory,
             db,
+            conversation,
             profile_id,
             text("outage_apology", language),
             record,
             user_message=message,
         )
         return reply | rewrite_fields
-    chitchat = await _chitchat_text(message, memory, profile_id, record, language)
+    chitchat = await _chitchat_text(
+        message, memory, profile_id, conversation.id, record, language
+    )
     reply = await _reply(
-        memory,
         db,
+        conversation,
         profile_id,
         chitchat,
         record,

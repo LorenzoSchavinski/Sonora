@@ -106,11 +106,14 @@ async def test_wrong_planner_action_fails_grid_gate(monkeypatch):
         async def __aexit__(self, *args):
             return None
 
-    class _FakeProfile:
+    class _FakeRow:
         id = 1
 
     async def fake_profile(*args, **kwargs):
-        return _FakeProfile()
+        return _FakeRow()
+
+    async def fake_draft(*args, **kwargs):
+        return _FakeRow()
 
     async def fake_plan(*args, **kwargs):
         return PlanDecision(action="ask_followup")
@@ -122,6 +125,9 @@ async def test_wrong_planner_action_fails_grid_gate(monkeypatch):
 
     monkeypatch.setattr(campaign_run, "SessionLocal", lambda: FakeSession())
     monkeypatch.setattr(campaign_run.profile_service, "get_profile", fake_profile)
+    monkeypatch.setattr(
+        campaign_run.conversation_service, "create_or_reuse_draft", fake_draft
+    )
     monkeypatch.setattr(campaign_run.planner, "plan", fake_plan)
     monkeypatch.setattr(
         campaign_run.recommendation_service,
@@ -227,6 +233,8 @@ def offline_resolution(monkeypatch):
 @pytest.mark.parametrize("tag", sorted(_CONFLICT_DECISIONS))
 async def test_contradictory_flags_hit_the_conflict_validator(db, offline_resolution, tag):
     decision, reason = _CONFLICT_DECISIONS[tag]
-    out = await build_constraints(decision, "campaign-conflict-test", MemoryService(db))
+    out = await build_constraints(
+        decision, "campaign-conflict-test", MemoryService(db), conversation_id=1
+    )
     assert isinstance(out, ConflictOverride)
     assert out.reason == reason
