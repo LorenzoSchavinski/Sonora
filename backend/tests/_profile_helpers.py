@@ -50,6 +50,15 @@ async def ensure_user(db, user_id: str) -> str:
     return user_id
 
 
+async def commit_user(session_factory, user_id: str) -> str:
+    """A committed User row: a generation job runs on its own session and cannot
+    see what the test session has only flushed."""
+    async with session_factory() as session:
+        session.add(User(id=user_id, email=f"{user_id}@test", password_hash="x"))
+        await session.commit()
+    return user_id
+
+
 async def rock_profile(db, user_id: str, **fields) -> UserProfile:
     """A version-1 profile whose summary is one line of rock, any field overridden."""
     await ensure_user(db, user_id)

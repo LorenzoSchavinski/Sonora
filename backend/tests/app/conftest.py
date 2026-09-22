@@ -4,6 +4,7 @@ import pytest
 
 from app import main
 from app.database import get_db
+from tests._generation_binding import configured_generation_jobs
 
 FIXTURE_EMAIL = "fixture@example.com"
 FIXTURE_PASSWORD = "fixture-password"
@@ -22,6 +23,17 @@ async def client(db, session_factory, monkeypatch):
             yield http
     finally:
         main.app.dependency_overrides.pop(get_db, None)
+
+
+@pytest.fixture
+async def jobs(session_factory):
+    """Generation jobs on the test database, with the profile writer stubbed."""
+
+    async def write_profile(_messages, _source):
+        return {"profile_text": "likes jazz", "display_text": "jazz"}
+
+    async with configured_generation_jobs(session_factory, write_profile) as jobs:
+        yield jobs
 
 
 @pytest.fixture

@@ -235,6 +235,22 @@ async def get_profile(db: AsyncSession, user_id: str) -> UserProfile | None:
     return profile
 
 
+def serialize_profile(profile: UserProfile) -> dict:
+    """The profile body every read route and the generation job's result carry."""
+    try:
+        taste_features = json.loads(profile.taste_features) if profile.taste_features else {}
+    except ValueError:
+        taste_features = {}
+    return {
+        "profile_text": profile.profile_text,
+        "display_text": shown_display_text(profile),
+        "taste_features": taste_features,
+        "profile_version": profile.profile_version,
+        "preferred_catalog": profile.preferred_catalog,
+        "language": profile.language,
+    }
+
+
 def _warn_off_vocabulary(user_id: str, features: dict) -> None:
     """Warn when normalized profile vocabulary falls outside the controls."""
     for field, vocab in (("genres", _GENRES_VOCAB), ("instruments", _INSTRUMENTS_VOCAB)):
