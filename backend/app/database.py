@@ -39,7 +39,7 @@ class Base(DeclarativeBase):
 
 
 SCHEMA_BASELINE = "0001"
-SCHEMA_HEAD = "0009"
+SCHEMA_HEAD = "0010"
 MIGRATION_COMMAND = "uv run python backend/alembic/migrate.py"
 
 
@@ -554,6 +554,59 @@ def _define_0009_conversation_titles_and_links(metadata: MetaData) -> None:
     )
 
 
+def _define_0010_generation_jobs(metadata: MetaData) -> None:
+    """Profile generation becomes a durable job carrying its own progress."""
+    Table(
+        "generation_jobs",
+        metadata,
+        Column("id", String(length=36), nullable=False),
+        Column("user_id", String(length=36), nullable=False),
+        Column("source", String(length=16), nullable=False),
+        Column(
+            "status",
+            String(length=16),
+            server_default=text("'queued'"),
+            nullable=False,
+        ),
+        Column("stage", String(length=16), nullable=True),
+        Column("done", Integer(), server_default=text("0"), nullable=False),
+        Column("total", Integer(), nullable=True),
+        Column("payload", JSON(), nullable=False),
+        Column("result", JSON(), nullable=True),
+        Column("error", JSON(), nullable=True),
+        Column(
+            "created_at",
+            DateTime(timezone=True),
+            server_default=text("CURRENT_TIMESTAMP"),
+            nullable=False,
+        ),
+        Column(
+            "updated_at",
+            DateTime(timezone=True),
+            server_default=text("CURRENT_TIMESTAMP"),
+            nullable=False,
+        ),
+        ForeignKeyConstraint(["user_id"], ["users.id"]),
+        # Literals, not the model's constants: this snapshot describes revision
+        # 0010 on disk. They match app.models.generation_job exactly.
+        CheckConstraint(
+            "source IN ('text', 'playlist')",
+            name="ck_generation_jobs_source",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'succeeded', 'failed', 'interrupted')",
+            name="ck_generation_jobs_status",
+        ),
+        CheckConstraint(
+            "stage IS NULL OR stage IN ('fetching', 'enriching', 'writing', 'saving')",
+            name="ck_generation_jobs_stage",
+        ),
+        CheckConstraint("done >= 0", name="ck_generation_jobs_done"),
+        Index("ix_generation_jobs_user_id", "user_id"),
+        PrimaryKeyConstraint("id"),
+    )
+
+
 _FROZEN_0001_METADATA = MetaData()
 _define_baseline_schema(_FROZEN_0001_METADATA)
 
@@ -600,6 +653,11 @@ for _table in _FROZEN_0008_METADATA.tables.values():
         _table.to_metadata(_FROZEN_0009_METADATA)
 _define_0009_conversation_titles_and_links(_FROZEN_0009_METADATA)
 
+_FROZEN_0010_METADATA = MetaData()
+for _table in _FROZEN_0009_METADATA.tables.values():
+    _table.to_metadata(_FROZEN_0010_METADATA)
+_define_0010_generation_jobs(_FROZEN_0010_METADATA)
+
 _SCHEMA_METADATA = {
     SCHEMA_BASELINE: _FROZEN_0001_METADATA,
     "0002": _FROZEN_0002_METADATA,
@@ -610,6 +668,7 @@ _SCHEMA_METADATA = {
     "0007": _FROZEN_0007_METADATA,
     "0008": _FROZEN_0008_METADATA,
     "0009": _FROZEN_0009_METADATA,
+    "0010": _FROZEN_0010_METADATA,
 }
 
 

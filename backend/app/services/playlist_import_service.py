@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 from collections import Counter
+from typing import Awaitable, Callable
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
@@ -11,6 +12,9 @@ from app.catalog.enrichment_signal import has_enough_genre_signal
 from app.catalog.text_normalize import track_key
 
 logger = logging.getLogger(__name__)
+
+# Told (completed, total) after each track's enrichment.
+Progress = Callable[[int, int], Awaitable[None]]
 
 _PLAYLIST_ENRICH_CONCURRENCY = 8
 
@@ -33,6 +37,8 @@ class PlaylistImportError(Exception):
 class PlaylistProviderError(PlaylistImportError):
     """A provider failed or returned an unusable playlist response."""
 
+    user_message = "Could not load that playlist. Try again in a moment."
+
 
 class UnsupportedPlaylistUrl(PlaylistImportError):
     user_message = (
@@ -42,8 +48,6 @@ class UnsupportedPlaylistUrl(PlaylistImportError):
 
 class DeezerPaginationUrlNotAllowed(PlaylistProviderError):
     """The provider returned a pagination URL outside its API boundary."""
-
-    user_message = "Could not load that playlist. Try again in a moment."
 
 
 class PlaylistNotFound(PlaylistImportError):
@@ -531,15 +535,24 @@ def _preprocess_youtube_tracks(tracks: list[dict]) -> list[dict]:
     return [track for track in processed if track["title"].strip()]
 
 
-async def _enrich_tracks(tracks: list[dict]) -> list[dict]:
-    """Best-effort enrichment; unmatched tracks pass through unchanged."""
+async def _enrich_tracks(
+    tracks: list[dict], progress: Progress | None = None
+) -> list[dict]:
+    """Best-effort enrichment; unmatched tracks pass through unchanged. `progress`
+    is told each completion, since the gather reports nothing until all are done."""
     sem = asyncio.Semaphore(_PLAYLIST_ENRICH_CONCURRENCY)
+    completed = 0
 
     async def _bounded(t: dict) -> tuple[dict, dict[str, str]]:
+        nonlocal completed
         async with sem:
             if not t.get("title") or not t.get("artist"):
                 logger.debug("malformed playlist item missing title or artist: %r", t)
-            return await enrichment_cascade.enrich_track(t)
+            enriched = await enrichment_cascade.enrich_track(t)
+        completed += 1
+        if progress is not None:
+            await progress(completed, len(tracks))
+        return enriched
 
     results = await asyncio.gather(*[_bounded(t) for t in tracks])
     enriched_tracks = [track for track, _ in results]
@@ -585,7 +598,9 @@ def deduplicate_tracks(tracks: list[dict]) -> list[dict]:
     return deduplicated
 
 
-async def extract_tracks_from_playlist(url: str) -> tuple[list[dict], bool, str]:
+async def extract_tracks_from_playlist(
+    url: str, progress: Progress | None = None
+) -> tuple[list[dict], bool, str]:
     """Extract and enrich tracks from a playlist URL, returning the track dicts,
     whether the cap cut the playlist short, and the detected source."""
     source = _detect_source(url)
@@ -599,7 +614,7 @@ async def extract_tracks_from_playlist(url: str) -> tuple[list[dict], bool, str]
     else:
         raise UnsupportedPlaylistUrl()
     logger.info("playlist/profile enrichment started: source=%s track_count=%d", source, len(tracks))
-    return await _enrich_tracks(tracks), truncated, source
+    return await _enrich_tracks(tracks, progress), truncated, source
 
 
 def _prompt_safe(text: str) -> str:

@@ -9,6 +9,7 @@ from app.database import Base, _install_sqlite_pragmas
 from app.models.conversation import Conversation, Message  # noqa: F401
 from app.models.enrichment_cache import EnrichmentCache  # noqa: F401
 from app.models.feedback import Feedback  # noqa: F401
+from app.models.generation_job import GenerationJob  # noqa: F401
 from app.models.profile import UserProfile  # noqa: F401
 from app.models.profile_proposal import ProfileProposal  # noqa: F401
 from app.models.recommendation import Recommendation  # noqa: F401

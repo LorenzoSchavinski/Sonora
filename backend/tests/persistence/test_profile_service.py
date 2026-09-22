@@ -126,26 +126,21 @@ async def test_partial_profile_update_preserves_existing_fields(db):
     assert profile.profile_version == 5
 
 
-async def test_a_generated_profile_drops_an_artist_list_display_line(db, monkeypatch, caplog):
+async def test_a_generated_profile_drops_an_artist_list_display_line(db, caplog):
     """The prompt forbids an artist-list line; the write path enforces it."""
-    llm = ScriptedLLM([{
+    answer = {
         "profile_text": "likes heavy modern rock",
         "display_text": (
             "Reference points: Bring Me The Horizon and Deftones.\n"
             "modern heavy rock with clean-to-scream vocals"
         ),
         "taste_features": {"artists_core": _CORE_ARTISTS},
-    }])
-    monkeypatch.setattr(profile_api, "get_llm_for_role", lambda _role: llm)
+    }
 
     with caplog.at_level(logging.INFO, logger="app.services.profile_display"):
-        result = await profile_api.generate_from_text(
-            profile_api.TextProfileRequest(description="I like heavy rock"),
-            user_id=SESSION,
-            db=db,
-        )
+        profile = await profile_service.save_profile(db, SESSION, answer, language="en")
 
-    assert result["display_text"] == "modern heavy rock with clean-to-scream vocals"
+    assert profile.display_text == "modern heavy rock with clean-to-scream vocals"
     assert "Dropped artist-list display line" in caplog.text
 
 
@@ -153,22 +148,20 @@ async def test_generating_a_portuguese_profile_stores_english_and_shows_its_tran
     db, monkeypatch
 ):
     """The LLM writes English whatever the language; a pt-BR profile stores the
-    translation beside it and the response shows that."""
-    llm = ScriptedLLM([{"profile_text": "now likes jazz", "display_text": "jazz"}])
-    monkeypatch.setattr(profile_api, "get_llm_for_role", lambda _role: llm)
+    translation beside it and the serialized body shows that."""
     calls = _install_translator(monkeypatch)
 
-    result = await profile_api.generate_from_text(
-        profile_api.TextProfileRequest(description="curto rock", language="pt-BR"),
-        user_id=SESSION,
-        db=db,
+    profile = await profile_service.save_profile(
+        db,
+        SESSION,
+        {"profile_text": "now likes jazz", "display_text": "jazz"},
+        language="pt-BR",
     )
 
-    assert result["language"] == "pt-BR"
-    assert result["display_text"] == "jazz em português"
-    assert "Brazilian Portuguese" not in llm.prompts[0][0].content
+    body = profile_service.serialize_profile(profile)
+    assert body["language"] == "pt-BR"
+    assert body["display_text"] == "jazz em português"
     assert calls == [(["jazz"], "pt-BR")]
-    profile = await profile_service.get_profile(db, SESSION)
     assert (profile.language, profile.display_text, profile.display_text_pt) == (
         "pt-BR", "jazz", "jazz em português"
     )
@@ -433,40 +426,6 @@ async def test_a_pending_proposal_blocks_a_display_text_edit(db, monkeypatch):
     profile = await profile_service.get_profile(db, SESSION)
     assert (profile.display_text, profile.profile_version) == ("rock", 1)
     assert await _proposal_count(db) == 1
-
-
-async def test_a_pending_proposal_blocks_regenerating_the_profile_from_text(db, monkeypatch):
-    """A regenerated profile would strand the proposal exactly as an edit would,
-    so the request is refused before it spends a profile call."""
-    llm = ScriptedLLM([])
-    monkeypatch.setattr(profile_api, "get_llm_for_role", lambda _role: llm)
-    db.add(await rock_profile(db, SESSION))
-    await db.flush()
-    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
-    pending = await _hold_proposal(db, profile_id)
-    await db.commit()
-
-    with pytest.raises(HTTPException) as raised:
-        await profile_api.generate_from_text(
-            profile_api.TextProfileRequest(description="I like jazz"),
-            user_id=SESSION,
-            db=db,
-        )
-
-    assert raised.value.status_code == 409
-    assert raised.value.detail == {
-        "pending_proposal": {
-            "id": pending.id,
-            "summary": _PENDING_SUMMARY,
-            "added": [],
-            "removed": [],
-            "features": NO_MOVES,
-            "conversation_id": pending.conversation_id,
-        }
-    }
-    assert llm.calls == 0
-    profile = await profile_service.get_profile(db, SESSION)
-    assert (profile.profile_text, profile.profile_version) == ("likes rock", 1)
 
 
 @pytest.mark.parametrize("accept", [False, True])

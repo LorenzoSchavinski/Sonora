@@ -30,6 +30,11 @@ from app.llm.roles import (
 )
 from app.logging_config import configure_logging
 from app.services import auth_service
+from app.services.generation_jobs import (
+    GenerationJobs,
+    configure_generation_jobs,
+    generate_profile,
+)
 from app.services.persistence_handler import persist_response_job
 from app.services.persistence_outbox import (
     PersistenceOutbox,
@@ -163,10 +168,15 @@ async def lifespan(application: FastAPI):
     outbox = PersistenceOutbox(SessionLocal, persist_response_job, emit_persistence_job)
     configure_outbox(outbox)
     application.state.persistence_outbox = outbox
+    generation_jobs = GenerationJobs(SessionLocal, generate_profile)
+    configure_generation_jobs(generation_jobs)
     try:
         # start() recovers interrupted jobs (running -> queued) before the
         # worker's first iteration, so both startup states drain immediately.
         await outbox.start()
+        # A generation left unfinished by a dead process is marked interrupted,
+        # so its client stops polling and can start a new one.
+        await generation_jobs.start()
         yield
     finally:
         first_shutdown_failure: str | None = None
@@ -174,6 +184,11 @@ async def lifespan(application: FastAPI):
             await outbox.stop(timeout=get_settings().PERSISTENCE_DRAIN_TIMEOUT_SECONDS)
         except BaseException as exc:
             first_shutdown_failure = sanitize_error_text(exc) or type(exc).__name__
+        try:
+            await generation_jobs.stop()
+        except BaseException as exc:
+            if first_shutdown_failure is None:
+                first_shutdown_failure = sanitize_error_text(exc) or type(exc).__name__
         try:
             await drain_refreshes()
         except BaseException as exc:
@@ -185,6 +200,7 @@ async def lifespan(application: FastAPI):
             if first_shutdown_failure is None:
                 first_shutdown_failure = sanitize_error_text(exc) or type(exc).__name__
         configure_outbox(None)
+        configure_generation_jobs(None)
         application.state.persistence_outbox = None
         try:
             await engine.dispose()
