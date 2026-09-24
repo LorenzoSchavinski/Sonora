@@ -22,6 +22,14 @@ _PLAY_COUNT = re.compile(r"\s*\(\s*\d+\s*x\s*\)", re.IGNORECASE)
 # A "Reference points:"-style heading of at most three words.
 _LABEL = re.compile(r"^\s*(?:\S+\s+){0,2}\S+\s*:")
 _WORD = re.compile(r"\w+")
+# A wrapped span: **bold**, __bold__, *italic*. An asterisk inside a word
+# (an artist name like "M*A*S*H") opens nothing.
+_EMPHASIS = re.compile(r"(\*\*|__|(?<![\w*])\*(?![\s*]))(.+?)\1(?![\w*])")
+
+
+def strip_emphasis(text: str) -> str:
+    """The text with markdown emphasis unwrapped: the summary card shows plain text."""
+    return _EMPHASIS.sub(r"\2", text)
 
 
 def drop_artist_list_lines(lines: list[str], artists_core: list[str]) -> list[str]:

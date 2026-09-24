@@ -217,18 +217,24 @@ _QUALIFIER_SUFFIX = re.compile(
     re.VERBOSE,
 )
 
-# Whitelist of qualifiers that do NOT change a track's identity; anything outside
-# it is part of the title, so "Song (Reprise)" is a different track.
+# Whitelist of qualifiers that do NOT change a track's identity, matched on the
+# diacritic-stripped body; anything outside it is title ("Song (Reprise)").
+_VERSION = r"(?:version|versao|versione)"
 _QUALIFIER_BODY = re.compile(
-    r"""^(?:
+    rf"""^(?:
           (?:[\w'.]+(?:\s[\w'.]+)*\s)?remix          # "Remix", "Fatboy Slim Remix"
-        | (?:\d{4}\s)?(?:digital\s)?remaster(?:ed)?(?:\s\d{4})?
-        | live(?:\s.*)?                             # "Live", "Live at Wembley"
+        | (?:\d{{4}}\s)?(?:digital\s)?
+          (?:remaster(?:ed)?|remasterizad[oa]|remasterisee?|rimasterizzat[oa])
+          (?:\s\d{{4}})?
+        | (?:{_VERSION}\s)?                         # "Live at Wembley", "Versão Ao Vivo em SP"
+          (?:live|(?:ao|en|dal)\svivo|en\sdirecto?)(?:\s.*)?
         | radio\sedit
         | (?:single|album)\sversion
-        | acoustic(?:\sversion)?
+        | (?:{_VERSION}\s)?(?:acoustic|acustic[oa]|acoustique)(?:\s{_VERSION})?
         | demo
         | deluxe(?:\sedition)?
+        | (?:edicao|edicion|edition|edizione)\sdeluxe
+        | (?:\w+\s)?bonus(?:\s\w+)?                 # "Bonus Track", "Faixa Bônus"
         | mono
         | stereo
         | (?:feat\.?|ft\.?|featuring|with)\s.+      # credits
@@ -313,7 +319,7 @@ def canonical_title(title: str) -> str:
     current = unicodedata.normalize("NFKC", title).strip()
     while match := _QUALIFIER_SUFFIX.search(current):
         body = next(g for g in match.groups() if g is not None).strip()
-        if not _QUALIFIER_BODY.match(body.casefold()):
+        if not _QUALIFIER_BODY.match(_strip_diacritics(body.casefold())):
             break
         stripped = current[: match.start()].strip()
         if not stripped:
@@ -333,6 +339,26 @@ def primary_credit(credit: str) -> str:
     return _COLLABORATION_SUFFIX.sub("", credit).strip()
 
 
+# Separators between credited artists. A lone "x" beside " x " is a name's own
+# letter ("Malcolm X"), never a second separator. " e " is too ambiguous to join.
+_CREDIT_SEPARATOR = re.compile(
+    r"\s*,\s*|\s+&\s+|(?<!\bx)\s+x\s+(?!x\b)|\s+(?:feat\.?|featuring|ft\.?|with)\s+",
+    re.IGNORECASE,
+)
+
+
+def credit_names(credit: str) -> list[str]:
+    """Names a source lookup tries for a credit, whole first: a duo's own name
+    carries its separator ("Zé Neto & Cristiano"), so members are the fallback."""
+    whole = _WS.sub(" ", credit).strip()
+    names = [whole] if whole else []
+    for part in _CREDIT_SEPARATOR.split(whole):
+        part = part.strip()
+        if part and part not in names:
+            names.append(part)
+    return names
+
+
 def track_key(artist: str, title: str) -> tuple[str, str]:
     """The (artist_key, title_key) dedup pair used on every read and write."""
     return normalize_dedup_key(artist), normalize_dedup_key(canonical_title(title))
@@ -343,6 +369,7 @@ __all__ = [
     "normalize_dedup_key",
     "canonical_title",
     "primary_credit",
+    "credit_names",
     "track_key",
     "contains_non_latin_letter",
     "opposite_scripts",

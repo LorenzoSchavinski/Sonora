@@ -34,6 +34,7 @@ from app.services.profile_display import (
     drop_artist_list_lines,
     english_edit,
     shown_display_text,
+    strip_emphasis,
     translation_values,
 )
 from app.services.proposal_history import accepted_changes_since, rewrite_anchor
@@ -123,7 +124,8 @@ def _accepted_values(data: Mapping[str, object]) -> dict[str, object]:
     if isinstance(display_text, str) and display_text.strip():
         values["display_text"] = "\n".join(
             drop_artist_list_lines(
-                display_text.splitlines(), _artists_core(data.get("taste_features"))
+                strip_emphasis(display_text).splitlines(),
+                _artists_core(data.get("taste_features")),
             )
         )
     features = data.get("taste_features")
@@ -616,7 +618,8 @@ async def update_from_feedback(
     current = _diff_lines(display_text.splitlines())
     moves = _feature_moves(profile_id, data, lists)
     added = drop_artist_list_lines(
-        _diff_lines(data.get("added")), [*lists["artists_core"], *moves["artists_core"].add]
+        [strip_emphasis(line) for line in _diff_lines(data.get("added"))],
+        [*lists["artists_core"], *moves["artists_core"].add],
     )
     lines = _validated_moves(
         profile_id,
@@ -690,7 +693,9 @@ async def rewrite_profile(
     values: dict[str, object] = {"profile_text": new_profile_text}
     if new_display_text:
         values["display_text"] = "\n".join(
-            drop_artist_list_lines(new_display_text.splitlines(), _artists_core(new_features))
+            drop_artist_list_lines(
+                strip_emphasis(new_display_text).splitlines(), _artists_core(new_features)
+            )
         )
     if isinstance(new_features, dict):
         # A hand edit is the user's explicit choice; the rewrite may not undo it.

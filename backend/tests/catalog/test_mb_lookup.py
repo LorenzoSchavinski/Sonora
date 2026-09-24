@@ -17,6 +17,9 @@ Credit reduction: `_clean_title` and `_primary_artist` must never empty their
 input, since an emptied artist sent as NULL drops the artist constraint and
 resolves the seed to someone else.
 
+Credit order: a track lookup queries the whole credit before any member, so a
+duo whose MB name carries the separator resolves as itself.
+
 Pool status: a failed pool init is reported with the seconds left on its retry
 cooldown, not as a terminal state.
 """
@@ -33,6 +36,7 @@ from app.catalog.mb_lookup import (
     _clean_title,
     _primary_artist,
 )
+from app.catalog.text_normalize import mb_query_key
 
 
 # --- canonical-row tie-break -------------------------------------------------
@@ -160,6 +164,36 @@ async def test_annotation_order_only_matters_without_an_exact_match(monkeypatch)
 def test_a_reduction_never_empties_its_input():
     assert _clean_title("(feat. X)") == "(feat. X)"
     assert _primary_artist("feat. X") == "feat. X"
+
+
+# --- the whole credit is queried before its members --------------------------
+
+
+def _lookup_row(artist: str) -> dict:
+    return {
+        "title": "Cadeira Cativa", "artist": artist, "mbid": "m", "artist_id": "a",
+        "genres": ["sertanejo"], "tags": [], "country": None, "instruments": [],
+        "release_year": None,
+    }
+
+
+async def test_lookup_queries_the_whole_credit_before_its_members(monkeypatch):
+    known = {mb_query_key(name): name for name in ("Zé Neto & Cristiano", "Natanzinho Lima")}
+
+    async def fake_pool():
+        return object()
+
+    async def fake_fetch_row(pool, query, title_loose, artist_loose, aliases):
+        return _lookup_row(known[artist_loose]) if artist_loose in known else None
+
+    monkeypatch.setattr(mb_lookup, "_get_pool", fake_pool)
+    monkeypatch.setattr(mb_lookup, "_fetch_row", fake_fetch_row)
+
+    duo = await mb_lookup.lookup_track("Cadeira Cativa", "Zé Neto & Cristiano")
+    assert duo is not None and duo["artist"] == "Zé Neto & Cristiano"
+
+    lead = await mb_lookup.lookup_track("Cadeira Cativa", "Natanzinho Lima, Mc Tato")
+    assert lead is not None and lead["artist"] == "Natanzinho Lima"
 
 
 # --- pool status carries the init-retry countdown ----------------------------

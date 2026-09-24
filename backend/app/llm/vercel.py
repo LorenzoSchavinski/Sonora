@@ -25,4 +25,13 @@ class VercelProvider(OpenAICompatibleProvider):
                 "max_tokens": max_tokens,
                 "extra_body": {"reasoning": {"effort": "minimal"}},
             }
+        if self._model_name.startswith("google/gemini-2.5-flash"):
+            return {
+                "max_tokens": max_tokens,
+                "extra_body": {
+                    "providerOptions": {
+                        "google": {"thinkingConfig": {"thinkingBudget": 0, "includeThoughts": False}}
+                    }
+                },
+            }
         return super()._request_options(temperature=temperature, max_tokens=max_tokens)

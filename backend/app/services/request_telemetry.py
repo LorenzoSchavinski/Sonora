@@ -72,10 +72,13 @@ def _remember_emitted(request_id: str) -> None:
 
 # Comparator arms and the no-persist switch, named here because the record is
 # the only thing their sites share.
-# Swaps the proposal rule's wording line for a naive one.
-PROPOSER_NAIVE_WORDING = "proposer_naive_wording"
+# Reduces the proposer prompt to request, profile, restrictions and contract.
+PROPOSER_MINIMAL = "proposer_minimal"
 # External related-artist hints are not gathered.
 HINTS_OFF = "hints_off"
+# The naive baseline: the proposer's own picks from request and profile alone,
+# delivered as verified, with gates counted but never applied.
+RAW_LLM = "raw_llm"
 # Not a comparator arm: suppresses every write on the request path so a run does
 # not mutate the state it measures. Reads are untouched — see `persisting`.
 NO_PERSIST = "no_persist"
@@ -89,7 +92,7 @@ def requested(*names: str) -> dict[str, bool]:
 
 @dataclass(frozen=True)
 class DeliveredTrack:
-    """One delivered pick, captured at `_finish_v2` — the only frame where
+    """One delivered pick, captured at `_deliver_v2` — the only frame where
     provenance, roles, score_band, rank_score and genres still coexist."""
     artist: str
     title: str

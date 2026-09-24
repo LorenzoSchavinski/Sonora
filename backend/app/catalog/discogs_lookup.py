@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from app.catalog.text_normalize import credit_names
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -210,12 +211,17 @@ async def _lookup_track_inner(title: str, artist: str) -> dict[str, Any] | None:
     if token is None:
         return None
 
-    search = await _get_json(
-        "/database/search",
-        token,
-        params={"type": "release", "q": f"{artist} {title}", "per_page": 1},
-    )
-    release_id = _first_release_id(search)
+    release_id = None
+    # Whole credit, then the lead: every search is a 1 req/s paced call.
+    for name in credit_names(artist)[:2]:
+        search = await _get_json(
+            "/database/search",
+            token,
+            params={"type": "release", "q": f"{name} {title}", "per_page": 1},
+        )
+        release_id = _first_release_id(search)
+        if release_id is not None:
+            break
     if release_id is None:
         logger.debug("Discogs missed track: %s - %s", artist, title)
         return None
