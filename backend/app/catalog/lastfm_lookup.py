@@ -10,6 +10,7 @@ from typing import Any, TypeVar
 
 import httpx
 
+from app.catalog.text_normalize import credit_names
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -181,7 +182,8 @@ def _parse_tags(data: dict) -> list[str]:
 
 
 async def lookup_track(title: str, artist: str) -> dict[str, Any] | None:
-    """Track tags first, artist tags as fallback. None if both empty / disabled."""
+    """Track tags per credit name (whole credit, then each member); artist tags as
+    fallback for the whole credit and its lead only. None if all empty / disabled."""
     label_artist = artist or "?"
     label_title = title or "?"
     if not title or not artist:
@@ -190,18 +192,20 @@ async def lookup_track(title: str, artist: str) -> dict[str, Any] | None:
     if not is_enabled():
         logger.debug("miss: %s — %s", label_artist, label_title)
         return None
-    tags = _parse_tags(
-        await _require_call("track.gettoptags", artist=artist, track=title, autocorrect=1)
-    )
-    if not tags:
+    names = credit_names(artist)
+    for name in names:
         tags = _parse_tags(
-            await _require_call("artist.gettoptags", artist=artist, autocorrect=1)
+            await _require_call("track.gettoptags", artist=name, track=title, autocorrect=1)
         )
-    if not tags:
-        logger.debug("miss: %s — %s", label_artist, label_title)
-        return None
-    logger.debug("hit: %s — %s (tags=%d)", label_artist, label_title, len(tags))
-    return {"title": title, "artist": artist, "tags": tags}
+        if not tags and name in names[:2]:
+            tags = _parse_tags(
+                await _require_call("artist.gettoptags", artist=name, autocorrect=1)
+            )
+        if tags:
+            logger.debug("hit: %s — %s (tags=%d)", label_artist, label_title, len(tags))
+            return {"title": title, "artist": artist, "tags": tags}
+    logger.debug("miss: %s — %s", label_artist, label_title)
+    return None
 
 
 async def track_top_tags(title: str, artist: str) -> list[str]:

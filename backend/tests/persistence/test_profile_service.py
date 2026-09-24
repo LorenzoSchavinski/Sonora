@@ -144,6 +144,18 @@ async def test_a_generated_profile_drops_an_artist_list_display_line(db, caplog)
     assert "Dropped artist-list display line" in caplog.text
 
 
+async def test_a_generated_profile_stores_display_text_without_markdown_emphasis(db):
+    """The card renders plain text; an asterisk inside a name is not emphasis."""
+    answer = {
+        "profile_text": "likes heavy modern rock",
+        "display_text": "**heavy** rock with *clean* vocals\n__raw__ punk like M*A*S*H",
+    }
+
+    profile = await profile_service.save_profile(db, SESSION, answer, language="en")
+
+    assert profile.display_text == "heavy rock with clean vocals\nraw punk like M*A*S*H"
+
+
 async def test_generating_a_portuguese_profile_stores_english_and_shows_its_translation(
     db, monkeypatch
 ):

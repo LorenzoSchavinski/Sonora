@@ -15,6 +15,7 @@ from app.catalog.alias_index import ArtistAliasIndex, TrackAliasIndex
 from app.catalog.text_normalize import (
     alias_identity_enabled,
     canonical_title,
+    credit_names,
     mb_query_key,
     normalize_dedup_key,
     primary_credit,
@@ -45,20 +46,6 @@ def _primary_artist(artist: str) -> str:
     reduced = primary_credit(artist).strip()
     # Same never-empty contract as `_clean_title`.
     return reduced or artist
-
-
-# Catalog providers join multi-artist credits with various separators
-_ARTIST_SPLIT_RE = re.compile(
-    r"\s+(?:feat\.?|ft\.?|with)\s+",
-    re.IGNORECASE,
-)
-
-
-def _split_artists(artist: str) -> list[str]:
-    if not artist:
-        return []
-    parts = [p.strip() for p in _ARTIST_SPLIT_RE.split(artist)]
-    return [p for p in parts if p]
 
 
 logger = logging.getLogger(__name__)
@@ -259,6 +246,11 @@ async def _require_pool() -> asyncpg.Pool:
     return pool
 
 
+async def ensure_pool() -> None:
+    """Force a real connection attempt, for callers that must fail before their first lookup."""
+    await _require_pool()
+
+
 async def _fetch_row(pool: asyncpg.Pool, query: str, *params: Any) -> asyncpg.Record | None:
     try:
         async with pool.acquire() as conn:
@@ -310,9 +302,8 @@ async def lookup_track(title: str, artist: str) -> dict[str, Any] | None:
         logger.debug("miss: %s — %s", label_artist, label_title)
         return None
 
-    candidates = _split_artists(artist) or [artist]
-    for candidate in candidates:
-        artist_loose = mb_query_key(_primary_artist(candidate))
+    for name in credit_names(artist):
+        artist_loose = mb_query_key(name)
         if not artist_loose:
             continue
         row = await _fetch_row(

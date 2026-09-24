@@ -6,19 +6,27 @@ from typing import Any
 
 import httpx
 
-from app.catalog.text_normalize import loose_equal, normalize_dedup_key, opposite_scripts
+from app.catalog.text_normalize import (
+    canonical_title,
+    credit_names,
+    loose_equal,
+    normalize_dedup_key,
+    opposite_scripts,
+)
 
 logger = logging.getLogger(__name__)
 
 API_BASE = "https://api.deezer.com"
 _TIMEOUT = 8.0
 _THROTTLE_SECONDS = 0.2
-# Artist-search results weighed against each other in `_resolve_artist_id`.
-# Deep enough to reach past the decoys crowding a common-name search.
+# Search results examined per query. Deep enough to reach past the decoys
+# crowding a common-name search.
 _SEARCH_CANDIDATES = 5
 
 _client: httpx.AsyncClient | None = None
 _quota_hit = False
+_throttle_lock = asyncio.Lock()
+_next_request_at = 0.0
 
 
 class DeezerUnavailable(Exception):
@@ -54,7 +62,15 @@ async def _get_json(
     *,
     params: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    await asyncio.sleep(_THROTTLE_SECONDS)
+    global _next_request_at
+    # The lock spaces request starts; holding it across the call would serialize
+    # every concurrent lookup into its own timeout.
+    async with _throttle_lock:
+        loop = asyncio.get_running_loop()
+        delay = max(0.0, _next_request_at - loop.time())
+        if delay:
+            await asyncio.sleep(delay)
+        _next_request_at = loop.time() + _THROTTLE_SECONDS
     try:
         response = await _get_client().get(f"{API_BASE}{path}", params=params)
         response.raise_for_status()
@@ -101,11 +117,7 @@ async def _require_json(
     return data
 
 
-def _search_query(title: str, artist: str) -> str:
-    return f'artist:"{artist}" track:"{title}"'
-
-
-def _first_search_result(data: dict[str, Any] | None) -> dict[str, Any] | None:
+def _search_results(data: dict[str, Any] | None) -> list[dict[str, Any]]:
     if data is None:
         raise DeezerTransportError("deezer search did not answer")
     if not isinstance(data, dict):
@@ -115,11 +127,24 @@ def _first_search_result(data: dict[str, Any] | None) -> dict[str, Any] | None:
     items = data["data"]
     if not isinstance(items, list):
         raise DeezerMalformedPayload("deezer search data was not a list")
-    if not items:
-        return None
     if any(not isinstance(item, dict) for item in items):
         raise DeezerMalformedPayload("deezer search data contained a non-object")
-    return items[0]
+    return items
+
+
+def _is_track(item: dict[str, Any], names: list[str], query_title: str) -> bool:
+    """Whether a free-text search row is the track asked for: credited to one of
+    the credit's names, with a title matching the way `_names_the_artist` matches."""
+    credit = item.get("artist")
+    if not isinstance(credit, dict) or not any(_names_the_artist(credit, n) for n in names):
+        return False
+    titles = (item.get("title"), item.get("title_short"))
+    return any(
+        normalize_dedup_key(canonical_title(t)) == normalize_dedup_key(query_title)
+        or (opposite_scripts(t, query_title) and loose_equal(canonical_title(t), query_title))
+        for t in titles
+        if isinstance(t, str)
+    )
 
 
 def _deezer_id(value: Any) -> int | None:
@@ -224,11 +249,22 @@ async def _lookup_track_inner(
     if album_id:
         return await _lookup_via_album_id(album_id)
 
-    search = await _require_json(
-        "/search/track",
-        params={"q": _search_query(title, artist), "limit": 1},
-    )
-    track = _first_search_result(search)
+    # Free text: Deezer's fielded `artist:"" track:""` syntax answers empty for
+    # tracks a plain query ranks first, so rows are verified after the fact.
+    names = credit_names(artist)
+    query_title = canonical_title(title)
+    track = None
+    for name in names:
+        search = await _require_json(
+            "/search/track",
+            params={"q": f"{name} {query_title}", "limit": _SEARCH_CANDIDATES},
+        )
+        track = next(
+            (item for item in _search_results(search) if _is_track(item, names, query_title)),
+            None,
+        )
+        if track:
+            break
     if not track:
         logger.debug("Deezer missed track: %s - %s", artist, title)
         return None

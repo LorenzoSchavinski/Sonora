@@ -91,6 +91,7 @@ A aplicação sobe em `http://localhost:8000`:
 - `GET /profile` — visualização e edição do perfil
 - `POST /api/profile/generate-from-text`
 - `POST /api/profile/generate-from-playlist`
+- `GET /api/profile/jobs/{job_id}` — progresso e resultado da geração
 - `GET /api/profile/me`, `POST /api/profile/edit`
 - `POST /api/recommendations` — recomendações ranqueadas; exige `message` não vazio
 

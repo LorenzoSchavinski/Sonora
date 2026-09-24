@@ -49,8 +49,8 @@ _EXTRA_FIELDS = ("bpm",)
 
 # Candidates enriched at once; mirrors the legacy path's fan-out width.
 _CONCURRENCY = 10
-# Discogs lookups one batch may spend. Two calls each against a global 1 req/s
-# throttle, so an unbounded fan-out queues past ENRICH_TIMEOUT_DISCOGS.
+# Discogs lookups one batch may spend: up to three calls each at 1 req/s, so an
+# unbounded fan-out queues past ENRICH_TIMEOUT_DISCOGS.
 _DISCOGS_BATCH_LIMIT = 5
 
 
@@ -411,13 +411,10 @@ async def _fetch(
         deezer_lookup.DeezerUnavailable,
         lastfm_lookup.LastfmUnavailable,
         discogs_lookup.DiscogsUnavailable,
-    ):
+    ) as exc:
         logger.warning(
-            "enrichment %s was unavailable for %s — %s",
-            source.name,
-            artist,
-            title,
-            exc_info=True,
+            "enrichment %s was unavailable for %s — %s: %s",
+            source.name, artist, title, exc,
         )
         return "unavailable", None
     except Exception:

@@ -19,6 +19,7 @@ from app.catalog.text_normalize import normalize_dedup_key
 from app.config import get_settings
 from app.llm.prompts.responder_prompt import ShortageFacts
 from app.models.conversation import Conversation
+from app.models.profile import UserProfile
 from app.services import conversation_service, ranker_v2, responder
 from app.services.artist_discography import more_by_artist_proposals
 from app.services.candidate_roles import (
@@ -42,7 +43,12 @@ from app.services.output_validation import (
 )
 from app.services.persistence_outbox import PersistenceEnqueueError
 from app.services.planner import PlanDecision
-from app.services.proposer import ProposalBatch, ProposerFailure, propose_tracks
+from app.services.proposer import (
+    ProposalBatch,
+    ProposerFailure,
+    propose_raw_tracks,
+    propose_tracks,
+)
 from app.services.reply_text import text
 from app.services.shortage_causes import (
     DISCOGRAPHY_FALLBACK_PREFIX,
@@ -56,10 +62,12 @@ from app.services.shortage_causes import (
     technical_cause,
 )
 from app.services.request_telemetry import (
+    RAW_LLM,
     DeliveredTrack,
     PoolTrack,
     ProfileGenreOverlap,
     RequestRecord,
+    apply_arm,
     persisting,
 )
 
@@ -181,6 +189,12 @@ async def generate_recommendations(
         record = RequestRecord()
     final_limit = _clamp_limit(limit)
     memory = MemoryService(db)
+    if apply_arm(record, RAW_LLM):
+        return await _recommend_raw_llm(
+            message, constraints, final_limit, memory, profile_id, db,
+            record=record, conversation=conversation, outbox=outbox,
+            preferred_catalog=preferred_catalog,
+        )
     funnel = record.funnel
     proposer_counts: dict[str, int] = {}
     source_counts: dict[str, int] = {}
@@ -424,6 +438,105 @@ async def _finish_v2(
         user_message, plan, constraints, pool, limit,
         gate_batch=gate_batch, record=record, language=language,
     )
+    return await _deliver_v2(
+        user_message, constraints, response, source_counts, memory, profile_id, db,
+        ranked=ranked, record=record, conversation=conversation, outbox=outbox,
+    )
+
+
+async def _recommend_raw_llm(
+    user_message: str,
+    constraints: ConstraintSet,
+    limit: int,
+    memory: MemoryService,
+    profile_id: int,
+    db: AsyncSession,
+    *,
+    record: RequestRecord,
+    conversation: Conversation,
+    outbox,
+    preferred_catalog: str | None,
+) -> dict:
+    """The raw_llm arm: the model's picks in its own order, verified and enriched
+    only to be measured. Gates are counted, never applied; no ranker or responder."""
+    funnel = record.funnel
+    profile = await db.get(UserProfile, profile_id)
+    try:
+        with record.stage("proposer"):
+            batch = await propose_raw_tracks(
+                user_message, profile.profile_text, k_deliver_for(limit), record
+            )
+    except ProposerFailure as exc:
+        logger.warning("[recommend-raw] proposer failed: %s", exc)
+        funnel.update(_proposer_failure_counts())
+        candidates: list[CandidateTrack] = []
+    else:
+        funnel.update(_proposer_drop_counts(batch))
+        if batch.tracks:
+            focus = constraints.gates.focus_artist
+            storefront_country = focus.country if focus is not None else None
+            with record.stage("verification"):
+                verification = await verify_proposals(
+                    batch.tracks,
+                    enabled_providers(),
+                    per_name_limit=5,
+                    record=record,
+                    storefront_country=storefront_country,
+                    preferred=preferred_catalog,
+                )
+            candidates = verification.candidates
+            funnel.update(_verification_counts(len(batch.tracks), verification))
+        else:
+            candidates = []
+            funnel.update(_empty_verification_counts())
+    if candidates:
+        record.defer_enrichment_cache = True
+        with record.stage("enrichment"):
+            await enrich_candidates(candidates, db, record)
+        _, would_gate = apply_gates(
+            candidates,
+            constraints.gates,
+            constraints.ranker,
+            constraints.ranker_context,
+        )
+        funnel["raw_would_gate"] = sum(would_gate.values())
+        for reason, count in would_gate.items():
+            funnel[f"raw_would_gate_{reason}"] = count
+    else:
+        cause = technical_cause(constraints, funnel)
+        if cause is not None:
+            record.degraded = True
+            record.outcome = "error"
+            record.error = cause
+    response = _V2Response(
+        picks=[RepairedPick(candidate, justification="") for candidate in candidates],
+        summary="",
+        counts={"delivered": len(candidates)},
+    )
+    return await _deliver_v2(
+        user_message, constraints, response, _source_counts(candidates), memory,
+        profile_id, db, ranked=(), record=record, conversation=conversation,
+        outbox=outbox,
+    )
+
+
+async def _deliver_v2(
+    user_message: str,
+    constraints: ConstraintSet,
+    response: _V2Response,
+    source_counts: dict[str, int],
+    memory: MemoryService,
+    profile_id: int,
+    db: AsyncSession,
+    *,
+    ranked: Sequence[CandidateTrack],
+    record: RequestRecord,
+    conversation: Conversation,
+    outbox=None,
+) -> dict:
+    """Delivery evidence, funnel fold-in and persistence for ready picks.
+    `ranked` is the full pre-slice ranking the candidate pool is built from."""
+    funnel = record.funnel
     if response.picks:
         constraints.memory = MemorySnapshot(
             persisted_seen_history=await memory.persisted_seen_history(profile_id),
@@ -773,7 +886,7 @@ def _delivered_track(
     persisted_history_artists: set[str] | None,
     profile_genres: set[str],
 ) -> DeliveredTrack:
-    """One per-track telemetry row, built in `_finish_v2` — the last frame holding
+    """One per-track telemetry row, built in `_deliver_v2` — the last frame holding
     the ranking and enrichment evidence the response shapes drop."""
     candidate = pick.candidate
     artist_key = normalize_dedup_key(candidate.artist)
