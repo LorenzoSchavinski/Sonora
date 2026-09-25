@@ -56,8 +56,15 @@ async def test_a_proposal_stores_its_diff_whole_and_serves_it_as_fields(db, prof
         },
     }
     assert json.loads(proposal.diff) == expected_diff
-    assert proposal_fields(proposal, stored_diff(proposal)) == {
-        "id": proposal.id, "summary": "+ jazz", **expected_diff,
+    profile = await db.get(UserProfile, profile_id)
+    assert proposal_fields(proposal, profile, stored_diff(proposal)) == {
+        "id": proposal.id,
+        "summary": "+ jazz",
+        **expected_diff,
+        "proposed": {
+            "display_text": "jazz",
+            "genres": [], "artists_core": [], "instruments": [], "avoid": [],
+        },
     }
 
 
@@ -99,6 +106,38 @@ async def test_a_translated_profile_reads_its_pending_proposal_in_portuguese(db,
     assert fields["features"]["genres"] == {"add": ["jazz"], "remove": []}
     assert calls == [(["jazz"], "pt-BR")]
     assert json.loads(proposal.diff)["added"] == ["jazz"]
+
+
+async def test_a_pending_proposal_carries_its_accepted_values_in_the_shown_language(
+    db, monkeypatch
+):
+    """The client edits from these: kept lines read as the profile's translation,
+    added lines as the card's, the lists as the proposal stores them."""
+
+    async def translate_lines(lines, target):
+        return [f"{line} em português" for line in lines]
+
+    monkeypatch.setattr(profile_display, "translate_lines", translate_lines)
+    profile = await _translated_profile(db)
+    update = ProfileUpdate(
+        expected_version=1,
+        values=(
+            ("display_text", "no pagode\njazz"),
+            ("taste_features", '{"genres": ["jazz"], "avoid": ["pagode"]}'),
+        ),
+        diff=ProfileDiff(added=("jazz",), removed=("rock",), genres=FeatureMoves(add=("jazz",))),
+    )
+    proposal = await ProposalService(db).propose(profile.id, update, kind="chat", summary="+ jazz")
+
+    fields = await pending_fields(proposal, profile)
+
+    assert fields["proposed"] == {
+        "display_text": "sem pagode\njazz em português",
+        "genres": ["jazz"],
+        "artists_core": [],
+        "instruments": [],
+        "avoid": ["pagode"],
+    }
 
 
 async def test_a_failed_card_translation_shows_the_english_lines(db, monkeypatch):

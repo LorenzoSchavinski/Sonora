@@ -431,6 +431,10 @@ async def test_a_pending_proposal_blocks_a_display_text_edit(db, monkeypatch):
             "added": [],
             "removed": [],
             "features": NO_MOVES,
+            "proposed": {
+                "display_text": "rock",
+                "genres": [], "artists_core": [], "instruments": [], "avoid": [],
+            },
             "conversation_id": pending.conversation_id,
         }
     }
@@ -690,12 +694,12 @@ async def test_concurrent_profile_updates_do_not_lose_version(db):
         second = await profile_service.get_profile(second_db, SESSION)
         await second_db.commit()
 
-        await profile_service._apply_update(
+        await profile_service.apply_update(
             first_db, first, {"display_text": "first edit"}, None
         )
 
         with pytest.raises(profile_service.ProfileConflictError):
-            await profile_service._apply_update(
+            await profile_service.apply_update(
                 second_db, second, {"display_text": "second edit"}, None
             )
         await second_db.rollback()

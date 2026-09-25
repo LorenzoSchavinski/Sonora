@@ -526,7 +526,7 @@ async def _planned_reply(
             user_message=message,
             proposal_id=proposal.id,
         )
-        return reply | {"proposal": proposal_fields(proposal, shown)} | rewrite_fields
+        return reply | {"proposal": proposal_fields(proposal, profile, shown)} | rewrite_fields
 
     # chitchat — a planner outage arrives as this action with a marker; answer
     # with the honest apology, never a generated reply.

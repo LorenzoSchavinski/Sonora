@@ -98,7 +98,7 @@ async def test_the_transcript_carries_each_messages_tracks_and_proposal(
         profile_id=caller_profile_id,
         kind="chat",
         status="pending",
-        values="{}",
+        values=json.dumps({"display_text": "rock\nsynth pop"}),
         expected_version=1,
         summary="adds synth pop",
         diff=json.dumps({"added": ["synth pop"], "removed": []}),
@@ -170,6 +170,10 @@ async def test_the_transcript_carries_each_messages_tracks_and_proposal(
         "added": ["synth pop"],
         "removed": [],
         "features": NO_MOVES,
+        "proposed": {
+            "display_text": "rock\nsynth pop",
+            "genres": [], "artists_core": [], "instruments": [], "avoid": [],
+        },
     }
 
 

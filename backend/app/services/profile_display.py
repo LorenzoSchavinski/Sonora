@@ -2,7 +2,7 @@
 English canonical, display_text_pt its line-by-line translation."""
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 
 from app.models.profile import UserProfile
@@ -120,19 +120,31 @@ async def shown_diff(profile: UserProfile | None, diff: ProfileDiff) -> ProfileD
     return (await shown_diffs(profile, [diff]))[0]
 
 
+def shown_lines(
+    profile: UserProfile, english: str, diff: ProfileDiff, shown: ProfileDiff
+) -> dict[str, str]:
+    """English summary lines mapped to how the user reads them, through the translations
+    the profile and the diff's shown form already hold; a line neither holds stays English."""
+    translations = dict(
+        zip(display_lines(profile.display_text), display_lines(shown_display_text(profile)))
+    ) | dict(zip(diff.added, shown.added))
+    return {line: translations.get(line, line) for line in display_lines(english)}
+
+
 async def english_edit(
-    profile: UserProfile, edited: list[str]
+    profile: UserProfile, edited: list[str], known: Iterable[tuple[str, str]] = ()
 ) -> tuple[list[str], dict[str, str]]:
-    """The user's edited lines as English, with the column values storing them:
-    an edit of the translation keeps its lines and mirrors them into English."""
+    """The user's edited lines as English, with the column values storing them: lines the
+    profile or the known (English, shown) pairs hold map back, only the rest are translated."""
     if not _translated(profile):
         return edited, {"display_text": "\n".join(edited)}
-    english = {
-        pt.casefold(): en
-        for pt, en in zip(display_lines(profile.display_text_pt), display_lines(profile.display_text))
-    }
+    pairs = [
+        *zip(display_lines(profile.display_text), display_lines(profile.display_text_pt)),
+        *known,
+    ]
+    english = {pt.casefold(): en for en, pt in pairs}
     new = [line for line in edited if line.casefold() not in english]
-    translated = await translate_lines(new, "en")
+    translated = await translate_lines(new, "en") if new else []
     if translated is None and new:
         logger.warning("pt edit stores %d new lines untranslated as English", len(new))
     english |= {pt.casefold(): en for pt, en in zip(new, translated or new)}

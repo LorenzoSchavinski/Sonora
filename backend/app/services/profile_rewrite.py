@@ -10,8 +10,8 @@ from app.services.profile_display import shown_display_text
 from app.models.profile import UserProfile
 from app.services.profile_service import (
     ProfileConflictError,
-    _apply_update,
-    _diff_display_text,
+    apply_update,
+    diff_display_text,
     rewrite_profile,
 )
 from app.services.proposal_history import accepted_changes_since, rewrite_anchor
@@ -96,7 +96,7 @@ class ProfileRewriter:
         old_display = profile.display_text or ""
         values = dict(update.values)
         try:
-            await _apply_update(self.db, profile, values, record, commit=False)
+            await apply_update(self.db, profile, values, record, commit=False)
         except ProfileConflictError:
             logger.warning("Profile rewrite for profile %s lost the version race", profile_id)
             return _NOT_APPLIED
@@ -109,7 +109,7 @@ class ProfileRewriter:
             values=values,
             expected_version=update.expected_version,
             summary=(
-                _diff_display_text(old_display, new_display)
+                diff_display_text(old_display, new_display)
                 if new_display != old_display
                 else _UNCHANGED_DISPLAY_SUMMARY
             ),
