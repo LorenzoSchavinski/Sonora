@@ -228,7 +228,7 @@ async def test_an_edited_accept_in_portuguese_stores_english_as_the_canonical(
     )
 
     assert body["display_text"] == "rock em português\nsem pagode\ncurte jazz em português"
-    assert calls == [(["curte jazz em português"], "en")]
+    assert calls == [(["jazz"], "pt-BR"), (["curte jazz em português"], "en")]
     stored = await _stored_profile(session_factory)
     assert stored.display_text == "rock\nno pagode\ncurte jazz"
     assert stored.display_text_pt == "rock em português\nsem pagode\ncurte jazz em português"
@@ -238,6 +238,62 @@ async def test_an_edited_accept_in_portuguese_stores_english_as_the_canonical(
         "removed": [],
         "features": NO_MOVES,
     }
+
+
+async def test_a_portuguese_accept_editing_only_a_list_keeps_the_proposals_english_lines(
+    db, session_factory, monkeypatch
+):
+    """The client resends the card's text alongside a list edit; the proposal's
+    untouched lines map back to its English, never through a back translation."""
+    calls: list[tuple[list[str], str]] = []
+
+    async def translate_lines(lines, target):
+        calls.append((lines, target))
+        return [f"{line} em português" for line in lines]
+
+    monkeypatch.setattr(profile_display, "translate_lines", translate_lines)
+    profile = await rock_profile(
+        db,
+        SESSION,
+        display_text="rock\nno pagode",
+        display_text_pt="rock em português\nsem pagode",
+        language="pt-BR",
+        taste_features='{"genres": ["rock"]}',
+    )
+    db.add(profile)
+    await db.flush()
+    profile_id = profile.id
+    proposal = await ProposalService(db).propose(
+        profile_id,
+        ProfileUpdate(
+            expected_version=1,
+            values=(
+                ("display_text", "rock\nno pagode\njazz"),
+                ("taste_features", '{"genres": ["rock", "jazz"]}'),
+            ),
+            diff=ProfileDiff(added=("jazz",), genres=FeatureMoves(add=("jazz",))),
+        ),
+        kind="chat",
+        summary="+ jazz",
+    )
+    await db.commit()
+
+    await _confirm(
+        db,
+        profile_id,
+        proposal.id,
+        accept=True,
+        edited={
+            "display_text": "rock em português\nsem pagode\njazz em português",
+            "genres": ["rock", "blues"],
+        },
+    )
+
+    assert [target for _, target in calls] == ["pt-BR"]
+    stored = await _stored_profile(session_factory)
+    assert stored.display_text == "rock\nno pagode\njazz"
+    assert stored.display_text_pt == "rock em português\nsem pagode\njazz em português"
+    assert json.loads(stored.taste_features) == {"genres": ["rock", "blues"]}
 
 
 async def test_accepting_a_rejection_lands_in_the_avoid_list(db, session_factory):
@@ -261,7 +317,7 @@ async def test_accepting_a_rejection_lands_in_the_avoid_list(db, session_factory
         summary="+ no pagode\n+ avoid: pagode",
     )
     await db.commit()
-    assert proposal_fields(proposal, stored_diff(proposal))["features"]["avoid"] == {
+    assert proposal_fields(proposal, profile, stored_diff(proposal))["features"]["avoid"] == {
         "add": ["pagode"], "remove": [],
     }
 

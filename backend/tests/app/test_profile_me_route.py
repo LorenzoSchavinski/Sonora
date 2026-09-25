@@ -45,6 +45,10 @@ async def test_me_carries_the_open_proposal_and_the_chat_it_was_asked_in(db):
         "added": [],
         "removed": [],
         "features": NO_MOVES,
+        "proposed": {
+            "display_text": "jazz",
+            "genres": [], "artists_core": [], "instruments": [], "avoid": [],
+        },
         "status": "pending",
         "conversation_id": conversation.id,
     }

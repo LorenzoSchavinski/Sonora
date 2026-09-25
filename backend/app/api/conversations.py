@@ -93,7 +93,7 @@ async def _proposals_by_id(
     rows = list(result.scalars().all())
     shown = await shown_diffs(profile, [stored_diff(row) for row in rows])
     return {
-        row.id: proposal_fields(row, diff) | {"status": row.status}
+        row.id: proposal_fields(row, profile, diff) | {"status": row.status}
         for row, diff in zip(rows, shown)
     }
 

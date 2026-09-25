@@ -430,6 +430,10 @@ async def test_update_profile_holds_a_proposal_and_leaves_the_profile(
         "added": ["jazz"],
         "removed": ["rock"],
         "features": NO_MOVES,
+        "proposed": {
+            "display_text": "jazz",
+            "genres": [], "artists_core": [], "instruments": [], "avoid": [],
+        },
     }
     assert result["summary"] == text("profile_proposal", "en").format(summary="+ jazz\n- rock")
     assert json.loads(pending.values) == {"display_text": "jazz"}
@@ -605,6 +609,10 @@ async def test_a_pending_proposal_blocks_the_turn_before_the_planner(db, monkeyp
             "added": [],
             "removed": [],
             "features": NO_MOVES,
+            "proposed": {
+                "display_text": "rock",
+                "genres": [], "artists_core": [], "instruments": [], "avoid": [],
+            },
             "conversation_id": conversation.id,
         }
     }
