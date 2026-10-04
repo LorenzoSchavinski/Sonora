@@ -12,8 +12,9 @@ buildado nem testado.
 ## Configurando o backend
 
 O app aponta para a URL fixada em `lib/app/app_config.dart` (`apiBaseUrl`,
-padrão `http://127.0.0.1:8765`). Para apontar para outro backend, edite essa
-string diretamente.
+padrão `http://34.151.219.130:8765`). Para apontar para outro backend, edite
+essa string diretamente; o http puro só é permitido para esse IP em
+`android/app/src/main/res/xml/network_security_config.xml`.
 
 ## Rodando contra o backend
 

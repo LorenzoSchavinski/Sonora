@@ -1,5 +1,5 @@
 import asyncio
-import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from ytmusicapi import YTMusic
 
@@ -15,49 +15,22 @@ from app.catalog.search.candidate import (
 
 _ytmusic = YTMusic()
 _TIMEOUT = 10.0
-_MAX_WORKERS = 4
 _PROVIDER = "youtube"
-_worker_semaphore = threading.BoundedSemaphore(_MAX_WORKERS)
-_active_workers_lock = threading.Lock()
-_active_workers = 0
+# Dedicated pool: caps concurrency and keeps timed-out calls off the default executor.
+_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="youtube-search")
 
 
 def _field(field_name: str) -> str:
     return f"{_PROVIDER}.{field_name}"
 
 
-def _worker_finished() -> None:
-    global _active_workers
-    with _active_workers_lock:
-        _active_workers -= 1
-    _worker_semaphore.release()
-
-
-def _run_search(query: str, limit: int) -> object:
-    try:
-        return _ytmusic.search(query, filter="songs", limit=limit)
-    finally:
-        _worker_finished()
-
-
-def _consume_worker_exception(task: asyncio.Task[object]) -> None:
-    if not task.cancelled():
-        task.exception()
-
-
-async def _acquire_worker() -> None:
-    while not _worker_semaphore.acquire(blocking=False):
-        await asyncio.sleep(0.001)
-
-
 async def search_youtube(query: str, limit: int = 10) -> list[CandidateTrack]:
-    global _active_workers
-    await asyncio.wait_for(_acquire_worker(), timeout=_TIMEOUT)
-    with _active_workers_lock:
-        _active_workers += 1
-    worker = asyncio.create_task(asyncio.to_thread(_run_search, query, limit))
-    worker.add_done_callback(_consume_worker_exception)
-    results = await asyncio.wait_for(asyncio.shield(worker), timeout=_TIMEOUT)
+    results = await asyncio.wait_for(
+        asyncio.get_running_loop().run_in_executor(
+            _executor, lambda: _ytmusic.search(query, filter="songs", limit=limit)
+        ),
+        timeout=_TIMEOUT,
+    )
     if not isinstance(results, list):
         raise ProviderFieldError(_field("results"), "expected a list")
     return [_parse(item) for item in results[:limit]]
