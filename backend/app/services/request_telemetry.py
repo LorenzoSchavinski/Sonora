@@ -72,10 +72,13 @@ def _remember_emitted(request_id: str) -> None:
 
 # Comparator arms and the no-persist switch, named here because the record is
 # the only thing their sites share.
-# Swaps the proposal rule's wording line for a naive one.
-PROPOSER_NAIVE_WORDING = "proposer_naive_wording"
+# Reduces the proposer prompt to request, profile, restrictions and contract.
+PROPOSER_MINIMAL = "proposer_minimal"
 # External related-artist hints are not gathered.
 HINTS_OFF = "hints_off"
+# The naive baseline: the proposer's own picks from request and profile alone,
+# delivered as verified, with gates counted but never applied.
+RAW_LLM = "raw_llm"
 # Not a comparator arm: suppresses every write on the request path so a run does
 # not mutate the state it measures. Reads are untouched — see `persisting`.
 NO_PERSIST = "no_persist"
@@ -89,7 +92,7 @@ def requested(*names: str) -> dict[str, bool]:
 
 @dataclass(frozen=True)
 class DeliveredTrack:
-    """One delivered pick, captured at `_finish_v2` — the only frame where
+    """One delivered pick, captured at `_deliver_v2` — the only frame where
     provenance, roles, score_band, rank_score and genres still coexist."""
     artist: str
     title: str
@@ -504,7 +507,7 @@ class RequestRecord:
     async def finalize(
         self,
         *,
-        session_id: str | None = None,
+        profile_id: int | None = None,
         db: AsyncSession | None = None,
         persistence_payload: Mapping[str, Any] | None = None,
         outbox=None,
@@ -535,8 +538,8 @@ class RequestRecord:
             self.emit(strict=True)
             return None
 
-        if session_id is None or persistence_payload is None:
-            raise ValueError("persist finalization needs a session and payload")
+        if profile_id is None or persistence_payload is None:
+            raise ValueError("persist finalization needs a profile and payload")
 
         self.database_persistence = {
             "mode": "persist",
@@ -550,7 +553,7 @@ class RequestRecord:
             "schema_version": PERSISTENCE_PAYLOAD_VERSION,
             "request_id": self.request_id,
             "emission_id": self.emission_id,
-            "session_id": session_id,
+            "profile_id": profile_id,
             "enrichment_cache": frozen["enrichment_cache"] or list(
                 persistence_payload.get("enrichment_cache", [])
             ),
@@ -571,7 +574,7 @@ class RequestRecord:
             result = await outbox.enqueue_and_commit(
                 db,
                 self.request_id,
-                session_id,
+                profile_id,
                 durable_payload,
                 payload_schema_version=PERSISTENCE_PAYLOAD_VERSION,
             )

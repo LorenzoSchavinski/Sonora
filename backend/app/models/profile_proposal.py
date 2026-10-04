@@ -1,10 +1,11 @@
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Literal
 
-from sqlalchemy import CheckConstraint, DateTime, Index, Integer, String, Text, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.utc_time import utc_now
 
 # "chat" and "edit" both count as accepted additions toward the rewrite window;
 # "rewrite" closes a window and anchors the next.
@@ -22,16 +23,12 @@ def _in_list(vocabulary: frozenset[str]) -> str:
     return ", ".join(f"'{value}'" for value in sorted(vocabulary))
 
 
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 class ProfileProposal(Base):
     """A profile change, either held for the user's verdict or recorded already applied."""
 
     __tablename__ = "profile_proposals"
     __table_args__ = (
-        Index("ix_profile_proposals_session_status", "session_id", "status"),
+        Index("ix_profile_proposals_profile_status", "profile_id", "status"),
         CheckConstraint(
             f"kind IN ({_in_list(PROPOSAL_KINDS)})",
             name="ck_profile_proposals_kind",
@@ -43,7 +40,7 @@ class ProfileProposal(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    session_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("user_profiles.id"), nullable=False)
     kind: Mapped[ProposalKind] = mapped_column(String(16), nullable=False)
     status: Mapped[ProposalStatus] = mapped_column(
         String(16),
@@ -63,10 +60,14 @@ class ProfileProposal(Base):
     diff: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=_utc_now,
+        default=utc_now,
         server_default=text("CURRENT_TIMESTAMP"),
         nullable=False,
     )
     resolved_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    # The conversation the proposal was made in; None for a hand edit or a rewrite.
+    conversation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("conversations.id"), nullable=True
     )

@@ -9,7 +9,6 @@ class Settings(BaseSettings):
 
     # Persistence
     DATABASE_URL: str = "sqlite+aiosqlite:///./backend/sonora.db"
-    SESSION_COOKIE_NAME: str = "sonora_session"
     PERSISTENCE_MAX_ATTEMPTS: int = 5
     PERSISTENCE_RETRY_DELAYS_SECONDS: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
     PERSISTENCE_DRAIN_TIMEOUT_SECONDS: float = 5.0

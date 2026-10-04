@@ -1,7 +1,6 @@
 import logging
 import subprocess
 import sys
-import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,20 +8,20 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
 
-from fastapi import Depends, FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.auth import router as auth_router
+from app.api.conversations import router as conversations_router
 from app.api.feedback import router as feedback_router
 from app.api.profile import router as profile_router
 from app.api.profile_confirm import router as profile_confirm_router
 from app.api.recommendations import router as recommendations_router
-from app.api.session import get_session_id
 from app.catalog import mb_lookup
 from app.catalog.enrichment_v2 import drain_refreshes
 from app.config import get_settings
-from app.database import SessionLocal, engine, get_db, schema_readiness
+from app.database import SessionLocal, engine, schema_readiness
 from app.llm.roles import (
     fallback_assignment,
     provider_key_configured,
@@ -30,7 +29,12 @@ from app.llm.roles import (
     validate_primary_assignment,
 )
 from app.logging_config import configure_logging
-from app.services import profile_service
+from app.services import auth_service
+from app.services.generation_jobs import (
+    GenerationJobs,
+    configure_generation_jobs,
+    generate_profile,
+)
 from app.services.persistence_handler import persist_response_job
 from app.services.persistence_outbox import (
     PersistenceOutbox,
@@ -164,10 +168,15 @@ async def lifespan(application: FastAPI):
     outbox = PersistenceOutbox(SessionLocal, persist_response_job, emit_persistence_job)
     configure_outbox(outbox)
     application.state.persistence_outbox = outbox
+    generation_jobs = GenerationJobs(SessionLocal, generate_profile)
+    configure_generation_jobs(generation_jobs)
     try:
         # start() recovers interrupted jobs (running -> queued) before the
         # worker's first iteration, so both startup states drain immediately.
         await outbox.start()
+        # A generation left unfinished by a dead process is marked interrupted,
+        # so its client stops polling and can start a new one.
+        await generation_jobs.start()
         yield
     finally:
         first_shutdown_failure: str | None = None
@@ -175,6 +184,11 @@ async def lifespan(application: FastAPI):
             await outbox.stop(timeout=get_settings().PERSISTENCE_DRAIN_TIMEOUT_SECONDS)
         except BaseException as exc:
             first_shutdown_failure = sanitize_error_text(exc) or type(exc).__name__
+        try:
+            await generation_jobs.stop()
+        except BaseException as exc:
+            if first_shutdown_failure is None:
+                first_shutdown_failure = sanitize_error_text(exc) or type(exc).__name__
         try:
             await drain_refreshes()
         except BaseException as exc:
@@ -186,6 +200,7 @@ async def lifespan(application: FastAPI):
             if first_shutdown_failure is None:
                 first_shutdown_failure = sanitize_error_text(exc) or type(exc).__name__
         configure_outbox(None)
+        configure_generation_jobs(None)
         application.state.persistence_outbox = None
         try:
             await engine.dispose()
@@ -200,41 +215,31 @@ app = FastAPI(title="Sonora Profile Demo", lifespan=lifespan)
 
 
 @app.middleware("http")
-async def session_middleware(request: Request, call_next):
-    cookie_name = get_settings().SESSION_COOKIE_NAME
-    sid = request.cookies.get(cookie_name)
-    if not sid:
-        sid = str(uuid.uuid4())
-    request.state.session_id = sid
-    response = await call_next(request)
-    response.set_cookie(
-        cookie_name,
-        sid,
-        httponly=True,
-        samesite="lax",
-        max_age=60 * 60 * 24 * 30,
-    )
-    return response
+async def auth_middleware(request: Request, call_next):
+    """Annotates the request with the bearer token's user; routes enforce."""
+    header = request.headers.get("authorization", "")
+    token = header[7:].strip() if header[:7].lower() == "bearer " else None
+    request.state.token = token
+    request.state.user_id = None
+    if token:
+        async with SessionLocal() as db:
+            request.state.user_id = await auth_service.resolve(db, token)
+    return await call_next(request)
 
 
+app.include_router(auth_router, prefix="/api")
 app.include_router(profile_router, prefix="/api")
 app.include_router(profile_confirm_router, prefix="/api")
 app.include_router(recommendations_router, prefix="/api")
 app.include_router(feedback_router, prefix="/api")
+app.include_router(conversations_router, prefix="/api")
 
 _BASE = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=_BASE / "static"), name="static")
 
 
 @app.get("/")
-async def index(
-    session_id: str = Depends(get_session_id),
-    db: AsyncSession = Depends(get_db),
-):
-    
-    profile = await profile_service.get_profile(db, session_id)
-    if profile is None:
-        return RedirectResponse(url="/generate", status_code=302)
+async def index():
     return FileResponse(_BASE / "templates" / "chat.html")
 
 

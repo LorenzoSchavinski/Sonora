@@ -8,8 +8,8 @@ import pytest
 
 from app.catalog.mb_lookup import MusicBrainzUnavailable
 from app.catalog.search.candidate import CandidateTrack
-from app.models.profile import UserProfile
-from app.services import recommendation_service, shortage_causes
+from app.models.profile import LANGUAGES, UserProfile
+from app.services import conversation_service, recommendation_service, shortage_causes
 from app.services.candidate_roles import UNVERIFIED_COUNTRY, UNVERIFIED_GENRE
 from app.services.catalog_verifier import VerificationBatch, VerificationCounts
 from app.services.constraints.model import (
@@ -28,6 +28,7 @@ from app.services.planner import PlanDecision
 from app.services.proposer import ProposalBatch, ProposedTrack, ProposerFailure
 from app.services.request_telemetry import RequestRecord
 from app.services.responder import ResponderFailure
+from tests._profile_helpers import ensure_user
 
 Cause = shortage_causes.ShortageCause
 # What the log line may say and the listener may never hear.
@@ -196,12 +197,12 @@ def flag_off(monkeypatch):
     monkeypatch.setattr(recommendation_service, "get_settings", lambda: _Flag(False))
 
 
-async def _run(constraints, pool, funnel, limit=5):
+async def _run(constraints, pool, funnel, limit=5, language="en"):
     # The gated batch is the pool itself here, since these cases are about the
     # bands rather than the pool being a slice of a wider batch.
     return await recommendation_service._respond_v2(
         "recommend something", PlanDecision(), constraints, pool, limit,
-        gate_batch=pool, record=RequestRecord(funnel=funnel), language="en",
+        gate_batch=pool, record=RequestRecord(funnel=funnel), language=language,
     )
 
 
@@ -228,6 +229,23 @@ async def test_ranked_zero_responder_failure_uses_english_fallback(monkeypatch):
     assert "could not find any tracks" in result.summary
     assert str(Cause.NOTHING_FOUND) in result.summary
     assert result.summary.endswith("Could you broaden or adjust the request?")
+
+
+async def test_the_portuguese_fallback_summary_splices_no_english(monkeypatch):
+    """The facts are English on the way into the responder; when that call
+    fails they are read by the listener instead."""
+    _FakeResponder(monkeypatch, ResponderFailure("provider_error"))
+    constraints = _constraints(
+        seed_artists=[_unresolved("Ghost Band", lookup_failed=False)]
+    )
+    constraints.ranker.target_genres = ["jazz"]
+    result = await _run(
+        constraints, [], _funnel(0, proposed=30, verified=0), language="pt-BR"
+    )
+    assert result.summary.startswith("Não encontramos nenhuma faixa")
+    for english in ("Requested genres", str(Cause.NOTHING_FOUND),
+                    "could not be found in our data", "your request"):
+        assert english not in result.summary
 
 
 # --- band 1-4 ----------------------------------------------------------------
@@ -336,14 +354,19 @@ def test_no_shortage_sentence_names_an_internal_system():
     }
     assert reached == {cause: cause for cause in Cause}
     assert len({str(cause) for cause in Cause}) == 4
-    sentences = [str(cause) for cause in Cause]
-    sentences += shortage_causes.no_candidate_facts(
-        _constraints(focus=focus), _funnel(0, proposed=30, verified=0, search_error=30)
-    )
-    sentences += shortage_causes.no_candidate_facts(
-        _constraints(seed_artists=[_unresolved("Björk", lookup_failed=True)]),
-        _funnel(0, proposed=0, verified=0),
-    )
+    sentences = []
+    for language in LANGUAGES:
+        sentences += [cause.sentence(language) for cause in Cause]
+        sentences += shortage_causes.no_candidate_facts(
+            _constraints(focus=focus),
+            _funnel(0, proposed=30, verified=0, search_error=30),
+            language,
+        )
+        sentences += shortage_causes.no_candidate_facts(
+            _constraints(seed_artists=[_unresolved("Björk", lookup_failed=True)]),
+            _funnel(0, proposed=0, verified=0),
+            language,
+        )
     for sentence in sentences:
         leaked = [name for name in _INTERNAL_NAMES if name in sentence.lower()]
         assert not leaked, (sentence, leaked)
@@ -452,12 +475,14 @@ async def test_proposer_failure_reports_its_funnel_counter_and_marks_the_record(
     monkeypatch.setattr(recommendation_service, "propose_tracks", propose)
     monkeypatch.setattr(recommendation_service, "verify_proposals", verify)
 
-    profile = UserProfile(session_id="proposer-down", profile_text="likes rock")
+    await ensure_user(db, "proposer-down")
+    profile = UserProfile(user_id="proposer-down", profile_text="likes rock")
     db.add(profile)
     await db.flush()
     record = RequestRecord()
     result = await recommendation_service.generate_recommendations(
-        "recommend something", 5, "proposer-down", db,
+        "recommend something", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=_constraints(), record=record,
     )
 
@@ -648,7 +673,7 @@ async def test_discography_outage_is_not_an_artist_without_recordings(db, monkey
         query="Björk", resolved=True, canonical_name="Björk", artist_id=1
     )
 
-    async def unavailable(_focus, _session_id, _limit, *, blocklist, degraded):
+    async def unavailable(_focus, _profile_id, _limit, *, blocklist, degraded):
         raise MusicBrainzUnavailable("musicbrainz pool unavailable")
 
     async def verify(
@@ -661,11 +686,13 @@ async def test_discography_outage_is_not_an_artist_without_recordings(db, monkey
     monkeypatch.setattr(recommendation_service, "verify_proposals", verify)
 
     constraints = _constraints(focus=focus)
-    profile = UserProfile(session_id="discography-down", profile_text="likes rock")
+    await ensure_user(db, "discography-down")
+    profile = UserProfile(user_id="discography-down", profile_text="likes rock")
     db.add(profile)
     await db.flush()
     result = await recommendation_service.generate_recommendations(
-        "more by Björk", 5, "discography-down", db,
+        "more by Björk", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=constraints,
     )
 
@@ -697,11 +724,13 @@ async def test_cleaned_to_zero_reaches_the_responder_as_its_own_cause(db, monkey
     monkeypatch.setattr(recommendation_service, "propose_tracks", propose)
     monkeypatch.setattr(recommendation_service, "verify_proposals", verify)
 
-    profile = UserProfile(session_id="cleaned-to-zero", profile_text="likes rock")
+    await ensure_user(db, "cleaned-to-zero")
+    profile = UserProfile(user_id="cleaned-to-zero", profile_text="likes rock")
     db.add(profile)
     await db.flush()
     result = await recommendation_service.generate_recommendations(
-        "recommend something", 5, "cleaned-to-zero", db,
+        "recommend something", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=_constraints(),
     )
 
@@ -720,7 +749,7 @@ async def test_a_served_fallback_grounds_a_focus_mb_could_not(db, monkeypatch):
     fake = _FakeResponder(monkeypatch, {"message": "ok", "picks": []})
     focus = ResolvedArtist(query="Sobs", resolved=False, mb_absent=True)
 
-    async def sample(_focus, _session_id, _limit, *, blocklist, degraded):
+    async def sample(_focus, _profile_id, _limit, *, blocklist, degraded):
         return ProposalBatch(
             tracks=[], raw_count=40, blocklisted=40, malformed=0,
             fallback_source="lastfm",
@@ -735,11 +764,13 @@ async def test_a_served_fallback_grounds_a_focus_mb_could_not(db, monkeypatch):
     monkeypatch.setattr(recommendation_service, "more_by_artist_proposals", sample)
     monkeypatch.setattr(recommendation_service, "verify_proposals", verify)
 
-    profile = UserProfile(session_id="fallback-grounded", profile_text="likes indie")
+    await ensure_user(db, "fallback-grounded")
+    profile = UserProfile(user_id="fallback-grounded", profile_text="likes indie")
     db.add(profile)
     await db.flush()
     await recommendation_service.generate_recommendations(
-        "more by Sobs", 5, "fallback-grounded", db,
+        "more by Sobs", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=_constraints(focus=focus),
     )
 
@@ -756,7 +787,7 @@ async def test_an_unreachable_fallback_is_not_an_unknown_artist(db, monkeypatch)
     fake = _FakeResponder(monkeypatch, {"message": "deu ruim aqui", "picks": []})
     focus = ResolvedArtist(query="Sobs", resolved=False, mb_absent=True)
 
-    async def sample(_focus, _session_id, _limit, *, blocklist, degraded):
+    async def sample(_focus, _profile_id, _limit, *, blocklist, degraded):
         degraded.append("lastfm_unavailable")
         return ProposalBatch(
             tracks=[], raw_count=0, blocklisted=0, malformed=0,
@@ -772,11 +803,13 @@ async def test_an_unreachable_fallback_is_not_an_unknown_artist(db, monkeypatch)
     monkeypatch.setattr(recommendation_service, "more_by_artist_proposals", sample)
     monkeypatch.setattr(recommendation_service, "verify_proposals", verify)
 
-    profile = UserProfile(session_id="fallback-down", profile_text="likes indie")
+    await ensure_user(db, "fallback-down")
+    profile = UserProfile(user_id="fallback-down", profile_text="likes indie")
     db.add(profile)
     await db.flush()
     result = await recommendation_service.generate_recommendations(
-        "more by Sobs", 5, "fallback-down", db,
+        "more by Sobs", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=_constraints(focus=focus),
     )
 
@@ -943,11 +976,13 @@ async def test_post_rank_zero_path_routes_into_no_candidates(db, monkeypatch):
     monkeypatch.setattr(recommendation_service, "enrich_candidates", enrich)
     monkeypatch.setattr(recommendation_service, "apply_gates", gates)
 
-    profile = UserProfile(session_id="zero-post-rank", profile_text="likes rock")
+    await ensure_user(db, "zero-post-rank")
+    profile = UserProfile(user_id="zero-post-rank", profile_text="likes rock")
     db.add(profile)
     await db.flush()
     result = await recommendation_service.generate_recommendations(
-        "recommend something", 5, "zero-post-rank", db,
+        "recommend something", 5, profile.id, db,
+        await conversation_service.create_or_reuse_draft(db, profile.id),
         plan=PlanDecision(), constraints=_constraints(),
     )
 

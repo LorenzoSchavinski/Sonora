@@ -1,0 +1,37 @@
+import 'package:flutter/material.dart';
+
+import '../l10n/generated/app_localizations.dart';
+import 'theme/theme_data.dart';
+
+class SonoraApp extends StatelessWidget {
+  const SonoraApp({
+    required this.router,
+    required this.themeMode,
+    this.locale = const Locale('en'),
+    super.key,
+  });
+
+  final RouterConfig<Object> router;
+  final ThemeMode themeMode;
+  final Locale locale;
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp.router(
+      title: 'sonora',
+      debugShowCheckedModeBanner: false,
+      routerConfig: router,
+      theme: sonoraTheme(Brightness.light),
+      darkTheme: sonoraTheme(Brightness.dark),
+      themeMode: themeMode,
+      locale: locale,
+      localizationsDelegates: AppText.localizationsDelegates,
+      supportedLocales: AppText.supportedLocales,
+      builder: (context, child) => GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
+        child: child,
+      ),
+    );
+  }
+}

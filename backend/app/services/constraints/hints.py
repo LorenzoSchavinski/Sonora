@@ -46,14 +46,14 @@ def _source_eligible(source: str, seed: ResolvedArtist) -> bool:
     return bool(seed.name)
 
 
-def _shuffle_seed(session_id: str, names: list[str]) -> int:
-    digest = hashlib.sha256("|".join([session_id, *sorted(names)]).encode()).digest()
+def _shuffle_seed(profile_id: int, names: list[str]) -> int:
+    digest = hashlib.sha256("|".join([str(profile_id), *sorted(names)]).encode()).digest()
     return int.from_bytes(digest[:8], "big")
 
 
 async def gather_hints(
     seeds: list[ResolvedArtist],
-    session_id: str,
+    profile_id: int,
     blocked_keys: set[str],
     degraded: list[str],
     *,
@@ -126,7 +126,7 @@ async def gather_hints(
             names.append(name)
         if not names:
             continue
-        random.Random(_shuffle_seed(session_id, names)).shuffle(names)
+        random.Random(_shuffle_seed(profile_id, names)).shuffle(names)
         hints.append(HintList(source=source, names=names))
     if hints:
         logger.debug(

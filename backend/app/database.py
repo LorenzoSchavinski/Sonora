@@ -7,6 +7,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     DateTime,
+    ForeignKey,
     ForeignKeyConstraint,
     Index,
     Integer,
@@ -38,7 +39,7 @@ class Base(DeclarativeBase):
 
 
 SCHEMA_BASELINE = "0001"
-SCHEMA_HEAD = "0006"
+SCHEMA_HEAD = "0010"
 MIGRATION_COMMAND = "uv run python backend/alembic/migrate.py"
 
 
@@ -292,6 +293,320 @@ def _define_profile_display_text_pt(metadata: MetaData) -> None:
     )
 
 
+# Tables recreated whole by revision 0007 rather than carried over via to_metadata.
+_RENAMED_IN_0007 = frozenset(
+    {"conversations", "recommendations", "seen_tracks", "feedback", "profile_proposals", "persistence_jobs"}
+)
+
+
+def _define_0007_profile_id_rename(metadata: MetaData) -> None:
+    """The owning-profile key everywhere becomes profile_id (int, fk
+    user_profiles.id); user_profiles.session_id itself is untouched."""
+    Table(
+        "conversations",
+        metadata,
+        Column("id", Integer(), nullable=False),
+        Column("profile_id", Integer(), nullable=False),
+        Column("is_active", Boolean(), nullable=False),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+        ForeignKeyConstraint(["profile_id"], ["user_profiles.id"]),
+        Index("ix_conversations_profile_id", "profile_id"),
+        PrimaryKeyConstraint("id"),
+    )
+    Table(
+        "recommendations",
+        metadata,
+        Column("id", Integer(), nullable=False),
+        Column("profile_id", Integer(), nullable=False),
+        Column("message_id", Integer(), nullable=True),
+        Column("source", String(length=20), nullable=False),
+        Column("source_id", String(length=255), nullable=True),
+        Column("title", String(length=500), nullable=False),
+        Column("artist", String(length=500), nullable=False),
+        Column("title_key", String(length=500), nullable=False),
+        Column("artist_key", String(length=500), nullable=False),
+        Column("album", String(length=500), nullable=True),
+        Column("cover_url", String(length=1000), nullable=True),
+        Column("preview_url", String(length=1000), nullable=True),
+        Column("external_url", String(length=1000), nullable=False),
+        Column("explanation", Text(), nullable=False),
+        Column("genres", Text(), nullable=False),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+        ForeignKeyConstraint(["profile_id"], ["user_profiles.id"]),
+        ForeignKeyConstraint(["message_id"], ["messages.id"]),
+        Index("ix_recommendations_profile_created", "profile_id", "created_at"),
+        Index(
+            "ix_recommendations_profile_keys",
+            "profile_id",
+            "artist_key",
+            "title_key",
+        ),
+        PrimaryKeyConstraint("id"),
+    )
+    Table(
+        "seen_tracks",
+        metadata,
+        Column("id", Integer(), nullable=False),
+        Column("profile_id", Integer(), nullable=False),
+        Column("title", String(length=500), nullable=False),
+        Column("artist", String(length=500), nullable=False),
+        Column("title_key", String(length=500), nullable=False),
+        Column("artist_key", String(length=500), nullable=False),
+        Column("source", String(length=30), nullable=False),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+        ForeignKeyConstraint(["profile_id"], ["user_profiles.id"]),
+        Index("ix_seen_tracks_profile_created", "profile_id", "created_at"),
+        PrimaryKeyConstraint("id"),
+        UniqueConstraint("profile_id", "artist_key", "title_key"),
+    )
+    Table(
+        "feedback",
+        metadata,
+        Column("id", Integer(), nullable=False),
+        Column("profile_id", Integer(), nullable=False),
+        Column("recommendation_id", Integer(), nullable=False),
+        Column("sentiment", String(length=20), nullable=False),
+        Column("comment", Text(), nullable=True),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+        ForeignKeyConstraint(["profile_id"], ["user_profiles.id"]),
+        ForeignKeyConstraint(["recommendation_id"], ["recommendations.id"]),
+        CheckConstraint(
+            "sentiment IN ('negative', 'positive')",
+            name="ck_feedback_sentiment",
+        ),
+        Index("ix_feedback_profile_id", "profile_id"),
+        PrimaryKeyConstraint("id"),
+        UniqueConstraint("recommendation_id", "profile_id"),
+    )
+    Table(
+        "profile_proposals",
+        metadata,
+        Column("id", Integer(), nullable=False),
+        Column("profile_id", Integer(), nullable=False),
+        Column("kind", String(length=16), nullable=False),
+        Column(
+            "status",
+            String(length=16),
+            server_default=text("'pending'"),
+            nullable=False,
+        ),
+        Column("values", Text(), nullable=False),
+        Column("expected_version", Integer(), nullable=False),
+        Column("summary", Text(), nullable=False),
+        Column("diff", Text(), nullable=True),
+        Column(
+            "created_at",
+            DateTime(timezone=True),
+            server_default=text("CURRENT_TIMESTAMP"),
+            nullable=False,
+        ),
+        Column("resolved_at", DateTime(timezone=True), nullable=True),
+        ForeignKeyConstraint(["profile_id"], ["user_profiles.id"]),
+        CheckConstraint(
+            "kind IN ('chat', 'edit', 'rewrite')",
+            name="ck_profile_proposals_kind",
+        ),
+        CheckConstraint(
+            "status IN ('accepted', 'applied', 'pending', 'rejected', 'superseded')",
+            name="ck_profile_proposals_status",
+        ),
+        Index("ix_profile_proposals_profile_status", "profile_id", "status"),
+        PrimaryKeyConstraint("id"),
+    )
+    Table(
+        "persistence_jobs",
+        metadata,
+        Column("id", Integer(), nullable=False),
+        Column("request_id", String(length=128), nullable=False),
+        Column("profile_id", Integer(), nullable=False),
+        Column(
+            "payload_schema_version",
+            Integer(),
+            server_default=text("2"),
+            nullable=False,
+        ),
+        Column("payload", JSON(), nullable=False),
+        Column(
+            "state",
+            String(length=16),
+            server_default=text("'queued'"),
+            nullable=False,
+        ),
+        Column("attempt_count", Integer(), server_default=text("0"), nullable=False),
+        Column(
+            "next_attempt_at",
+            DateTime(timezone=True),
+            server_default=text("CURRENT_TIMESTAMP"),
+            nullable=False,
+        ),
+        Column("last_error", Text(), nullable=True),
+        Column(
+            "created_at",
+            DateTime(timezone=True),
+            server_default=text("CURRENT_TIMESTAMP"),
+            nullable=False,
+        ),
+        Column(
+            "updated_at",
+            DateTime(timezone=True),
+            server_default=text("CURRENT_TIMESTAMP"),
+            nullable=False,
+        ),
+        Column("claimed_at", DateTime(timezone=True), nullable=True),
+        Column("succeeded_at", DateTime(timezone=True), nullable=True),
+        Column("failed_at", DateTime(timezone=True), nullable=True),
+        Column("telemetry_emitted_at", DateTime(timezone=True), nullable=True),
+        ForeignKeyConstraint(["profile_id"], ["user_profiles.id"]),
+        CheckConstraint(
+            "state IN ('queued', 'running', 'succeeded', 'failed')",
+            name="ck_persistence_jobs_state",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_persistence_jobs_attempt_count",
+        ),
+        CheckConstraint(
+            "payload_schema_version >= 1",
+            name="ck_persistence_jobs_payload_schema_version",
+        ),
+        Index("ix_persistence_jobs_profile_id", "profile_id"),
+        Index(
+            "ix_persistence_jobs_claim",
+            "state",
+            "next_attempt_at",
+        ),
+        PrimaryKeyConstraint("id"),
+        UniqueConstraint("request_id", name="uq_persistence_jobs_request_id"),
+    )
+
+
+def _define_0008_user_accounts(metadata: MetaData) -> None:
+    """Accounts own profiles: user_profiles.session_id becomes user_id, and a
+    login is a hashed token row."""
+    Table(
+        "users",
+        metadata,
+        Column("id", String(length=36), nullable=False),
+        Column("email", String(length=255), nullable=False),
+        Column("password_hash", String(length=255), nullable=False),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+        Index("ix_users_email", "email", unique=True),
+        PrimaryKeyConstraint("id"),
+    )
+    Table(
+        "auth_sessions",
+        metadata,
+        Column("token_hash", String(length=64), nullable=False),
+        Column("user_id", String(length=36), nullable=False),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+        Column("expires_at", DateTime(timezone=True), nullable=False),
+        Column("revoked_at", DateTime(timezone=True), nullable=True),
+        ForeignKeyConstraint(["user_id"], ["users.id"]),
+        Index("ix_auth_sessions_user_id", "user_id"),
+        PrimaryKeyConstraint("token_hash"),
+    )
+    Table(
+        "user_profiles",
+        metadata,
+        Column("id", Integer(), nullable=False),
+        Column("user_id", String(length=36), nullable=False),
+        Column("profile_text", Text(), nullable=False),
+        Column("display_text", Text(), nullable=False),
+        Column("taste_features", Text(), nullable=False),
+        Column("preferred_catalog", String(length=16), nullable=False),
+        Column("profile_version", Integer(), nullable=False),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+        Column("updated_at", DateTime(timezone=True), nullable=False),
+        Column(
+            "language",
+            String(length=5),
+            server_default=text("'en'"),
+            nullable=False,
+        ),
+        Column("display_text_pt", Text(), nullable=True),
+        ForeignKeyConstraint(["user_id"], ["users.id"]),
+        Index("ix_user_profiles_user_id", "user_id", unique=True),
+        PrimaryKeyConstraint("id"),
+    )
+
+
+def _define_0009_conversation_titles_and_links(metadata: MetaData) -> None:
+    """A conversation carries a title and its last activity; a message and a
+    proposal each point at the other's row."""
+    Table(
+        "conversations",
+        metadata,
+        Column("id", Integer(), nullable=False),
+        Column("profile_id", Integer(), nullable=False),
+        Column("title", String(length=40), nullable=True),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+        Column("updated_at", DateTime(timezone=True), nullable=False),
+        ForeignKeyConstraint(["profile_id"], ["user_profiles.id"]),
+        Index("ix_conversations_profile_id", "profile_id"),
+        PrimaryKeyConstraint("id"),
+    )
+    # ADD COLUMN appends, so both links sit last on disk whatever the models say.
+    metadata.tables["messages"].append_column(
+        Column("proposal_id", Integer(), ForeignKey("profile_proposals.id"), nullable=True)
+    )
+    metadata.tables["profile_proposals"].append_column(
+        Column("conversation_id", Integer(), ForeignKey("conversations.id"), nullable=True)
+    )
+
+
+def _define_0010_generation_jobs(metadata: MetaData) -> None:
+    """Profile generation becomes a durable job carrying its own progress."""
+    Table(
+        "generation_jobs",
+        metadata,
+        Column("id", String(length=36), nullable=False),
+        Column("user_id", String(length=36), nullable=False),
+        Column("source", String(length=16), nullable=False),
+        Column(
+            "status",
+            String(length=16),
+            server_default=text("'queued'"),
+            nullable=False,
+        ),
+        Column("stage", String(length=16), nullable=True),
+        Column("done", Integer(), server_default=text("0"), nullable=False),
+        Column("total", Integer(), nullable=True),
+        Column("payload", JSON(), nullable=False),
+        Column("result", JSON(), nullable=True),
+        Column("error", JSON(), nullable=True),
+        Column(
+            "created_at",
+            DateTime(timezone=True),
+            server_default=text("CURRENT_TIMESTAMP"),
+            nullable=False,
+        ),
+        Column(
+            "updated_at",
+            DateTime(timezone=True),
+            server_default=text("CURRENT_TIMESTAMP"),
+            nullable=False,
+        ),
+        ForeignKeyConstraint(["user_id"], ["users.id"]),
+        # Literals, not the model's constants: this snapshot describes revision
+        # 0010 on disk. They match app.models.generation_job exactly.
+        CheckConstraint(
+            "source IN ('text', 'playlist')",
+            name="ck_generation_jobs_source",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'succeeded', 'failed', 'interrupted')",
+            name="ck_generation_jobs_status",
+        ),
+        CheckConstraint(
+            "stage IS NULL OR stage IN ('fetching', 'enriching', 'writing', 'saving')",
+            name="ck_generation_jobs_stage",
+        ),
+        CheckConstraint("done >= 0", name="ck_generation_jobs_done"),
+        Index("ix_generation_jobs_user_id", "user_id"),
+        PrimaryKeyConstraint("id"),
+    )
+
+
 _FROZEN_0001_METADATA = MetaData()
 _define_baseline_schema(_FROZEN_0001_METADATA)
 
@@ -320,13 +635,40 @@ for _table in _FROZEN_0005_METADATA.tables.values():
     _table.to_metadata(_FROZEN_0006_METADATA)
 _define_profile_display_text_pt(_FROZEN_0006_METADATA)
 
+_FROZEN_0007_METADATA = MetaData()
+for _table in _FROZEN_0006_METADATA.tables.values():
+    if _table.name not in _RENAMED_IN_0007:
+        _table.to_metadata(_FROZEN_0007_METADATA)
+_define_0007_profile_id_rename(_FROZEN_0007_METADATA)
+
+_FROZEN_0008_METADATA = MetaData()
+for _table in _FROZEN_0007_METADATA.tables.values():
+    if _table.name != "user_profiles":
+        _table.to_metadata(_FROZEN_0008_METADATA)
+_define_0008_user_accounts(_FROZEN_0008_METADATA)
+
+_FROZEN_0009_METADATA = MetaData()
+for _table in _FROZEN_0008_METADATA.tables.values():
+    if _table.name != "conversations":
+        _table.to_metadata(_FROZEN_0009_METADATA)
+_define_0009_conversation_titles_and_links(_FROZEN_0009_METADATA)
+
+_FROZEN_0010_METADATA = MetaData()
+for _table in _FROZEN_0009_METADATA.tables.values():
+    _table.to_metadata(_FROZEN_0010_METADATA)
+_define_0010_generation_jobs(_FROZEN_0010_METADATA)
+
 _SCHEMA_METADATA = {
     SCHEMA_BASELINE: _FROZEN_0001_METADATA,
     "0002": _FROZEN_0002_METADATA,
     "0003": _FROZEN_0003_METADATA,
     "0004": _FROZEN_0004_METADATA,
     "0005": _FROZEN_0005_METADATA,
-    SCHEMA_HEAD: _FROZEN_0006_METADATA,
+    "0006": _FROZEN_0006_METADATA,
+    "0007": _FROZEN_0007_METADATA,
+    "0008": _FROZEN_0008_METADATA,
+    "0009": _FROZEN_0009_METADATA,
+    "0010": _FROZEN_0010_METADATA,
 }
 
 

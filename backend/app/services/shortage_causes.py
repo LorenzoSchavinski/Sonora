@@ -1,4 +1,4 @@
-"""Shortage diagnosis and its deterministic English: every zero-result turn
+"""Shortage diagnosis and its deterministic sentences: every zero-result turn
 resolves to one `ShortageCause` naming how much of the search actually ran.
 Specifics go to the log; the sentence names nothing of the system.
 """
@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from app.services.constraints.model import ConstraintSet, ResolvedArtist
+from app.services.reply_text import text
 
 logger = logging.getLogger(__name__)
 
@@ -22,35 +23,20 @@ DISCOGRAPHY_LISTED = "discography_listed"
 
 class ShortageCause(Enum):
     """What a listener can be told about an empty turn, by how much of the
-    search ran. `str()` is the user-facing sentence."""
+    search ran. `sentence()` is user-facing, `str()` its English form."""
 
     NOT_SEARCHED = "not_searched"
     PARTLY_SEARCHED = "partly_searched"
     NOTHING_FOUND = "nothing_found"
-    ALL_REMOVED = "all_removed"
-
-    def __str__(self) -> str:
-        return _SENTENCES[self]
-
-
-# The only sentences a listener can receive for an empty turn; the responder
-# rewrites them in their language. No specifics ride here.
-_SENTENCES: dict[ShortageCause, str] = {
-    ShortageCause.NOT_SEARCHED: (
-        "The search could not be completed, so nothing is known about this "
-        "request either way."
-    ),
-    ShortageCause.PARTLY_SEARCHED: (
-        "The search could only partly run, so we cannot be sure whether "
-        "matching tracks exist."
-    ),
-    ShortageCause.NOTHING_FOUND: "The search ran and found nothing for this request.",
     # Worded for both uses: verified matches a rule removed, and a proposal
     # list cleaned to empty before any catalog was searched.
-    ShortageCause.ALL_REMOVED: (
-        "Tracks were suggested, but none of them could be recommended."
-    ),
-}
+    ALL_REMOVED = "all_removed"
+
+    def sentence(self, language: str) -> str:
+        return text(f"shortage_cause_{self.value}", language)
+
+    def __str__(self) -> str:
+        return self.sentence("en")
 
 
 class _EvidenceKind(str, Enum):
@@ -94,12 +80,14 @@ def _catalog_evidence(funnel: dict[str, int]) -> _CatalogEvidence | None:
     return None
 
 
-def request_descriptor(constraints: ConstraintSet) -> str:
-    """A short English clause naming what was searched, parameterized from the
+def request_descriptor(constraints: ConstraintSet, language: str = "en") -> str:
+    """A short clause naming what was searched, parameterized from the
     ConstraintSet."""
     gates = constraints.gates
     if gates.focus_artist is not None and gates.focus_artist.resolved:
-        return f"more tracks by {gates.focus_artist.name}"
+        return text("descriptor_more_by_artist", language).format(
+            artist=gates.focus_artist.name
+        )
     grounding = constraints.grounding
     seeds = [artist.name for artist in grounding.seed_artists if artist.resolved]
     seeds += [
@@ -108,28 +96,42 @@ def request_descriptor(constraints: ConstraintSet) -> str:
         if song.resolved
     ]
     if seeds:
-        return f"music similar to {', '.join(seeds)}"
+        return text("descriptor_similar_to", language).format(seeds=", ".join(seeds))
     if constraints.ranker.target_genres:
-        return f"{', '.join(constraints.ranker.target_genres)} tracks"
+        return text("descriptor_genres", language).format(
+            genres=", ".join(constraints.ranker.target_genres)
+        )
     if constraints.ranker.target_countries:
-        return f"tracks from {', '.join(constraints.ranker.target_countries)}"
-    return "your request"
+        return text("descriptor_countries", language).format(
+            countries=", ".join(constraints.ranker.target_countries)
+        )
+    return text("descriptor_request", language)
 
 
-def _constraint_facts(constraints: ConstraintSet) -> list[str]:
-    """English lines naming the binding constraints, for the prompt."""
+def _constraint_facts(constraints: ConstraintSet, language: str) -> list[str]:
+    """Lines naming the binding constraints."""
     ranker = constraints.ranker
     facts: list[str] = []
     if ranker.target_genres:
-        scope = "exclusively" if ranker.exclusive_genres else "preferably"
-        facts.append(f"Requested genres ({scope}): {', '.join(ranker.target_genres)}.")
-    if ranker.target_countries:
-        scope = "exclusively" if ranker.exclusive_countries else "preferably"
+        scope = "exclusive" if ranker.exclusive_genres else "preferred"
         facts.append(
-            f"Requested artist countries ({scope}): {', '.join(ranker.target_countries)}."
+            text(f"facts_genres_{scope}", language).format(
+                genres=", ".join(ranker.target_genres)
+            )
+        )
+    if ranker.target_countries:
+        scope = "exclusive" if ranker.exclusive_countries else "preferred"
+        facts.append(
+            text(f"facts_countries_{scope}", language).format(
+                countries=", ".join(ranker.target_countries)
+            )
         )
     if constraints.gates.exclude_genres:
-        facts.append(f"Excluded genres: {', '.join(constraints.gates.exclude_genres)}.")
+        facts.append(
+            text("facts_excluded_genres", language).format(
+                genres=", ".join(constraints.gates.exclude_genres)
+            )
+        )
     return facts
 
 
@@ -501,40 +503,38 @@ def pipeline_cause(constraints: ConstraintSet, funnel: dict[str, int]) -> Shorta
     return ShortageCause.ALL_REMOVED
 
 
-def reference_facts(constraints: ConstraintSet) -> list[str]:
+def reference_facts(constraints: ConstraintSet, language: str = "en") -> list[str]:
     """One line per unresolved seed reference, from the typed references: the
     display strings cannot tell a failed song lookup from an unknown artist."""
     facts: list[str] = []
     for reference in _unresolved_references(constraints):
-        if reference.lookup_failed:
-            facts.append(
-                f'The {reference.kind} reference "{reference.name}" was never looked '
-                "up: the query failed with a technical error, so nothing is known "
-                "about it either way."
+        state = "lookup_failed" if reference.lookup_failed else "not_found"
+        facts.append(
+            text(f"reference_{reference.kind}_{state}", language).format(
+                name=reference.name
             )
-        else:
-            facts.append(
-                f'The {reference.kind} reference "{reference.name}" could not be '
-                "found in our data."
-            )
+        )
     return facts
 
 
-def no_candidate_facts(constraints: ConstraintSet, funnel: dict[str, int]) -> list[str]:
+def no_candidate_facts(
+    constraints: ConstraintSet, funnel: dict[str, int], language: str = "en"
+) -> list[str]:
     """ranked=0 facts: constraints, cause, unresolved references."""
     focus = constraints.gates.focus_artist
     if focus is not None:
         # more_by has no seed references; its cause is the whole story.
-        return [str(focus_cause(focus, funnel))]
+        return [focus_cause(focus, funnel).sentence(language)]
     return [
-        *_constraint_facts(constraints),
-        str(pipeline_cause(constraints, funnel)),
-        *reference_facts(constraints),
+        *_constraint_facts(constraints, language),
+        pipeline_cause(constraints, funnel).sentence(language),
+        *reference_facts(constraints, language),
     ]
 
 
 def shortage_facts(constraints: ConstraintSet, funnel: dict[str, int]) -> list[str]:
-    """Partial-shortage facts, focus-aware on the more_by branch."""
+    """Partial-shortage facts, focus-aware on the more_by branch. Prompt input
+    only, so English throughout: the responder writes the listener's language."""
     ranked = funnel.get("ranked", 0)
     focus = constraints.gates.focus_artist
     if focus is not None:
@@ -543,6 +543,6 @@ def shortage_facts(constraints: ConstraintSet, funnel: dict[str, int]) -> list[s
             "playable and passed the filters."
         ]
     return [
-        *_constraint_facts(constraints),
+        *_constraint_facts(constraints, "en"),
         f"Only {ranked} track(s) passed verification and the request's filters.",
     ]

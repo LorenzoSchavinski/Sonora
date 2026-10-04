@@ -10,6 +10,7 @@ from app.llm.fallback_telemetry import fallback_counts
 from app.llm.roles import fallback_assignment, get_fallback_llm_for_role, get_llm_for_role
 from app.models.profile import UserProfile
 from app.services import profile_service
+from tests._profile_helpers import ensure_user
 
 FALLBACK_ROLES = ("planner", "proposer", "profile", "responder")
 
@@ -78,11 +79,13 @@ async def test_the_profile_proposal_reaches_its_fallback(db, monkeypatch):
     monkeypatch.setattr(
         profile_service, "get_fallback_llm_for_role", lambda _role: _ProposingLLM()
     )
-    db.add(UserProfile(session_id="profile-fallback", profile_text="likes rock", display_text="rock"))
+    await ensure_user(db, "profile-fallback")
+    profile = UserProfile(user_id="profile-fallback", profile_text="likes rock", display_text="rock")
+    db.add(profile)
     await db.flush()
 
     update = await profile_service.update_from_feedback(
-        db, "profile-fallback", "agora curto jazz"
+        db, profile.id, "agora curto jazz"
     )
 
     assert dict(update.values) == {"display_text": "rock\nnow likes jazz"}

@@ -9,12 +9,12 @@ from app.database import Base
 class Recommendation(Base):
     __tablename__ = "recommendations"
     __table_args__ = (
-        Index("ix_recommendations_session_created", "session_id", "created_at"),
-        Index("ix_recommendations_session_keys", "session_id", "artist_key", "title_key"),
+        Index("ix_recommendations_profile_created", "profile_id", "created_at"),
+        Index("ix_recommendations_profile_keys", "profile_id", "artist_key", "title_key"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    session_id: Mapped[str] = mapped_column(String(64))
+    profile_id: Mapped[int] = mapped_column(ForeignKey("user_profiles.id"))
     message_id: Mapped[int | None] = mapped_column(ForeignKey("messages.id"), nullable=True)
     source: Mapped[str] = mapped_column(String(20))
     source_id: Mapped[str | None] = mapped_column(String(255), nullable=True)

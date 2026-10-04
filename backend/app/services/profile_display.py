@@ -2,7 +2,7 @@
 English canonical, display_text_pt its line-by-line translation."""
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 
 from app.models.profile import UserProfile
@@ -22,6 +22,14 @@ _PLAY_COUNT = re.compile(r"\s*\(\s*\d+\s*x\s*\)", re.IGNORECASE)
 # A "Reference points:"-style heading of at most three words.
 _LABEL = re.compile(r"^\s*(?:\S+\s+){0,2}\S+\s*:")
 _WORD = re.compile(r"\w+")
+# A wrapped span: **bold**, __bold__, *italic*. An asterisk inside a word
+# (an artist name like "M*A*S*H") opens nothing.
+_EMPHASIS = re.compile(r"(\*\*|__|(?<![\w*])\*(?![\s*]))(.+?)\1(?![\w*])")
+
+
+def strip_emphasis(text: str) -> str:
+    """The text with markdown emphasis unwrapped: the summary card shows plain text."""
+    return _EMPHASIS.sub(r"\2", text)
 
 
 def drop_artist_list_lines(lines: list[str], artists_core: list[str]) -> list[str]:
@@ -85,34 +93,58 @@ async def translation_values(
     return {}
 
 
-async def shown_diff(profile: UserProfile | None, diff: ProfileDiff) -> ProfileDiff:
-    """The diff as the user reads it: lines the profile holds map onto their
-    translation, new lines are translated; feature moves stay English."""
+async def shown_diffs(
+    profile: UserProfile | None, diffs: Sequence[ProfileDiff]
+) -> list[ProfileDiff]:
+    """The diffs as the user reads them: lines the profile holds map onto their
+    translation, new lines are translated; feature moves stay English. Every new
+    line across the diffs goes in one translation call."""
     if profile is None or not _translated(profile):
-        return diff
+        return list(diffs)
     shown = dict(zip(display_lines(profile.display_text), display_lines(profile.display_text_pt)))
-    new = [line for line in diff.added if line not in shown]
-    shown |= dict(zip(new, await translate_lines(new, "pt-BR") or new))
-    return replace(
-        diff,
-        added=tuple(shown[line] for line in diff.added),
-        removed=tuple(shown.get(line, line) for line in diff.removed),
+    new = list(
+        dict.fromkeys(line for diff in diffs for line in diff.added if line not in shown)
     )
+    shown |= dict(zip(new, await translate_lines(new, "pt-BR") or new))
+    return [
+        replace(
+            diff,
+            added=tuple(shown[line] for line in diff.added),
+            removed=tuple(shown.get(line, line) for line in diff.removed),
+        )
+        for diff in diffs
+    ]
+
+
+async def shown_diff(profile: UserProfile | None, diff: ProfileDiff) -> ProfileDiff:
+    return (await shown_diffs(profile, [diff]))[0]
+
+
+def shown_lines(
+    profile: UserProfile, english: str, diff: ProfileDiff, shown: ProfileDiff
+) -> dict[str, str]:
+    """English summary lines mapped to how the user reads them, through the translations
+    the profile and the diff's shown form already hold; a line neither holds stays English."""
+    translations = dict(
+        zip(display_lines(profile.display_text), display_lines(shown_display_text(profile)))
+    ) | dict(zip(diff.added, shown.added))
+    return {line: translations.get(line, line) for line in display_lines(english)}
 
 
 async def english_edit(
-    profile: UserProfile, edited: list[str]
+    profile: UserProfile, edited: list[str], known: Iterable[tuple[str, str]] = ()
 ) -> tuple[list[str], dict[str, str]]:
-    """The user's edited lines as English, with the column values storing them:
-    an edit of the translation keeps its lines and mirrors them into English."""
+    """The user's edited lines as English, with the column values storing them: lines the
+    profile or the known (English, shown) pairs hold map back, only the rest are translated."""
     if not _translated(profile):
         return edited, {"display_text": "\n".join(edited)}
-    english = {
-        pt.casefold(): en
-        for pt, en in zip(display_lines(profile.display_text_pt), display_lines(profile.display_text))
-    }
+    pairs = [
+        *zip(display_lines(profile.display_text), display_lines(profile.display_text_pt)),
+        *known,
+    ]
+    english = {pt.casefold(): en for en, pt in pairs}
     new = [line for line in edited if line.casefold() not in english]
-    translated = await translate_lines(new, "en")
+    translated = await translate_lines(new, "en") if new else []
     if translated is None and new:
         logger.warning("pt edit stores %d new lines untranslated as English", len(new))
     english |= {pt.casefold(): en for pt, en in zip(new, translated or new)}

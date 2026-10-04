@@ -5,8 +5,11 @@ Not a test file itself — pytest never collects `_`-prefixed modules.
 """
 from datetime import datetime, timezone
 
+from app.models.conversation import Conversation, Message
 from app.models.profile import UserProfile
 from app.models.profile_proposal import ProfileProposal
+from app.models.recommendation import Recommendation
+from app.models.user import User
 from app.services.memory_service import MemoryService
 from app.services.profile_diff import TASTE_LISTS
 
@@ -39,20 +42,59 @@ class ScriptedLLM:
         return outcome
 
 
-def rock_profile(session_id: str, **fields) -> UserProfile:
+async def ensure_user(db, user_id: str) -> str:
+    """Insert a User row for a test-chosen id, idempotent within one session."""
+    if await db.get(User, user_id) is None:
+        db.add(User(id=user_id, email=f"{user_id}@test", password_hash="x"))
+        await db.flush()
+    return user_id
+
+
+async def commit_user(session_factory, user_id: str) -> str:
+    """A committed User row: a generation job runs on its own session and cannot
+    see what the test session has only flushed."""
+    async with session_factory() as session:
+        session.add(User(id=user_id, email=f"{user_id}@test", password_hash="x"))
+        await session.commit()
+    return user_id
+
+
+async def rock_profile(db, user_id: str, **fields) -> UserProfile:
     """A version-1 profile whose summary is one line of rock, any field overridden."""
+    await ensure_user(db, user_id)
     return UserProfile(
-        session_id=session_id,
+        user_id=user_id,
         **{"profile_text": "likes rock", "display_text": "rock", **fields},
     )
 
 
-async def bank_window(db, session_id: str, *, accepted: int, verdicts: int) -> None:
+async def delivered_reply(
+    db,
+    profile_id: int,
+    tracks: list[dict],
+    *,
+    content: str = "reply",
+    conversation_id: int | None = None,
+) -> tuple[Message, list[Recommendation]]:
+    """One assistant reply and the recommendation rows hanging off it, as a turn
+    leaves them: the route writes the message and the outbox writes the rows.
+    Without a chat it gets a new one, so callers never share one by accident."""
+    memory = MemoryService(db)
+    if conversation_id is None:
+        conversation = Conversation(profile_id=profile_id)
+        db.add(conversation)
+        await db.flush()
+        conversation_id = conversation.id
+    message = await memory.save_assistant_message(conversation_id, content)
+    return message, await memory.save_recommendations(profile_id, message.id, tracks)
+
+
+async def bank_window(db, profile_id: int, *, accepted: int, verdicts: int) -> None:
     """Changes already accepted and tracks already rated in the rewrite window."""
     for i in range(accepted):
         db.add(
             ProfileProposal(
-                session_id=session_id,
+                profile_id=profile_id,
                 kind="chat",
                 status="accepted",
                 values="{}",
@@ -61,10 +103,9 @@ async def bank_window(db, session_id: str, *, accepted: int, verdicts: int) -> N
                 resolved_at=datetime.now(timezone.utc),
             )
         )
-    memory = MemoryService(db)
-    _, recs = await memory.save_assistant_message(
-        session_id,
-        "reply",
+    _, recs = await delivered_reply(
+        db,
+        profile_id,
         [
             {
                 "title": f"Song {i}",
@@ -75,6 +116,7 @@ async def bank_window(db, session_id: str, *, accepted: int, verdicts: int) -> N
             for i in range(verdicts)
         ],
     )
+    memory = MemoryService(db)
     for rec in recs:
-        await memory.record_feedback(session_id, rec.id, "positive")
+        await memory.record_feedback(profile_id, rec.id, "positive")
     await db.flush()

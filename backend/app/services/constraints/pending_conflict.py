@@ -1,4 +1,4 @@
-"""The avoid term a session was just asked about, held for its next turn only.
+"""The avoid term a chat was just asked about, held for its next turn only.
 Process-local and lost on restart, which costs nothing but asking again."""
 import re
 
@@ -9,17 +9,18 @@ YES_CUES = frozenset(
 NO_CUES = frozenset({"não", "nao", "deixa", "esquece", "no", "nope", "skip"})
 _WORDS = re.compile(r"\w+")
 
-# One term per session: a new question replaces the old one.
-_pending: dict[str, str] = {}
+# One term per chat: a new question replaces the old one, and a "sim" in another
+# chat answers nothing.
+_pending: dict[tuple[int, int], str] = {}
 
 
-def remember(session_id: str, term: str) -> None:
-    _pending[session_id] = term
+def remember(profile_id: int, conversation_id: int, term: str) -> None:
+    _pending[(profile_id, conversation_id)] = term
 
 
-def take(session_id: str) -> str | None:
-    """Pop the session's pending term, so it never outlives the next turn."""
-    return _pending.pop(session_id, None)
+def take(profile_id: int, conversation_id: int) -> str | None:
+    """Pop the chat's pending term, so it never outlives the next turn."""
+    return _pending.pop((profile_id, conversation_id), None)
 
 
 def confirms(message: str) -> bool:
