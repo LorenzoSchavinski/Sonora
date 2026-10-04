@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 # Most recordings one turn may draw: each is verified downstream, so this is
 # what keeps a prolific artist from becoming hundreds of catalog lookups.
-_MAX_SAMPLE = 30
+_MAX_SAMPLE = 40
 # How many tracks the non-MB fallback asks each source for; the window's depth
 # is the only defence against the endpoints' popularity ordering.
 _FALLBACK_WINDOW = 100
@@ -84,7 +84,6 @@ def _listing_sources() -> list[tuple[str, _ListTracks]]:
 async def more_by_artist_proposals(
     focus: ResolvedArtist,
     profile_id: int,
-    limit: int = _MAX_SAMPLE,
     *,
     blocklist: set[tuple[str, str]],
     degraded: list[str],
@@ -93,7 +92,7 @@ async def more_by_artist_proposals(
     listed by MB when the focus carries a row id and by the non-MB chain if not."""
     try:
         return await asyncio.wait_for(
-            _sample_discography(focus, profile_id, limit, blocklist, degraded),
+            _sample_discography(focus, profile_id, blocklist, degraded),
             _HANG_GUARD_S,
         )
     except TimeoutError:
@@ -114,7 +113,7 @@ async def more_by_artist_proposals(
 
 def _draw_priority(seed_material: bytes, key: tuple[str, str]) -> int:
     """A track's random lot under this turn's seed, hashed from its canonical
-    identity so a reorder or a larger `limit` leaves other lots where they were."""
+    identity so a reorder or a larger draw leaves other lots where they were."""
     digest = hashlib.blake2b(
         seed_material + b"\x00" + "\x00".join(key).encode("utf-8"),
         digest_size=8,
@@ -125,13 +124,9 @@ def _draw_priority(seed_material: bytes, key: tuple[str, str]) -> int:
 async def _sample_discography(
     focus: ResolvedArtist,
     profile_id: int,
-    limit: int,
     blocklist: set[tuple[str, str]],
     degraded: list[str],
 ) -> ProposalBatch:
-    if limit <= 0:
-        return ProposalBatch(tracks=[], raw_count=0, blocklisted=0, malformed=0)
-
     fallback_unavailable = False
     listed_by: list[str] = []
     malformed = 0
@@ -150,7 +145,7 @@ async def _sample_discography(
                 continue
             seen_recording_ids.add(recording_id)
             valid_rows.append((recording_id, pair))
-        pairs = [pair for _recording_id, pair in sorted(valid_rows)]
+        pairs = [pair for _recording_id, pair in valid_rows]
         fallback_source = None
         identity = focus.mbid or str(focus.artist_id)
     elif focus.mb_absent or focus.resolved:
@@ -168,7 +163,7 @@ async def _sample_discography(
         return ProposalBatch(tracks=[], raw_count=0, blocklisted=0, malformed=0)
 
     # Variants one canonical key folds together are one track downstream, and
-    # `pairs` arrives totally ordered, so the surviving spelling is deterministic.
+    # `pairs` arrives totally ordered, so the first (studio original) survives.
     distinct: dict[tuple[str, str], tuple[str, str]] = {}
     for pair in pairs:
         distinct.setdefault(track_key(*pair), pair)
@@ -187,7 +182,7 @@ async def _sample_discography(
     )
     sample = [
         ProposedTrack(artist=artist, title=title)
-        for artist, title in ranked[: min(limit, _MAX_SAMPLE)]
+        for artist, title in ranked[:_MAX_SAMPLE]
     ]
     return ProposalBatch(
         tracks=sample,
