@@ -1,39 +1,35 @@
+import shutil
+
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.config import Settings
-from app.database import Base, _install_sqlite_pragmas
-
-# Import models so they register on Base.metadata before create_all.
-from app.models.conversation import Conversation, Message  # noqa: F401
-from app.models.enrichment_cache import EnrichmentCache  # noqa: F401
-from app.models.feedback import Feedback  # noqa: F401
-from app.models.generation_job import GenerationJob  # noqa: F401
-from app.models.profile import UserProfile  # noqa: F401
-from app.models.profile_proposal import ProfileProposal  # noqa: F401
-from app.models.recommendation import Recommendation  # noqa: F401
-from app.models.seen_track import SeenTrack  # noqa: F401
-from app.models.persistence_job import PersistenceJob  # noqa: F401
-from app.models.user import User  # noqa: F401
-from app.models.auth_session import AuthSession  # noqa: F401
+from app.database import _install_sqlite_pragmas, upgrade_database
+from app.models.profile import UserProfile
+from app.models.user import User
 from app.services.persistence_handler import persist_response_job
 from app.services.persistence_outbox import PersistenceOutbox
 from app.services.request_telemetry import emit_persistence_job
 from tests._outbox_binding import bind_outbox_factory, unbind_outbox
 
 
+@pytest.fixture(scope="session")
+def migrated_template(tmp_path_factory):
+    """A sqlite file migrated to head once; each test copies it."""
+    path = tmp_path_factory.mktemp("template") / "sonora.db"
+    upgrade_database(database_url=f"sqlite+aiosqlite:///{path}")
+    return path
+
+
 @pytest.fixture
-async def session_factory(tmp_path):
-    engine = create_async_engine(
-        f"sqlite+aiosqlite:///{tmp_path / 'sonora.db'}",
-        poolclass=NullPool,
-    )
+async def session_factory(tmp_path, migrated_template):
+    path = tmp_path / "sonora.db"
+    shutil.copy(migrated_template, path)
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}", poolclass=NullPool)
     _install_sqlite_pragmas(engine)
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
         yield session_factory
     finally:
         await engine.dispose()

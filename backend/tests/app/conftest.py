@@ -2,7 +2,7 @@
 import httpx
 import pytest
 
-from app import main
+from app import database, main
 from app.database import get_db
 from tests._generation_binding import configured_generation_jobs
 
@@ -15,6 +15,7 @@ async def client(db, session_factory, monkeypatch):
     """The app with no caller identity: routes take the test session, and the
     auth middleware resolves bearer tokens against the same tmp database."""
     monkeypatch.setattr(main, "SessionLocal", session_factory)
+    monkeypatch.setattr(database, "engine", session_factory.kw["bind"])
     main.app.dependency_overrides[get_db] = lambda: db
     try:
         # No lifespan: it gates on schema readiness, LLM roles and the outbox worker.
