@@ -113,7 +113,7 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
             children: [
               _DiscIn(
                 animation: _controller,
-                child: const BrandDisc(size: 150, spin: Duration(seconds: 6)),
+                child: const BrandDisc.original(size: 150, spin: null),
               ),
               const SizedBox(height: 28),
               _Rise(

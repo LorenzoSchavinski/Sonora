@@ -9,8 +9,6 @@ class SonoraColors extends ThemeExtension<SonoraColors> {
     required this.ink,
     required this.prose,
     required this.moss,
-    required this.record,
-    required this.discGroove,
     required this.surfaceUser,
     required this.surfaceAssistant,
     required this.surfaceCard,
@@ -35,8 +33,6 @@ class SonoraColors extends ThemeExtension<SonoraColors> {
       ink = const Color(0xFF080C11),
       prose = const Color(0xFF2F3854),
       moss = const Color(0xFF3D4B39),
-      record = const Color(0xFF434F3D),
-      discGroove = const Color(0xFF384432),
       surfaceUser = const Color(0xFFE6E7DF),
       surfaceAssistant = const Color(0xFFEAE9E2),
       surfaceCard = const Color(0xFFFBFAF5),
@@ -64,8 +60,6 @@ class SonoraColors extends ThemeExtension<SonoraColors> {
       ink = const Color(0xFFF1EEE4),
       prose = const Color(0xFFD9DAE4),
       moss = const Color(0xFF5E7556),
-      record = const Color(0xFF6B855F),
-      discGroove = const Color(0xFF4D6247),
       surfaceUser = const Color(0xFF2A2E29),
       surfaceAssistant = const Color(0xFF232622),
       surfaceCard = const Color(0xFF1B1E1B),
@@ -92,8 +86,6 @@ class SonoraColors extends ThemeExtension<SonoraColors> {
   final Color ink;
   final Color prose;
   final Color moss;
-  final Color record;
-  final Color discGroove;
   final Color surfaceUser;
   final Color surfaceAssistant;
   final Color surfaceCard;
@@ -124,8 +116,6 @@ class SonoraColors extends ThemeExtension<SonoraColors> {
       ink: Color.lerp(ink, other.ink, t)!,
       prose: Color.lerp(prose, other.prose, t)!,
       moss: Color.lerp(moss, other.moss, t)!,
-      record: Color.lerp(record, other.record, t)!,
-      discGroove: Color.lerp(discGroove, other.discGroove, t)!,
       surfaceUser: Color.lerp(surfaceUser, other.surfaceUser, t)!,
       surfaceAssistant: Color.lerp(
         surfaceAssistant,

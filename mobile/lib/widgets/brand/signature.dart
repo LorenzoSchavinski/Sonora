@@ -28,7 +28,7 @@ class Signature extends StatelessWidget {
             color: colors.text2,
           ),
         ),
-        const BrandDisc(),
+        const BrandDisc.plain(),
       ],
     );
   }
