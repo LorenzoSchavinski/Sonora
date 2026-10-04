@@ -539,6 +539,9 @@ async def artist_relationships(artist_id: int, limit: int = 10) -> list[str]:
     return [r["name"] for r in rows]
 
 
+# Studio songs only: a recording counts through its Official Album/EP/Single release
+# groups that carry none of the excluded secondary types. `version_rank` orders
+# the studio original (Album, then EP, then Single, earliest group) first.
 _ARTIST_RECORDINGS_QUERY = """
 SELECT
     rn.recording_id,
@@ -547,14 +550,38 @@ SELECT
     an.name AS artist_name
 FROM app_search.recording_norm rn
 JOIN app_search.artist_norm an ON an.artist_id = rn.artist_id
-WHERE rn.artist_id = $1
-ORDER BY rn.recording_id ASC
+JOIN musicbrainz.recording r ON r.id = rn.recording_id AND NOT r.video
+CROSS JOIN LATERAL (
+    SELECT
+        min(CASE pt.name WHEN 'Album' THEN 1 WHEN 'EP' THEN 2 ELSE 3 END) AS version_rank,
+        min(rgm.first_release_date_year) AS first_year
+    FROM musicbrainz.track tr
+    JOIN musicbrainz.medium med ON med.id = tr.medium
+    JOIN musicbrainz.release rel ON rel.id = med.release
+    JOIN musicbrainz.release_status rs ON rs.id = rel.status AND rs.name = 'Official'
+    JOIN musicbrainz.release_group rg ON rg.id = rel.release_group
+    JOIN musicbrainz.release_group_primary_type pt
+         ON pt.id = rg.type AND pt.name IN ('Album', 'EP', 'Single')
+    LEFT JOIN musicbrainz.release_group_meta rgm ON rgm.id = rg.id
+    WHERE tr.recording = rn.recording_id
+      AND NOT EXISTS (
+          SELECT 1
+          FROM musicbrainz.release_group_secondary_type_join sj
+          JOIN musicbrainz.release_group_secondary_type st ON st.id = sj.secondary_type
+          WHERE sj.release_group = rg.id
+            AND st.name IN ('Live', 'Demo', 'Remix', 'Compilation', 'Interview',
+                            'Mixtape/Street', 'DJ-mix', 'Spokenword', 'Audiobook',
+                            'Audio drama', 'Field recording')
+      )
+) best
+WHERE rn.artist_id = $1 AND best.version_rank IS NOT NULL
+ORDER BY best.version_rank, best.first_year NULLS LAST, rn.recording_id
 """
 
 
 async def list_artist_recordings(artist_id: int) -> list[dict]:
-    """Canonical recordings for an artist in stable recording id order; empty means
-    MB holds none. A lookup that never ran raises, since more_by reports the empty."""
+    """Studio recordings for an artist, original versions first; empty means MB
+    holds none. A lookup that never ran raises, since more_by reports the empty."""
     pool = await _require_pool()
     rows = await _fetch_rows(pool, _ARTIST_RECORDINGS_QUERY, artist_id)
     return [dict(row) for row in rows]

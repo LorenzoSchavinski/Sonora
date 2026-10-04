@@ -458,7 +458,7 @@ async def test_storefront_hint_follows_the_focus_artist_or_defaults_to_none(
     focus_constraints.gates.focus_artist = focus
     storefronts: list[str | None] = []
 
-    async def sample(_focus, _profile_id, _limit, *, blocklist, degraded):
+    async def sample(_focus, _profile_id, *, blocklist, degraded):
         return _proposal_batch(ProposedTrack(artist="Sobs", title="Telltale Signs"))
 
     async def fake_propose(_plan, _constraints, record=None):

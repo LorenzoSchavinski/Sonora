@@ -211,7 +211,6 @@ async def generate_recommendations(
                 sample = await more_by_artist_proposals(
                     focus,
                     profile_id,
-                    constraints.proposer.desired_count,
                     blocklist=constraints.proposer.active_blocklist,
                     degraded=constraints.degraded,
                 )

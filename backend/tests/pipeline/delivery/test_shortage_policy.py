@@ -673,7 +673,7 @@ async def test_discography_outage_is_not_an_artist_without_recordings(db, monkey
         query="Björk", resolved=True, canonical_name="Björk", artist_id=1
     )
 
-    async def unavailable(_focus, _profile_id, _limit, *, blocklist, degraded):
+    async def unavailable(_focus, _profile_id, *, blocklist, degraded):
         raise MusicBrainzUnavailable("musicbrainz pool unavailable")
 
     async def verify(
@@ -749,7 +749,7 @@ async def test_a_served_fallback_grounds_a_focus_mb_could_not(db, monkeypatch):
     fake = _FakeResponder(monkeypatch, {"message": "ok", "picks": []})
     focus = ResolvedArtist(query="Sobs", resolved=False, mb_absent=True)
 
-    async def sample(_focus, _profile_id, _limit, *, blocklist, degraded):
+    async def sample(_focus, _profile_id, *, blocklist, degraded):
         return ProposalBatch(
             tracks=[], raw_count=40, blocklisted=40, malformed=0,
             fallback_source="lastfm",
@@ -787,7 +787,7 @@ async def test_an_unreachable_fallback_is_not_an_unknown_artist(db, monkeypatch)
     fake = _FakeResponder(monkeypatch, {"message": "deu ruim aqui", "picks": []})
     focus = ResolvedArtist(query="Sobs", resolved=False, mb_absent=True)
 
-    async def sample(_focus, _profile_id, _limit, *, blocklist, degraded):
+    async def sample(_focus, _profile_id, *, blocklist, degraded):
         degraded.append("lastfm_unavailable")
         return ProposalBatch(
             tracks=[], raw_count=0, blocklisted=0, malformed=0,

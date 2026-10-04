@@ -11,7 +11,7 @@ from app.catalog.deezer_lookup import DeezerIdentityUnconfirmed, DeezerUnavailab
 from app.catalog.lastfm_lookup import LastfmUnavailable
 from app.catalog.text_normalize import track_key
 from app.services import artist_discography, shortage_causes
-from app.services.artist_discography import more_by_artist_proposals
+from app.services.artist_discography import _MAX_SAMPLE, more_by_artist_proposals
 from app.services.constraints.model import ResolvedArtist
 
 Cause = shortage_causes.ShortageCause
@@ -128,21 +128,21 @@ def _keys(batch) -> set[tuple[str, str]]:
 
 async def test_second_turn_rotates_past_the_first_turn_picks(discography):
     """Filtering before the draw is what gives turn two tracks the first spent."""
-    discography(_rows(60))
+    discography(_rows(2 * _MAX_SAMPLE))
     focus = _focus()
 
     first = await more_by_artist_proposals(
-        focus, "session-1", 30, blocklist=set(), degraded=[]
+        focus, "session-1", blocklist=set(), degraded=[]
     )
-    assert len(first.tracks) == 30
+    assert len(first.tracks) == _MAX_SAMPLE
 
     second = await more_by_artist_proposals(
-        focus, "session-1", 30, blocklist=_keys(first), degraded=[]
+        focus, "session-1", blocklist=_keys(first), degraded=[]
     )
-    assert len(second.tracks) == 30
+    assert len(second.tracks) == _MAX_SAMPLE
     assert not _keys(first) & _keys(second)
-    assert second.raw_count == 60
-    assert second.blocklisted == 30
+    assert second.raw_count == 2 * _MAX_SAMPLE
+    assert second.blocklisted == _MAX_SAMPLE
 
 
 async def test_same_session_and_heard_state_draw_the_same_sample(discography):
@@ -152,10 +152,10 @@ async def test_same_session_and_heard_state_draw_the_same_sample(discography):
     heard = {track_key("Björk", "Track 3"), track_key("Björk", "Track 11")}
 
     first = await more_by_artist_proposals(
-        focus, "session-1", 30, blocklist=heard, degraded=[]
+        focus, "session-1", blocklist=heard, degraded=[]
     )
     second = await more_by_artist_proposals(
-        focus, "session-1", 30, blocklist=heard, degraded=[]
+        focus, "session-1", blocklist=heard, degraded=[]
     )
     assert [(t.artist, t.title) for t in first.tracks] == [
         (t.artist, t.title) for t in second.tracks
@@ -172,12 +172,12 @@ async def test_exhaustion_only_when_the_full_discography_is_consumed(discography
     almost = {track_key("Björk", f"Track {index}") for index in range(5)}
 
     alive = await more_by_artist_proposals(
-        focus, "session-1", 30, blocklist=almost, degraded=[]
+        focus, "session-1", blocklist=almost, degraded=[]
     )
     assert [(t.artist, t.title) for t in alive.tracks] == [("Björk", "Track 5")]
 
     spent = await more_by_artist_proposals(
-        focus, "session-1", 30,
+        focus, "session-1",
         blocklist=almost | {track_key("Björk", "Track 5")}, degraded=[],
     )
     assert spent.tracks == []
@@ -188,7 +188,7 @@ async def test_an_artist_without_recordings_is_not_an_exhausted_one(discography)
     """Empty with nothing blocklisted: the other way `tracks` comes back empty."""
     discography([])
     batch = await more_by_artist_proposals(
-        _focus(), "session-1", 30, blocklist=set(), degraded=[]
+        _focus(), "session-1", blocklist=set(), degraded=[]
     )
     assert (batch.tracks, batch.raw_count, batch.blocklisted) == ([], 0, 0)
 
@@ -215,7 +215,7 @@ async def test_heard_matching_crosses_scripts(discography):
     )
 
     batch = await more_by_artist_proposals(
-        focus, "session-1", 30,
+        focus, "session-1",
         blocklist={track_key("Yorushika", "Say It Ain't So")}, degraded=[],
     )
     assert [(t.artist, t.title) for t in batch.tracks] == [
@@ -235,7 +235,7 @@ async def test_a_focus_without_an_mb_id_lists_nothing_when_no_source_holds_it(
     discography(_rows(20))
 
     batch = await more_by_artist_proposals(
-        _unindexed_focus(), "session-1", 30, blocklist=set(), degraded=[]
+        _unindexed_focus(), "session-1", blocklist=set(), degraded=[]
     )
 
     assert batch.tracks == []
@@ -255,7 +255,7 @@ async def test_an_mb_resolved_focus_never_reaches_the_fallback(discography, fall
     fallback.lastfm = _window(100, artist="Björk")
 
     batch = await more_by_artist_proposals(
-        _focus(), "session-1", 30, blocklist=set(), degraded=[]
+        _focus(), "session-1", blocklist=set(), degraded=[]
     )
 
     assert fallback.calls == []
@@ -267,10 +267,10 @@ async def test_lastfm_lists_a_focus_musicbrainz_does_not_hold(fallback):
     fallback.deezer = _window(40)
 
     batch = await more_by_artist_proposals(
-        _unindexed_focus(), "session-1", 30, blocklist=set(), degraded=[]
+        _unindexed_focus(), "session-1", blocklist=set(), degraded=[]
     )
 
-    assert len(batch.tracks) == 30
+    assert len(batch.tracks) == _MAX_SAMPLE
     assert (batch.raw_count, batch.blocklisted) == (100, 0)
     assert batch.fallback_source == "lastfm"
     # Last.fm answered, so Deezer is never asked — and the window is deep.
@@ -284,10 +284,10 @@ async def test_a_focus_the_tag_rescue_missed_is_still_listed(fallback):
     fallback.lastfm = _window(100)
 
     batch = await more_by_artist_proposals(
-        _unresolved_focus(), "session-1", 30, blocklist=set(), degraded=[]
+        _unresolved_focus(), "session-1", blocklist=set(), degraded=[]
     )
 
-    assert len(batch.tracks) == 30
+    assert len(batch.tracks) == _MAX_SAMPLE
     assert (batch.raw_count, batch.fallback_source) == (100, "lastfm")
 
 
@@ -296,7 +296,7 @@ async def test_a_focus_musicbrainz_never_answered_about_is_not_listed(fallback):
     fallback.lastfm = _window(100)
 
     batch = await more_by_artist_proposals(
-        _unanswered_focus(), "session-1", 30, blocklist=set(), degraded=[]
+        _unanswered_focus(), "session-1", blocklist=set(), degraded=[]
     )
 
     assert (batch.tracks, batch.raw_count) == ([], 0)
@@ -313,10 +313,10 @@ async def test_a_focus_rescued_after_an_mb_outage_is_still_listed(fallback):
     fallback.lastfm = _window(100)
 
     batch = await more_by_artist_proposals(
-        _rescued_focus(), "session-1", 30, blocklist=set(), degraded=[]
+        _rescued_focus(), "session-1", blocklist=set(), degraded=[]
     )
 
-    assert len(batch.tracks) == 30
+    assert len(batch.tracks) == _MAX_SAMPLE
     assert (batch.raw_count, batch.fallback_source) == (100, "lastfm")
     assert fallback.calls == [("lastfm", "Sobs", 100)]
 
@@ -359,7 +359,7 @@ async def test_a_focus_rescued_after_an_mb_outage_with_no_source_holds_lists_not
     """The catalogs that answered carry the emptiness; MB's silence stays out
     of the picks themselves."""
     batch = await more_by_artist_proposals(
-        _rescued_focus(), "session-1", 30, blocklist=set(), degraded=[]
+        _rescued_focus(), "session-1", blocklist=set(), degraded=[]
     )
     assert (batch.tracks, batch.raw_count) == ([], 0)
     assert batch.listed_by == ["lastfm", "deezer"]
@@ -369,10 +369,10 @@ async def test_deezer_serves_when_lastfm_holds_nothing(fallback):
     fallback.deezer = _window(40)
 
     batch = await more_by_artist_proposals(
-        _unindexed_focus(), "session-1", 30, blocklist=set(), degraded=[]
+        _unindexed_focus(), "session-1", blocklist=set(), degraded=[]
     )
 
-    assert len(batch.tracks) == 30
+    assert len(batch.tracks) == _MAX_SAMPLE
     assert (batch.raw_count, batch.fallback_source) == (40, "deezer")
     assert [source for source, _name, _limit in fallback.calls] == ["lastfm", "deezer"]
 
@@ -383,11 +383,11 @@ async def test_the_fallback_sample_is_not_the_head_of_the_window(fallback):
     fallback.lastfm = _window(100)
 
     batch = await more_by_artist_proposals(
-        _unindexed_focus(), "session-1", 30, blocklist=set(), degraded=[]
+        _unindexed_focus(), "session-1", blocklist=set(), degraded=[]
     )
 
     picked = {track.title for track in batch.tracks}
-    assert picked != {title for _artist, title in _window(30)}
+    assert picked != {title for _artist, title in _window(_MAX_SAMPLE)}
     assert picked <= {title for _artist, title in _window(100)}
     assert any(title >= "Track 50" for title in picked)  # the deep half is in play
 
@@ -402,11 +402,11 @@ async def test_fallback_draw_is_order_independent_over_track_identity(fallback):
 
     fallback.lastfm = forward
     first = await more_by_artist_proposals(
-        focus, "session-1", 30, blocklist=heard, degraded=[]
+        focus, "session-1", blocklist=heard, degraded=[]
     )
     fallback.lastfm = forward[::-1]
     reshuffled = await more_by_artist_proposals(
-        focus, "session-1", 30, blocklist=heard, degraded=[]
+        focus, "session-1", blocklist=heard, degraded=[]
     )
     assert [(t.artist, t.title) for t in first.tracks] == [
         (t.artist, t.title) for t in reshuffled.tracks
@@ -421,11 +421,11 @@ async def test_fallback_draw_is_order_independent_over_track_identity(fallback):
     ]
     fallback.lastfm = window
     qualified = await more_by_artist_proposals(
-        focus, "session-1", 30, blocklist=set(), degraded=[]
+        focus, "session-1", blocklist=set(), degraded=[]
     )
     fallback.lastfm = window[::-1]
     qualified_reversed = await more_by_artist_proposals(
-        focus, "session-1", 30, blocklist=set(), degraded=[]
+        focus, "session-1", blocklist=set(), degraded=[]
     )
     titles = [(t.artist, t.title) for t in qualified.tracks]
     assert len(titles) == 3
@@ -441,7 +441,7 @@ async def test_an_exhausted_fallback_window_is_not_an_unlisted_artist(fallback):
     heard = {track_key("Sobs", f"Track {index:02d}") for index in range(3)}
 
     batch = await more_by_artist_proposals(
-        _unindexed_focus(), "session-1", 30, blocklist=heard, degraded=[]
+        _unindexed_focus(), "session-1", blocklist=heard, degraded=[]
     )
 
     assert batch.tracks == []
@@ -463,19 +463,35 @@ async def test_collaboration_credits_are_reduced_to_the_lead_artist(fallback):
     ]
 
     batch = await more_by_artist_proposals(
-        _unindexed_focus(), "session-1", 30, blocklist=set(), degraded=[]
+        _unindexed_focus(), "session-1", blocklist=set(), degraded=[]
     )
 
     assert {track.artist for track in batch.tracks} == {"Sobs"}
 
     fallback.lastfm = [("Sobs feat. Cavetown", "Telltale Signs"), ("Sobs", "Girl")]
     blocklisted = await more_by_artist_proposals(
-        _unindexed_focus(), "session-1", 30,
+        _unindexed_focus(), "session-1",
         blocklist={track_key("Sobs", "Telltale Signs")}, degraded=[],
     )
 
     assert [(t.artist, t.title) for t in blocklisted.tracks] == [("Sobs", "Girl")]
     assert blocklisted.blocklisted == 1
+
+
+async def test_first_listed_version_of_a_song_survives_the_fold(discography):
+    """MB lists the studio original first; list order, not recording id, picks the survivor."""
+    discography(
+        [
+            {"recording_id": 9, "title": "Song", "artist_name": "Björk"},
+            {"recording_id": 2, "title": "Song (Remastered 2011)", "artist_name": "Björk"},
+        ]
+    )
+
+    batch = await more_by_artist_proposals(
+        _focus(), "session-1", blocklist=set(), degraded=[]
+    )
+
+    assert [track.title for track in batch.tracks] == ["Song"]
 
 
 async def test_discography_rows_validate_credit_and_shape(
@@ -505,7 +521,6 @@ async def test_discography_rows_validate_credit_and_shape(
     batch = await more_by_artist_proposals(
         _focus("Earth, Wind & Fire"),
         "session-1",
-        30,
         blocklist=set(),
         degraded=[],
     )
@@ -527,7 +542,7 @@ async def test_an_unreachable_source_is_recorded_not_read_as_a_miss(fallback):
     degraded: list[str] = []
 
     batch = await more_by_artist_proposals(
-        _unindexed_focus(), "session-1", 30, blocklist=set(), degraded=degraded
+        _unindexed_focus(), "session-1", blocklist=set(), degraded=degraded
     )
 
     assert (batch.tracks, batch.raw_count) == ([], 0)
@@ -559,7 +574,7 @@ async def test_the_chain_moves_on_from_an_unreachable_source(fallback, lastfm_fa
     degraded: list[str] = []
 
     batch = await more_by_artist_proposals(
-        _unindexed_focus(), "session-1", 30, blocklist=set(), degraded=degraded
+        _unindexed_focus(), "session-1", blocklist=set(), degraded=degraded
     )
 
     assert (batch.raw_count, batch.fallback_source) == (40, "deezer")
@@ -581,7 +596,7 @@ async def test_a_source_that_could_not_identify_the_artist_is_skipped(fallback):
     degraded: list[str] = []
 
     batch = await more_by_artist_proposals(
-        _unindexed_focus(), "session-1", 30, blocklist=set(), degraded=degraded
+        _unindexed_focus(), "session-1", blocklist=set(), degraded=degraded
     )
 
     assert (batch.tracks, batch.raw_count) == ([], 0)
@@ -607,7 +622,7 @@ async def test_an_unconfigured_lastfm_is_skipped_rather_than_failed(fallback):
     degraded: list[str] = []
 
     batch = await more_by_artist_proposals(
-        _unindexed_focus(), "session-1", 30, blocklist=set(), degraded=degraded
+        _unindexed_focus(), "session-1", blocklist=set(), degraded=degraded
     )
 
     assert (batch.raw_count, batch.fallback_source) == (40, "deezer")
@@ -632,7 +647,7 @@ async def test_a_stalled_source_breaches_the_hang_guard(monkeypatch):
     degraded: list[str] = []
 
     batch = await more_by_artist_proposals(
-        _unindexed_focus(), "session-1", 30, blocklist=set(), degraded=degraded
+        _unindexed_focus(), "session-1", blocklist=set(), degraded=degraded
     )
 
     assert (batch.tracks, batch.raw_count) == ([], 0)
