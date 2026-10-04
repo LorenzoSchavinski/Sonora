@@ -83,17 +83,17 @@ def _listing_sources() -> list[tuple[str, _ListTracks]]:
 
 async def more_by_artist_proposals(
     focus: ResolvedArtist,
-    session_id: str,
+    profile_id: int,
     limit: int = _MAX_SAMPLE,
     *,
     blocklist: set[tuple[str, str]],
     degraded: list[str],
 ) -> ProposalBatch:
-    """A session-stable random sample of the focus artist's UNHEARD discography,
+    """A profile-stable random sample of the focus artist's UNHEARD discography,
     listed by MB when the focus carries a row id and by the non-MB chain if not."""
     try:
         return await asyncio.wait_for(
-            _sample_discography(focus, session_id, limit, blocklist, degraded),
+            _sample_discography(focus, profile_id, limit, blocklist, degraded),
             _HANG_GUARD_S,
         )
     except TimeoutError:
@@ -124,7 +124,7 @@ def _draw_priority(seed_material: bytes, key: tuple[str, str]) -> int:
 
 async def _sample_discography(
     focus: ResolvedArtist,
-    session_id: str,
+    profile_id: int,
     limit: int,
     blocklist: set[tuple[str, str]],
     degraded: list[str],
@@ -179,7 +179,7 @@ async def _sample_discography(
     heard = TrackAliasIndex(blocklist, probes=pairs)
     unheard = [pair for pair in pairs if pair not in heard]
 
-    seed_material = f"{session_id}:{identity}".encode("utf-8")
+    seed_material = f"{profile_id}:{identity}".encode("utf-8")
     # Smallest-priority-first over the whole population, never its head: the
     # sources rank by plays, which must not decide what gets recommended.
     ranked = sorted(

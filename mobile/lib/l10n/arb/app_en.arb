@@ -1,0 +1,171 @@
+{
+  "@@locale": "en",
+
+  "tagline": "music finds you here",
+  "taglineTwoLine": "music\nfinds you here",
+
+  "welcomeHeadline": "your next\nfavorite starts\nhere.",
+  "welcomeSubtitle": "a conversation about your taste.\nyour next great discovery.",
+  "welcomeCta": "find my sound",
+  "signInLabel": "sign in",
+
+  "invalidEmailError": "enter a valid email address",
+  "loginHeadline": "welcome back.",
+  "loginSubtitle": "pick up where your taste left off.",
+  "emailLabel": "email",
+  "emailPlaceholder": "you@domain.com",
+  "passwordLabel": "password",
+  "passwordPlaceholder": "your password",
+  "confirmPasswordLabel": "confirm password",
+  "confirmPasswordPlaceholder": "repeat your password",
+  "shortPasswordError": "use at least 8 characters",
+  "passwordMismatchError": "the passwords don't match",
+  "wrongCredentialsError": "email or password is wrong",
+  "emailRegisteredError": "this email already has an account",
+  "createAccountHeadline": "let's start.",
+  "createAccountSubtitle": "a few details, then we listen.",
+  "createAccountLabel": "create account",
+  "switchToRegisterLink": "create an account",
+  "switchToSignInLink": "i already have an account",
+
+  "setupHeadline": "what do you love\nlistening to?",
+  "setupLead": "tell us about artists, genres or tracks you love.",
+  "setupTabDescribe": "describe your taste",
+  "setupTabImport": "import a playlist",
+  "setupSubmit": "build my profile",
+  "setupDescriptionTooShort": "tell us a bit more, a few artists or a mood is enough",
+  "setupInvalidPlaylistLink": "paste a spotify or youtube playlist link",
+  "setupTasteHint": "artists, genres, moods, anything",
+  "setupPlaylistLabel": "playlist link",
+  "setupPlaylistHelp": "spotify and youtube music playlists, at least 3 tracks. we start from what you already play.",
+
+  "generatingHeadline": "sketching\nyour taste.",
+  "generatingStepReading": "reading what you wrote",
+  "generatingStepOpening": "opening your playlist",
+  "generatingStepThreads": "finding the threads",
+  "generatingStepWriting": "writing it down",
+  "generatingGenericFailure": "our profile writer is taking a break. nothing was saved.",
+  "generatingInterrupted": "that run was interrupted. try again.",
+  "generatingErrorTooFewTracks": "that playlist's too short. we need at least 3 tracks.",
+  "generatingErrorPlaylistInvalid": "we couldn't read that playlist. check the link and try again.",
+  "generatingErrorPlaylistUnreachable": "we couldn't reach that playlist. try again in a moment.",
+  "generatingErrorInternal": "something broke on our end. try again.",
+  "generatingFailureTitle": "that didn't take.",
+  "retryLabel": "try again",
+
+  "reviewHeadline": "a first sketch\nof your taste.",
+  "reviewCta": "let’s find some music",
+  "editProfileLabel": "edit profile",
+
+  "editProfileSheetTitle": "edit your profile",
+  "editProfileSheetLead": "change anything that reads wrong",
+  "modeSimple": "simple",
+  "modeAdvanced": "advanced",
+  "tasteFieldGenres": "genres",
+  "tasteFieldInstruments": "instruments",
+  "tasteFieldArtistsCore": "artists",
+  "tasteFieldAvoid": "avoid",
+  "editorUnknownTerms": "not in the vocabulary: {terms}",
+  "@editorUnknownTerms": {
+    "placeholders": {
+      "terms": { "type": "String" }
+    }
+  },
+  "editorBlankDisplayText": "the summary can't be empty.",
+  "saveLabel": "save",
+  "cancelLabel": "cancel",
+
+  "detailSaveError": "could not save your changes, try again.",
+  "detailVersionConflict": "this profile changed elsewhere, reload before saving.",
+  "backToProfileLabel": "back to profile",
+  "detailHeadline": "the sound you come back to",
+  "detailEditingHint": "tap any text to change it, then done.",
+  "tasteThreadsTitle": "taste threads",
+  "doneLabel": "done",
+
+  "overviewHeadline": "your listening profile",
+  "summaryCardLead": "a snapshot of what you enjoy, and how sonora listens with you.",
+  "viewFullProfileLabel": "view full profile",
+  "serviceSectionTitle": "listening service",
+  "serviceSectionLead": "where tracks open",
+  "appearanceSectionTitle": "appearance",
+  "appearanceSectionLead": "light or dark",
+  "languageSectionTitle": "language",
+  "languageSectionLead": "english or português",
+  "languageLabel": "language",
+  "languageSheetLead": "choose your language",
+  "logoutLabel": "log out",
+  "navChatLabel": "chat",
+  "navSettingsLabel": "settings",
+
+  "themeLabel": "theme",
+  "themeSheetLead": "how sonora looks",
+  "themeLight": "light",
+  "themeLightDescription": "always light",
+  "themeDark": "dark",
+  "themeDarkDescription": "always dark",
+
+  "composerRewritingPlaceholder": "rewriting your profile…",
+  "composerDefaultPlaceholder": "refine your sound…",
+  "pendingProposalMessage": "resolve the suggestion above to keep going",
+  "newConversationLabel": "new conversation",
+  "newChatTitle": "new chat",
+  "timeJustNow": "just now",
+  "timeMinutesAgo": "{count}m ago",
+  "@timeMinutesAgo": {
+    "placeholders": {
+      "count": { "type": "int" }
+    }
+  },
+  "timeHoursAgo": "{count}h ago",
+  "@timeHoursAgo": {
+    "placeholders": {
+      "count": { "type": "int" }
+    }
+  },
+  "timeDaysAgo": "{count}d ago",
+  "@timeDaysAgo": {
+    "placeholders": {
+      "count": { "type": "int" }
+    }
+  },
+  "sendLabel": "send",
+  "backLabel": "back",
+
+  "previewUnavailable": "preview unavailable",
+  "likeLabel": "like",
+  "dislikeLabel": "dislike",
+  "playPreviewLabel": "play preview",
+
+  "profileSuggestionLabel": "profile suggestion",
+  "acceptLabel": "accept",
+  "rejectLabel": "reject",
+  "editLabel": "edit",
+  "declinedLabel": "declined",
+  "acceptedLabel": "accepted",
+  "acceptedWithEditsLabel": "accepted with your edits",
+  "replacedLabel": "replaced by a newer suggestion",
+  "editSuggestionSheetTitle": "edit the suggestion",
+  "editSuggestionSheetLead": "rewrite it in your words, then accept",
+  "saveAndAcceptLabel": "save and accept",
+
+  "rewritingProfileMessage": "rewriting your profile from what you've been picking",
+  "profileUpdatedEvent": "profile updated · v{version}",
+  "@profileUpdatedEvent": {
+    "placeholders": {
+      "version": { "type": "int" }
+    }
+  },
+  "profileRewrittenEvent": "profile rewritten from your recent picks · v{version}",
+  "@profileRewrittenEvent": {
+    "placeholders": {
+      "version": { "type": "int" }
+    }
+  },
+
+  "emptyStatePrompt": "what sounds good today?",
+
+  "genericErrorMessage": "something went wrong.",
+  "errorOffline": "no connection. check your network.",
+  "transcriptLoadError": "Couldn't retrieve this chat."
+}

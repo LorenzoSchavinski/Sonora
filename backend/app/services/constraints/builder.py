@@ -14,8 +14,8 @@ from app.catalog.text_normalize import (
     track_key,
 )
 from app.llm.prompts.taste_vocab import canonical_taste_term
+from app.models.profile import UserProfile
 
-from app.services import profile_service
 from app.services.constraints.countries import to_alpha2
 from app.services.constraints.hints import gather_hints
 from app.services.constraints.model import (
@@ -182,10 +182,11 @@ async def _timed_bio(
 
 async def build_constraints(
     decision: PlanDecision,
-    session_id: str,
+    profile_id: int,
     memory: MemoryService,
     record: RequestRecord | None = None,
     *,
+    conversation_id: int,
     language: str = "en",
     lifted_avoid: str | None = None,
 ) -> ConstraintSet | ConflictOverride:
@@ -198,15 +199,13 @@ async def build_constraints(
 
     # Local read before any external call: a wanted genre the profile avoids ends
     # the turn with a question, and the confirming turn lifts that one term.
-    profile_features = _taste_features(
-        await profile_service.get_profile(memory.db, session_id)
-    )
+    profile_features = _taste_features(await memory.db.get(UserProfile, profile_id))
     profile_avoid = [
         term for term in _clean_list(profile_features.get("avoid")) if term != lifted_avoid
     ]
     avoided = _avoided_genre(flags.genres_wanted.values, profile_avoid)
     if avoided is not None:
-        remember(session_id, avoided)
+        remember(profile_id, conversation_id, avoided)
         return ConflictOverride(
             followup_question=text("conflict_avoid", language).format(genre=avoided),
             reason="avoid_conflict",
@@ -348,7 +347,7 @@ async def build_constraints(
         if focus is None:
             hints, _ = await asyncio.gather(
                 gather_hints(
-                    kept_seeds, session_id, artist_blocks, hint_degraded,
+                    kept_seeds, profile_id, artist_blocks, hint_degraded,
                     hang_guard_s=_HANG_GUARD_S, record=record,
                 ),
                 _timed_bio(kept_seeds, seed_songs, bio_degraded, record),
@@ -402,9 +401,9 @@ async def build_constraints(
     )
     # All three maps are read once per turn and travel in RankerContext.
     # Sequential, not gathered: one AsyncSession cannot serve concurrent queries.
-    artist_exposure = await memory.artist_exposure(session_id)
-    genre_exposure = await memory.genre_exposure(session_id)
-    artist_sentiments = await memory.artist_sentiments(session_id)
+    artist_exposure = await memory.artist_exposure(profile_id)
+    genre_exposure = await memory.genre_exposure(profile_id)
+    artist_sentiments = await memory.artist_sentiments(profile_id)
 
     # Two decisions, two names: more_by kills novelty outright, while an empty
     # profile only drops the scoring mechanisms and leaves the framing standing.
@@ -444,10 +443,10 @@ async def build_constraints(
         and (not target_genres or bool(flags.genres_wanted.values))
     )
     recent_feedback = (
-        await recent_chat_feedback(memory.db, session_id) if profile_background else []
+        await recent_chat_feedback(memory.db, profile_id) if profile_background else []
     )
     proposer = ProposerDirectives(
-        active_blocklist=await memory.active_blocklist(session_id),
+        active_blocklist=await memory.active_blocklist(profile_id),
         profile_grounded_only=all_seeds_unresolved
         and not flags.genres_wanted.values
         and not flags.countries.values,

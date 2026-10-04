@@ -1,21 +1,16 @@
-"""Playlist import: one happy path per source family (spotify, youtube), the
-route's representative failure mapping (playlist not found -> sanitized 400),
-and the one SSRF guard that matters because this service fetches URLs a user
-supplies (a redirect off the host allowlist is rejected before it's followed).
-The CJK tag stripping and prompt-injection escaping this service also does are
-unit behavior of `playlist_import_service`, not app-route surface; they belong
-to that module's own test file if one is added. All network here goes through
-fakes.
-"""
+"""Playlist import over faked network: one happy path per source family, the
+job's failure mapping, and the SSRF guard on the URLs a user supplies."""
 import json
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from sqlalchemy import select
 
-from app.api import profile as profile_api
 from app.models.profile import UserProfile
+from app.models.seen_track import SeenTrack
+from app.services import generation_jobs
 from app.services import playlist_import_service as pis
+from tests._profile_helpers import commit_user
 
 SESSION = "playlist-import"
 
@@ -25,10 +20,25 @@ def no_enrichment(monkeypatch):
     """The enrichment cascade is catalog-network by definition; the import
     tests exercise extraction only."""
 
-    async def passthrough(tracks):
+    async def passthrough(tracks, progress=None):
         return tracks
 
     monkeypatch.setattr(pis, "_enrich_tracks", passthrough)
+
+
+async def _three_youtube_tracks(_url, progress=None):
+    return [{"title": f"T{i}", "artist": "A"} for i in range(3)], False, "youtube"
+
+
+async def _import_playlist(jobs, user_id: str):
+    """One playlist job run to its outcome, as the route plus a poll would."""
+    job_id = await jobs.submit(
+        user_id,
+        "playlist",
+        {"url": "https://music.youtube.com/playlist?list=PL1", "language": "en"},
+    )
+    await jobs.run_inline(job_id)
+    return await jobs.get_owned(user_id, job_id)
 
 
 def _install_http(monkeypatch, handler) -> list[httpx.Request]:
@@ -49,14 +59,6 @@ def _install_http(monkeypatch, handler) -> list[httpx.Request]:
 
     monkeypatch.setattr(httpx.AsyncClient, "__init__", patched)
     return calls
-
-
-async def _post_playlist(db, url: str = "https://open.spotify.com/playlist/abc") -> HTTPException:
-    with pytest.raises(HTTPException) as raised:
-        await profile_api.generate_from_playlist(
-            profile_api.PlaylistProfileRequest(url=url), session_id=SESSION, db=db
-        )
-    return raised.value
 
 
 def _spotify_html(track_count: int) -> str:
@@ -119,42 +121,71 @@ async def test_youtube_caps_a_long_playlist_at_100(monkeypatch, no_enrichment):
     assert source == "youtube"
 
 
-class _ProfileLLM:
-    async def generate_json(self, messages, temperature, max_tokens=None):
-        return {"profile_text": "likes A", "display_text": "A"}
-
-
-async def test_the_playlist_source_becomes_the_preferred_catalog(db, monkeypatch):
+async def test_the_playlist_source_becomes_the_preferred_catalog(
+    session_factory, jobs, monkeypatch
+):
     """The import overrides whatever catalog the profile held before."""
-    async def extract(_url):
-        tracks = [{"title": f"T{i}", "artist": "A"} for i in range(3)]
-        return tracks, False, "youtube"
-
-    monkeypatch.setattr(profile_api, "extract_tracks_from_playlist", extract)
-    monkeypatch.setattr(profile_api, "get_llm_for_role", lambda _role: _ProfileLLM())
-    db.add(UserProfile(session_id=SESSION, profile_text="likes rock", preferred_catalog="spotify"))
-    await db.commit()
-
-    result = await profile_api.generate_from_playlist(
-        profile_api.PlaylistProfileRequest(url="https://music.youtube.com/playlist?list=PL1"),
-        session_id=SESSION,
-        db=db,
+    monkeypatch.setattr(
+        generation_jobs, "extract_tracks_from_playlist", _three_youtube_tracks
     )
+    user_id = await commit_user(session_factory, SESSION)
+    async with session_factory() as session:
+        session.add(
+            UserProfile(
+                user_id=user_id, profile_text="likes rock", preferred_catalog="spotify"
+            )
+        )
+        await session.commit()
 
-    assert result["preferred_catalog"] == "youtube"
-    assert result["profile_version"] == 2
+    job = await _import_playlist(jobs, user_id)
+
+    assert job.status == "succeeded"
+    assert job.result["preferred_catalog"] == "youtube"
+    assert job.result["profile_version"] == 2
 
 
-async def test_playlist_not_found_maps_to_a_sanitized_400(db, monkeypatch):
-    async def fail(_url):
+async def test_onboarding_with_no_existing_profile_seeds_seen_tracks(
+    session_factory, jobs, monkeypatch
+):
+    """First playlist import for a brand-new user: the profile must be flushed
+    before its id seeds seen_tracks, or the NOT NULL fk rolls back onboarding."""
+    monkeypatch.setattr(
+        generation_jobs, "extract_tracks_from_playlist", _three_youtube_tracks
+    )
+    user_id = await commit_user(session_factory, SESSION)
+
+    job = await _import_playlist(jobs, user_id)
+
+    async with session_factory() as session:
+        profile = await session.scalar(
+            select(UserProfile).where(UserProfile.user_id == user_id)
+        )
+        seen = (
+            await session.execute(
+                select(SeenTrack).where(SeenTrack.profile_id == profile.id)
+            )
+        ).scalars().all()
+
+    assert job.result["preferred_catalog"] == "youtube"
+    assert len(seen) == 3
+    assert {track.artist for track in seen} == {"A"}
+
+
+async def test_playlist_not_found_maps_to_a_sanitized_job_error(
+    session_factory, jobs, monkeypatch
+):
+    async def fail(_url, progress=None):
         raise pis.PlaylistNotFound("ConnectError: http://internal-host:8080 refused")
 
-    monkeypatch.setattr(profile_api, "extract_tracks_from_playlist", fail)
+    monkeypatch.setattr(generation_jobs, "extract_tracks_from_playlist", fail)
+    user_id = await commit_user(session_factory, SESSION)
 
-    raised = await _post_playlist(db)
+    job = await _import_playlist(jobs, user_id)
 
-    assert raised.status_code == 400
-    assert raised.detail == (
-        "Playlist not found. Check that the link points to an existing public playlist."
-    )
-    assert "internal-host" not in str(raised.detail)
+    assert job.status == "failed"
+    assert job.error == {
+        "code": "playlist_invalid",
+        "message": (
+            "Playlist not found. Check that the link points to an existing public playlist."
+        ),
+    }

@@ -1,7 +1,5 @@
 """Profile changes held until the user accepts, edits, or rejects them."""
 import json
-from collections.abc import Sequence
-from datetime import datetime, timezone
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from sqlalchemy import select, update
@@ -14,23 +12,28 @@ from app.models.profile_proposal import (
     ResolvedProposalStatus,
 )
 from app.services.profile_diff import TASTE_LISTS, ProfileDiff, moves_between
-from app.services.profile_display import display_lines, english_edit, shown_diff
+from app.services.profile_display import (
+    display_lines,
+    english_edit,
+    shown_diff,
+    shown_lines,
+)
 from app.services.profile_service import (
     ProfileConflictError,
     ProfileUpdate,
-    _apply_update,
-    _canonical_taste_features,
-    _diff_lines,
-    _stored_features,
-    _taste_lists,
-    get_profile,
+    apply_update,
+    canonical_taste_features,
+    diff_lines,
+    feature_lists,
+    stored_features,
 )
 from app.services.request_telemetry import RequestRecord
 from app.services.taste_lists import UnknownTermsError, normalize_list, unknown_terms
+from app.utc_time import utc_now
 
 
 class ProposalNotFound(Exception):
-    """No pending proposal with that id belongs to the session."""
+    """No pending proposal with that id belongs to the profile."""
 
 
 class EditedValues(BaseModel):
@@ -71,41 +74,40 @@ async def _merge_edited(
     values: dict[str, object],
     edited: EditedValues,
     profile: UserProfile,
-    proposed_avoid: Sequence[str],
+    diff: ProfileDiff,
 ) -> dict[str, object]:
+    lists = edited.model_dump(exclude_none=True, exclude={"display_text"})
+    # Checked before the display_text edit, so a refused save costs no translation.
+    terms = unknown_terms(lists.get("genres", ()), lists.get("instruments", ()))
+    if terms:
+        raise UnknownTermsError(terms)
     merged = dict(values)
     if edited.display_text is not None:
-        # A pt-BR user edits the translation; English stays the canonical.
-        _, display = await english_edit(profile, display_lines(edited.display_text))
+        # A pt-BR user edits the card's translation; the proposal's own lines map back
+        # to its English, so only lines the user typed are translated.
+        english = values.get("display_text", profile.display_text)
+        proposed = shown_lines(profile, english, diff, await shown_diff(profile, diff))
+        _, display = await english_edit(
+            profile, display_lines(edited.display_text), proposed.items()
+        )
         merged |= display
-    lists = edited.model_dump(exclude_none=True, exclude={"display_text"})
     if lists:
-        terms = unknown_terms(lists.get("genres", ()), lists.get("instruments", ()))
-        if terms:
-            raise UnknownTermsError(terms)
         # A proposal carrying no taste_features merges onto the profile's current
         # lists; an empty base would erase the ones the edit does not name.
-        features = _stored_features(merged.get("taste_features", profile.taste_features))
-        if "avoid" in lists:
-            # The rejection the user just stated survives their rewrite of the list.
-            lists["avoid"] = list(dict.fromkeys([*lists["avoid"], *proposed_avoid]))
+        features = stored_features(merged.get("taste_features", profile.taste_features))
         merged["taste_features"] = json.dumps(
-            _canonical_taste_features({**features, **lists})
+            canonical_taste_features({**features, **lists})
         )
     return merged
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _applied_diff(profile: UserProfile, values: dict[str, object]) -> ProfileDiff:
     """What an edited accept changes against the profile, as the log claims it."""
     shown = profile.display_text or ""
-    before = _diff_lines(shown.splitlines())
-    after = _diff_lines(values.get("display_text", shown).splitlines())
-    old_lists = _taste_lists(_stored_features(profile.taste_features))
-    new_lists = _taste_lists(_stored_features(values.get("taste_features", profile.taste_features)))
+    before = diff_lines(shown.splitlines())
+    after = diff_lines(values.get("display_text", shown).splitlines())
+    old_lists = feature_lists(stored_features(profile.taste_features))
+    new_lists = feature_lists(stored_features(values.get("taste_features", profile.taste_features)))
     lines = moves_between(before, after)
     return ProfileDiff(
         added=lines.add,
@@ -119,26 +121,49 @@ def stored_diff(proposal: ProfileProposal) -> ProfileDiff:
     return ProfileDiff.from_json(json.loads(proposal.diff) if proposal.diff else {})
 
 
-def proposal_fields(proposal: ProfileProposal, shown: ProfileDiff) -> dict:
-    """The proposal as the client sees it: its diff in the profile's shown language."""
-    return {"id": proposal.id, "summary": proposal.summary, **shown.as_json()}
+def _proposed(proposal: ProfileProposal, profile: UserProfile, shown: ProfileDiff) -> dict:
+    """The summary and taste lists the profile holds if the proposal is accepted as is,
+    from its stored values; the summary in the profile's shown language."""
+    values = json.loads(proposal.values)
+    english = values.get("display_text", profile.display_text)
+    features = stored_features(values.get("taste_features", profile.taste_features))
+    return {
+        "display_text": "\n".join(
+            shown_lines(profile, english, stored_diff(proposal), shown).values()
+        ),
+        **feature_lists(features),
+    }
 
 
-async def pending_fields(proposal: ProfileProposal, profile: UserProfile | None) -> dict:
-    """proposal_fields for a proposal read back while it awaits the user; with no
-    profile to read it in, the diff stays English."""
-    return proposal_fields(proposal, await shown_diff(profile, stored_diff(proposal)))
+def proposal_fields(proposal: ProfileProposal, profile: UserProfile, shown: ProfileDiff) -> dict:
+    """The proposal as the client sees it: its diff in the profile's shown language
+    and the values an as-is accept lands on."""
+    return {
+        "id": proposal.id,
+        "summary": proposal.summary,
+        **shown.as_json(),
+        "proposed": _proposed(proposal, profile, shown),
+    }
+
+
+async def pending_fields(proposal: ProfileProposal, profile: UserProfile) -> dict:
+    """proposal_fields for a proposal read back while it awaits the user, plus the
+    chat to answer it in."""
+    shown = await shown_diff(profile, stored_diff(proposal))
+    return proposal_fields(proposal, profile, shown) | {
+        "conversation_id": proposal.conversation_id
+    }
 
 
 class ProposalService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def pending(self, session_id: str) -> ProfileProposal | None:
+    async def pending(self, profile_id: int) -> ProfileProposal | None:
         return await self.db.scalar(
             select(ProfileProposal)
             .where(
-                ProfileProposal.session_id == session_id,
+                ProfileProposal.profile_id == profile_id,
                 ProfileProposal.status == "pending",
             )
             .order_by(ProfileProposal.id.desc())
@@ -146,29 +171,31 @@ class ProposalService:
 
     async def propose(
         self,
-        session_id: str,
+        profile_id: int,
         update_: ProfileUpdate,
         kind: ProposalKind,
         summary: str,
+        conversation_id: int | None = None,
     ) -> ProfileProposal:
-        """Hold a new pending proposal, superseding the session's current one.
+        """Hold a new pending proposal, superseding the profile's current one.
         Commit is the caller's."""
         await self.db.execute(
             update(ProfileProposal)
             .where(
-                ProfileProposal.session_id == session_id,
+                ProfileProposal.profile_id == profile_id,
                 ProfileProposal.status == "pending",
             )
-            .values(status="superseded", resolved_at=_utc_now())
+            .values(status="superseded", resolved_at=utc_now())
         )
         proposal = ProfileProposal(
-            session_id=session_id,
+            profile_id=profile_id,
             kind=kind,
             status="pending",
             values=json.dumps(dict(update_.values)),
             expected_version=update_.expected_version,
             summary=summary,
             diff=json.dumps(update_.diff.as_json()),
+            conversation_id=conversation_id,
         )
         self.db.add(proposal)
         await self.db.flush()
@@ -176,7 +203,7 @@ class ProposalService:
 
     async def record_applied(
         self,
-        session_id: str,
+        profile_id: int,
         *,
         kind: ProposalKind,
         status: ResolvedProposalStatus,
@@ -188,14 +215,14 @@ class ProposalService:
         """Record a change that already reached the profile, leaving any pending
         proposal untouched. A rewrite carries no diff. Commit is the caller's."""
         proposal = ProfileProposal(
-            session_id=session_id,
+            profile_id=profile_id,
             kind=kind,
             status=status,
             values=json.dumps(values),
             expected_version=expected_version,
             summary=summary,
             diff=json.dumps(diff.as_json()) if diff is not None else None,
-            resolved_at=_utc_now(),
+            resolved_at=utc_now(),
         )
         self.db.add(proposal)
         await self.db.flush()
@@ -203,7 +230,7 @@ class ProposalService:
 
     async def confirm(
         self,
-        session_id: str,
+        profile_id: int,
         proposal_id: int,
         accept: bool,
         edited: EditedValues | None,
@@ -214,30 +241,28 @@ class ProposalService:
         proposal = await self.db.scalar(
             select(ProfileProposal).where(
                 ProfileProposal.id == proposal_id,
-                ProfileProposal.session_id == session_id,
+                ProfileProposal.profile_id == profile_id,
                 ProfileProposal.status == "pending",
             )
         )
         if proposal is None:
-            raise ProposalNotFound(f"no pending proposal {proposal_id} for this session")
+            raise ProposalNotFound(f"no pending proposal {proposal_id} for this profile")
         if not accept:
             proposal.status = "rejected"
-            proposal.resolved_at = _utc_now()
+            proposal.resolved_at = utc_now()
             return proposal
 
-        profile = await get_profile(self.db, session_id)
+        profile = await self.db.get(UserProfile, profile_id)
         if profile is None or profile.profile_version != proposal.expected_version:
             raise ProfileConflictError(
-                f"profile {session_id!r} changed since proposal {proposal_id} was prepared"
+                f"profile {profile_id!r} changed since proposal {proposal_id} was prepared"
             )
         values = json.loads(proposal.values)
         if edited is not None:
-            values = await _merge_edited(
-                values, edited, profile, stored_diff(proposal).avoid.add
-            )
+            values = await _merge_edited(values, edited, profile, stored_diff(proposal))
             # The stored diff is the LLM's; the edit may have dropped parts of it.
             proposal.diff = json.dumps(_applied_diff(profile, values).as_json())
-        await _apply_update(self.db, profile, values, record, commit=False)
+        await apply_update(self.db, profile, values, record, commit=False)
         proposal.status = "accepted"
-        proposal.resolved_at = _utc_now()
+        proposal.resolved_at = utc_now()
         return proposal

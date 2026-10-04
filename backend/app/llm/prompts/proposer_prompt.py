@@ -14,11 +14,6 @@ from app.services.planner import PlanDecision
 
 # The full active blocklist goes to the model even when a playlist import makes
 # it thousands of pairs; sorting only keeps the rendering deterministic.
-
-# The item rule is also the anti-popularity rule, so the naive arm substitutes
-# exactly this one line — a second difference would confound the comparison.
-_ITEM_RULE = "Every item must be released, canonical, catalog-findable."
-_NAIVE_ITEM_RULE = "Every item must be recognizable and well-known."
 _HINT_SOURCE_ORDER = (
     "mb_tag_neighbors",
     "mb_relationships",
@@ -111,10 +106,10 @@ def _song_context(song: ResolvedSong) -> str:
 
 
 def build_proposer_prompt(
-    plan: PlanDecision, constraints: ConstraintSet, *, naive_wording: bool = False
+    plan: PlanDecision, constraints: ConstraintSet, *, minimal: bool = False
 ) -> str:
     """Proposer instructions and constraint context as one string; more_by_artist
-    skips the proposer. `naive_wording` swaps the item rule and nothing else."""
+    skips the proposer. `minimal` keeps only request, profile, restrictions and contract."""
     flags = plan.flags
     gates = constraints.gates
     ranker = constraints.ranker
@@ -126,9 +121,10 @@ def build_proposer_prompt(
         or directives.profile_instruments
         or directives.recent_feedback
     )
+    grounding = "the listener profile" if minimal else "the grounding"
     lines = [
         "You are the proposer in a music recommendation workflow.",
-        "Name tracks for deterministic catalog verification using the request intent and the grounding below.",
+        f"Name tracks for deterministic catalog verification using the request intent and {grounding} below.",
         "",
         "OUTPUT CONTRACT",
         'Your entire response must be exactly one JSON object with a single key "tracks" holding an array.',
@@ -136,11 +132,14 @@ def build_proposer_prompt(
         f"Return up to {desired_count} objects in the array.",
         'Each array object must have exactly these two keys: "artist" and "title".',
         'Both values must be non empty strings. Never add any other key inside an array object, explanation, or markdown.',
-        _NAIVE_ITEM_RULE if naive_wording else _ITEM_RULE,
+    ]
+    if not minimal:
+        lines.append("Every item must be released, canonical, catalog-findable.")
+    lines.extend([
         "Fewer items are allowed when fewer tracks satisfy all rules. Never pad the array.",
         "",
         "EFFECTIVE INTENT",
-    ]
+    ])
 
     if flags.similar_to_artists:
         lines.append(
@@ -198,19 +197,22 @@ def build_proposer_prompt(
     if directives.profile_grounded_only:
         lines.append("The named seed references were not resolved; keep them as explicit context.")
 
-    lines.extend(["", "GROUNDING CONTEXT"])
-    if constraints.grounding.seed_artists:
-        lines.append("Resolved artist seeds:")
-        lines.extend(
-            f"  {_artist_context(artist)}" for artist in constraints.grounding.seed_artists
-        )
-    if constraints.grounding.seed_songs:
-        lines.append("Resolved song seeds:")
-        lines.extend(
-            f"  {_song_context(song)}" for song in constraints.grounding.seed_songs
-        )
-    if not constraints.grounding.seed_artists and not constraints.grounding.seed_songs:
-        lines.append("No resolved seed context is available.")
+    if minimal:
+        lines.append("")
+    else:
+        lines.extend(["", "GROUNDING CONTEXT"])
+        if constraints.grounding.seed_artists:
+            lines.append("Resolved artist seeds:")
+            lines.extend(
+                f"  {_artist_context(artist)}" for artist in constraints.grounding.seed_artists
+            )
+        if constraints.grounding.seed_songs:
+            lines.append("Resolved song seeds:")
+            lines.extend(
+                f"  {_song_context(song)}" for song in constraints.grounding.seed_songs
+            )
+        if not constraints.grounding.seed_artists and not constraints.grounding.seed_songs:
+            lines.append("No resolved seed context is available.")
 
     if profile_context:
         lines.append(
@@ -225,13 +227,17 @@ def build_proposer_prompt(
                 f"{_quoted(directives.profile_instruments)}"
             )
         if directives.profile_core_artists:
-            # A reference point on purpose: most of what the listener already
-            # plays is on the blocklist, so targeting these wastes the proposal.
-            lines.append(
+            core_artists = (
                 f"  artists they already listen to: {_quoted(directives.profile_core_artists)}"
-                " — a reference point, not a target: prefer their stylistic neighbors"
-                " and other artists in the same space."
             )
+            if not minimal:
+                # A reference point on purpose: most of what the listener already
+                # plays is on the blocklist, so targeting these wastes the proposal.
+                core_artists += (
+                    " — a reference point, not a target: prefer their stylistic neighbors"
+                    " and other artists in the same space."
+                )
+            lines.append(core_artists)
         if directives.recent_feedback:
             lines.append(
                 "  Recent confirmed changes (+ added line, - removed line), newer than the "
@@ -251,35 +257,37 @@ def build_proposer_prompt(
                 "already do. Never leave the gate to stay closer to the taste."
             )
 
-    if constraints.grounding.hints:
-        lines.extend(
-            [
-                "Related artist hints are low trust context only.",
-                "They are unverified, may be wrong, and are optional stylistic context. They are never candidates or proof of catalog existence.",
-            ]
-        )
-        for hint in _ordered_hints(constraints.grounding.hints):
-            lines.append(f"  {hint.source} [{hint.trust} trust]: {_quoted(hint.names)}")
-    else:
-        lines.append("No related artist hints are available.")
+    if not minimal:
+        if constraints.grounding.hints:
+            lines.extend(
+                [
+                    "Related artist hints are low trust context only.",
+                    "They are unverified, may be wrong, and are optional stylistic context. They are never candidates or proof of catalog existence.",
+                ]
+            )
+            for hint in _ordered_hints(constraints.grounding.hints):
+                lines.append(f"  {hint.source} [{hint.trust} trust]: {_quoted(hint.names)}")
+        else:
+            lines.append("No related artist hints are available.")
 
-    if constraints.degraded:
-        lines.extend([
-            "DEGRADED GROUNDING",
-            "The following lookup or enrichment limitations are binding context. "
-            "Do not treat missing grounding as verified evidence:",
-        ])
-        lines.extend(f"  {tag}" for tag in sorted(constraints.degraded))
-    else:
-        lines.append("No grounding degradation was recorded.")
+        if constraints.degraded:
+            lines.extend([
+                "DEGRADED GROUNDING",
+                "The following lookup or enrichment limitations are binding context. "
+                "Do not treat missing grounding as verified evidence:",
+            ])
+            lines.extend(f"  {tag}" for tag in sorted(constraints.degraded))
+        else:
+            lines.append("No grounding degradation was recorded.")
 
     excluded_artists = _merge_values(flags.exclude_artists)
     lines.extend(["", "HARD RESTRICTIONS"])
-    lines.append(
-        "Artist background context (marked \"background (unverified)\") may help you "
-        "recognize an artist but is never a verified fact. Never assert it and never let "
-        "it appear in the output tracks."
-    )
+    if not minimal:
+        lines.append(
+            "Artist background context (marked \"background (unverified)\") may help you "
+            "recognize an artist but is never a verified fact. Never assert it and never let "
+            "it appear in the output tracks."
+        )
     lines.append(f"Excluded artist names: {_quoted(excluded_artists)}.")
     lines.append(
         "An excluded artist means the track's primary credit. Do not reject a track "
@@ -331,14 +339,13 @@ def build_proposer_prompt(
     else:
         lines.append("Country exclusions: none.")
 
-    lines.extend(
-        [
-            "",
-            "ACTIVE BLOCKLIST",
-            "Every pair below is prohibited. Compare proposals against the normalized artist key and canonical title key before emitting them.",
-            "artist_key | canonical_title_key",
-        ]
-    )
+    blocklist_rule = "Every pair below is prohibited."
+    if not minimal:
+        blocklist_rule += (
+            " Compare proposals against the normalized artist key and canonical title key"
+            " before emitting them."
+        )
+    lines.extend(["", "ACTIVE BLOCKLIST", blocklist_rule, "artist_key | canonical_title_key"])
     if directives.active_blocklist:
         lines.extend(
             f"{json.dumps(artist, ensure_ascii=False)} | {json.dumps(title, ensure_ascii=False)}"
@@ -350,7 +357,8 @@ def build_proposer_prompt(
     lines.extend(
         [
             "",
-            "Use the explicit intent, resolved grounding, and hard restrictions above. Return the JSON object now.",
+            f"Use the explicit intent, {'listener profile' if minimal else 'resolved grounding'},"
+            " and hard restrictions above. Return the JSON object now.",
             '{"tracks":[{"artist":"Artist Name","title":"Track Title"}]}',
         ]
     )

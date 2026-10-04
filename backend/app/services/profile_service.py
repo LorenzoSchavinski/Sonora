@@ -34,6 +34,7 @@ from app.services.profile_display import (
     drop_artist_list_lines,
     english_edit,
     shown_display_text,
+    strip_emphasis,
     translation_values,
 )
 from app.services.proposal_history import accepted_changes_since, rewrite_anchor
@@ -111,7 +112,7 @@ class ProfileConflictError(Exception):
 
 def _artists_core(features: object) -> list[str]:
     """An answer's core-artist names, against which its summary lines are checked."""
-    return _diff_lines(features.get("artists_core")) if isinstance(features, dict) else []
+    return diff_lines(features.get("artists_core")) if isinstance(features, dict) else []
 
 
 def _accepted_values(data: Mapping[str, object]) -> dict[str, object]:
@@ -123,16 +124,17 @@ def _accepted_values(data: Mapping[str, object]) -> dict[str, object]:
     if isinstance(display_text, str) and display_text.strip():
         values["display_text"] = "\n".join(
             drop_artist_list_lines(
-                display_text.splitlines(), _artists_core(data.get("taste_features"))
+                strip_emphasis(display_text).splitlines(),
+                _artists_core(data.get("taste_features")),
             )
         )
     features = data.get("taste_features")
     if isinstance(features, dict):
-        values["taste_features"] = json.dumps(_canonical_taste_features(features))
+        values["taste_features"] = json.dumps(canonical_taste_features(features))
     return values
 
 
-def _canonical_taste_features(features: dict) -> dict:
+def canonical_taste_features(features: dict) -> dict:
     normalized = dict(features)
     for field in ("genres", "instruments"):
         if field not in normalized:
@@ -161,7 +163,7 @@ def _normalize_profile_taste_features(profile: UserProfile) -> None:
         return
     if not isinstance(features, dict):
         return
-    normalized = _canonical_taste_features(features)
+    normalized = canonical_taste_features(features)
     if normalized != features:
         set_committed_value(profile, "taste_features", json.dumps(normalized))
 
@@ -176,21 +178,21 @@ async def _compare_and_swap(
     result = await db.execute(
         update(UserProfile)
         .where(
-            UserProfile.session_id == profile.session_id,
+            UserProfile.user_id == profile.user_id,
             UserProfile.profile_version == expected_version,
         )
         .values(**values, profile_version=next_version)
     )
     if result.rowcount != 1:
         raise ProfileConflictError(
-            f"profile {profile.session_id!r} changed during update"
+            f"profile {profile.user_id!r} changed during update"
         )
     await db.refresh(profile)
     _normalize_profile_taste_features(profile)
     return profile
 
 
-async def _apply_update(
+async def apply_update(
     db: AsyncSession,
     profile: UserProfile,
     values: Mapping[str, object],
@@ -210,7 +212,7 @@ async def _apply_update(
     return profile
 
 
-def _diff_display_text(old: str, new: str) -> str:
+def diff_display_text(old: str, new: str) -> str:
     """Line-level diff for display_text edits. ADDED + REMOVED only."""
     old_lines = old.split("\n")
     new_lines = new.split("\n")
@@ -225,9 +227,9 @@ def _diff_display_text(old: str, new: str) -> str:
     return "\n\n".join(parts) if parts else _NO_CHANGES
 
 
-async def get_profile(db: AsyncSession, session_id: str) -> UserProfile | None:
+async def get_profile(db: AsyncSession, user_id: str) -> UserProfile | None:
     result = await db.execute(
-        select(UserProfile).where(UserProfile.session_id == session_id)
+        select(UserProfile).where(UserProfile.user_id == user_id)
     )
     profile = result.scalar_one_or_none()
     if profile is not None:
@@ -235,7 +237,23 @@ async def get_profile(db: AsyncSession, session_id: str) -> UserProfile | None:
     return profile
 
 
-def _warn_off_vocabulary(session_id: str, features: dict) -> None:
+def serialize_profile(profile: UserProfile) -> dict:
+    """The profile body every read route and the generation job's result carry."""
+    try:
+        taste_features = json.loads(profile.taste_features) if profile.taste_features else {}
+    except ValueError:
+        taste_features = {}
+    return {
+        "profile_text": profile.profile_text,
+        "display_text": shown_display_text(profile),
+        "taste_features": taste_features,
+        "profile_version": profile.profile_version,
+        "preferred_catalog": profile.preferred_catalog,
+        "language": profile.language,
+    }
+
+
+def _warn_off_vocabulary(user_id: str, features: dict) -> None:
     """Warn when normalized profile vocabulary falls outside the controls."""
     for field, vocab in (("genres", _GENRES_VOCAB), ("instruments", _INSTRUMENTS_VOCAB)):
         terms = features.get(field)
@@ -243,30 +261,30 @@ def _warn_off_vocabulary(session_id: str, features: dict) -> None:
             continue
         off_vocab = [t for t in terms if not isinstance(t, str) or t.casefold() not in vocab]
         if off_vocab:
-            logger.warning(f"Off-vocabulary {field} saved for session {session_id}: {off_vocab}")
+            logger.warning(f"Off-vocabulary {field} saved for user {user_id}: {off_vocab}")
 
 
 async def save_profile(
     db: AsyncSession,
-    session_id: str,
+    user_id: str,
     data: Mapping[str, object],
     *,
     language: str,
     preferred_catalog: str | None = None,
 ) -> UserProfile:
-    """Insert or update the session's profile from an LLM-generated dict.
+    """Insert or update the user's profile from an LLM-generated dict.
     Commit is the caller's, so paired writes can share one transaction."""
-    profile = await get_profile(db, session_id)
+    profile = await get_profile(db, user_id)
     features = data.get("taste_features")
     if isinstance(features, dict):
-        _warn_off_vocabulary(session_id, features)
+        _warn_off_vocabulary(user_id, features)
     values = _accepted_values(data)
     values["language"] = language
     if preferred_catalog is not None:
         values["preferred_catalog"] = preferred_catalog
     if profile is None:
         profile = UserProfile(
-            session_id=session_id,
+            user_id=user_id,
             profile_text="",
             display_text="",
             taste_features="{}",
@@ -276,8 +294,9 @@ async def save_profile(
         for name, value in values.items():
             setattr(profile, name, value)
         db.add(profile)
+        await db.flush()
         return profile
-    return await _apply_update(db, profile, values, None, commit=False)
+    return await apply_update(db, profile, values, None, commit=False)
 
 
 def _preference_changes(
@@ -294,7 +313,7 @@ def _preference_changes(
 
 async def update_preferences(
     db: AsyncSession,
-    session_id: str,
+    profile_id: int,
     record: RequestRecord | None = None,
     outcome: ProfileEditOutcome | None = None,
     *,
@@ -303,7 +322,7 @@ async def update_preferences(
 ) -> UserProfile | None:
     """Switch the playback catalog and/or language and nothing else. Commit is
     the caller's, so the edit route runs on one transaction whichever branch it takes."""
-    profile = await get_profile(db, session_id)
+    profile = await db.get(UserProfile, profile_id)
     if profile is None:
         return None
     preferences = _preference_changes(profile, preferred_catalog, language)
@@ -314,10 +333,10 @@ async def update_preferences(
     if outcome is not None:
         # A preference flip is not a taste addition, so it leaves no applied edit.
         outcome.status = "updated"
-    return await _apply_update(db, profile, preferences, record, commit=False)
+    return await apply_update(db, profile, preferences, record, commit=False)
 
 
-def _diff_lines(raw: object) -> list[str]:
+def diff_lines(raw: object) -> list[str]:
     """One string list, cleaned: strings only, stripped, blank-free,
     deduplicated in order; any other shape degrades to empty."""
     if not isinstance(raw, list):
@@ -326,7 +345,7 @@ def _diff_lines(raw: object) -> list[str]:
     return list(dict.fromkeys(line for line in lines if line))
 
 
-def _stored_features(taste_features: str | None) -> dict:
+def stored_features(taste_features: str | None) -> dict:
     """A profile's taste_features column as a dict; anything else reads as empty."""
     try:
         features = json.loads(taste_features) if taste_features else {}
@@ -335,26 +354,26 @@ def _stored_features(taste_features: str | None) -> dict:
     return features if isinstance(features, dict) else {}
 
 
-def _taste_lists(features: dict) -> dict[str, list[str]]:
+def feature_lists(features: dict) -> dict[str, list[str]]:
     """The four lists a chat proposal may move terms in and out of."""
-    return {name: _diff_lines(features.get(name)) for name in TASTE_LISTS}
+    return {name: diff_lines(features.get(name)) for name in TASTE_LISTS}
 
 
 def _validated_moves(
-    session_id: str, name: str, raw: object, current: list[str]
+    profile_id: int, name: str, raw: object, current: list[str]
 ) -> FeatureMoves:
     """One list's {add, remove} answer as the code can apply it: additions not
     already held, removals naming a held entry by its stored spelling, vocab terms only."""
     moves = raw if isinstance(raw, dict) else {}
-    add, remove = _diff_lines(moves.get("add")), _diff_lines(moves.get("remove"))
+    add, remove = diff_lines(moves.get("add")), diff_lines(moves.get("remove"))
     vocab = _VOCABS.get(name)
     if vocab is not None:
         add = [canonical_taste_term(term) for term in add]
         off_vocab = [term for term in add if term not in vocab]
         if off_vocab:
             logger.warning(
-                "Feedback update for session %s dropped off-vocabulary %s: %s",
-                session_id, name, off_vocab,
+                "Feedback update for profile %s dropped off-vocabulary %s: %s",
+                profile_id, name, off_vocab,
             )
         add = [term for term in add if term in vocab]
     held = {entry.casefold(): entry for entry in current}
@@ -362,8 +381,8 @@ def _validated_moves(
     if unknown:
         # A removal that names nothing held would claim a change the user cannot see.
         logger.warning(
-            "Feedback update for session %s dropped %s removals naming nothing held: %s",
-            session_id, name, unknown,
+            "Feedback update for profile %s dropped %s removals naming nothing held: %s",
+            profile_id, name, unknown,
         )
     removals = dict.fromkeys(held[term.casefold()] for term in remove if term.casefold() in held)
     additions: list[str] = []
@@ -375,21 +394,21 @@ def _validated_moves(
 
 
 def _feature_moves(
-    session_id: str, data: Mapping[str, object], lists: dict[str, list[str]]
+    profile_id: int, data: Mapping[str, object], lists: dict[str, list[str]]
 ) -> dict[str, FeatureMoves]:
     """The answer's list moves as the code can apply them; a missing or
     malformed features object moves nothing."""
     raw = data.get("features")
     raw = raw if isinstance(raw, dict) else {}
     return {
-        name: _validated_moves(session_id, name, raw.get(name), lists[name])
+        name: _validated_moves(profile_id, name, raw.get(name), lists[name])
         for name in TASTE_LISTS
     }
 
 
 def _moved_lists(features: dict, diff: ProfileDiff) -> dict[str, list[str]]:
     """The lists the diff moves, after its moves; untouched lists are left out."""
-    lists = _taste_lists(features)
+    lists = feature_lists(features)
     return {
         name: apply_moves(lists[name], diff.moves(name))
         for name in TASTE_LISTS
@@ -403,7 +422,7 @@ def _features_after(features: dict, diff: ProfileDiff) -> str | None:
     moved = _moved_lists(features, diff)
     if not moved:
         return None
-    return json.dumps(_canonical_taste_features({**features, **moved}))
+    return json.dumps(canonical_taste_features({**features, **moved}))
 
 
 def _require_json_object(data: object) -> dict:
@@ -478,7 +497,7 @@ class _TextEdit:
 
 
 async def _text_edit(
-    session_id: str,
+    profile_id: int,
     profile: UserProfile,
     edited_display: str | None,
     lists: dict[str, list[str]],
@@ -505,18 +524,18 @@ async def _text_edit(
     if data is None:
         # The lines are the user's own words; only the list moves needed a provider.
         logger.warning(
-            "Edit update for session %s lands its lines with no list moves", session_id
+            "Edit update for profile %s lands its lines with no list moves", profile_id
         )
         return _TextEdit(values, lines, lists, "raw_fallback")
     served(record, "profile", by_fallback=from_fallback)
-    moves = _feature_moves(session_id, data, lists)
+    moves = _feature_moves(profile_id, data, lists)
     after = {name: apply_moves(lists[name], moves[name]) for name in TASTE_LISTS}
     return _TextEdit(values, lines, after, "provider")
 
 
 async def update_from_edit(
     db: AsyncSession,
-    session_id: str,
+    profile_id: int,
     edited_display: str | None,
     record: RequestRecord | None = None,
     *,
@@ -528,17 +547,17 @@ async def update_from_edit(
 ) -> UserProfile | None:
     """Apply the user's display_text edit verbatim, then their explicit lists over
     whatever it implied. One diff, one write; commit is the caller's, which records it."""
-    profile = await get_profile(db, session_id)
+    profile = await db.get(UserProfile, profile_id)
     if profile is None:
         return None
     if expected_version is not None and profile.profile_version != expected_version:
         raise ProfileConflictError(
-            f"profile {session_id!r} is past version {expected_version}"
+            f"profile {profile_id!r} is past version {expected_version}"
         )
 
-    features = _stored_features(profile.taste_features)
-    current = _taste_lists(features)
-    edit = await _text_edit(session_id, profile, edited_display, current, record)
+    features = stored_features(profile.taste_features)
+    current = feature_lists(features)
+    edit = await _text_edit(profile_id, profile, edited_display, current, record)
     effective = {**edit.lists, **{name: list(terms) for name, terms in (lists or {}).items()}}
     diff = ProfileDiff(
         added=edit.lines.add,
@@ -558,7 +577,7 @@ async def update_from_edit(
         return profile
 
     read_version = profile.profile_version
-    result = await _apply_update(db, profile, values, record, commit=False)
+    result = await apply_update(db, profile, values, record, commit=False)
     if outcome is not None:
         outcome.status = edit.status
         # A preference flip or a recased line adds no taste, so it leaves no applied edit.
@@ -569,7 +588,7 @@ async def update_from_edit(
 
 async def update_from_feedback(
     db: AsyncSession,
-    session_id: str,
+    profile_id: int,
     raw_message: str,
     record: RequestRecord | None = None,
 ) -> ProfileUpdate | None:
@@ -582,27 +601,28 @@ async def update_from_feedback(
             UserProfile.display_text,
             UserProfile.taste_features,
             UserProfile.profile_version,
-        ).where(UserProfile.session_id == session_id)
+        ).where(UserProfile.id == profile_id)
     )
     row = result.one_or_none()
     if row is None:
         return None
     display_text, taste_features, expected_version = row
-    features = _stored_features(taste_features)
-    lists = _taste_lists(features)
+    features = stored_features(taste_features)
+    lists = feature_lists(features)
     messages = build_profile_update_prompt_feedback(display_text, lists, raw_message)
     data, from_fallback = await _profile_answer(messages, record, _FEEDBACK_MAX_TOKENS)
     if data is None:
         return None
     served(record, "profile", by_fallback=from_fallback)
 
-    current = _diff_lines(display_text.splitlines())
-    moves = _feature_moves(session_id, data, lists)
+    current = diff_lines(display_text.splitlines())
+    moves = _feature_moves(profile_id, data, lists)
     added = drop_artist_list_lines(
-        _diff_lines(data.get("added")), [*lists["artists_core"], *moves["artists_core"].add]
+        [strip_emphasis(line) for line in diff_lines(data.get("added"))],
+        [*lists["artists_core"], *moves["artists_core"].add],
     )
     lines = _validated_moves(
-        session_id,
+        profile_id,
         "display_text",
         {"add": added, "remove": data.get("removed")},
         current,
@@ -622,7 +642,7 @@ async def update_from_feedback(
 
 async def rewrite_profile(
     db: AsyncSession,
-    session_id: str,
+    profile_id: int,
     accepted_changes: list[str],
     liked: list[str],
     disliked: list[str],
@@ -637,19 +657,19 @@ async def rewrite_profile(
             UserProfile.profile_text,
             UserProfile.taste_features,
             UserProfile.profile_version,
-        ).where(UserProfile.session_id == session_id)
+        ).where(UserProfile.id == profile_id)
     )
     row = result.one_or_none()
     if row is None:
         return None
     profile_text, taste_features, expected_version = row
     edits = await accepted_changes_since(
-        db, session_id, await rewrite_anchor(db, session_id), kinds=("edit",)
+        db, profile_id, await rewrite_anchor(db, profile_id), kinds=("edit",)
     )
 
     messages = build_profile_rewrite_prompt(
         profile_text,
-        _canonical_taste_features(_stored_features(taste_features)),
+        canonical_taste_features(stored_features(taste_features)),
         accepted_changes,
         liked,
         disliked,
@@ -673,13 +693,15 @@ async def rewrite_profile(
     values: dict[str, object] = {"profile_text": new_profile_text}
     if new_display_text:
         values["display_text"] = "\n".join(
-            drop_artist_list_lines(new_display_text.splitlines(), _artists_core(new_features))
+            drop_artist_list_lines(
+                strip_emphasis(new_display_text).splitlines(), _artists_core(new_features)
+            )
         )
     if isinstance(new_features, dict):
         # A hand edit is the user's explicit choice; the rewrite may not undo it.
         for edit in edits:
             new_features = {**new_features, **_moved_lists(new_features, edit.diff)}
-        values["taste_features"] = json.dumps(_canonical_taste_features(new_features))
+        values["taste_features"] = json.dumps(canonical_taste_features(new_features))
 
     # The caller applies this proposal; preparation writes nothing.
     return ProfileUpdate(

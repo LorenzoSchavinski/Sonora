@@ -80,21 +80,27 @@ uv run uvicorn app.main:app --reload --app-dir backend
 ```
 
 A migração é obrigatória: o startup não cria nem migra tabelas, apenas verifica se
-o schema está no head atual (`0002`) e recusa subir se não estiver. O banco de
-desenvolvimento é descartável — em vez de migrar para trás, apague
-`backend/sonora.db` e rode a migração de novo.
+o schema está no head atual (`backend/app/database.py`, `SCHEMA_HEAD`) e recusa
+subir se não estiver. O banco de desenvolvimento é descartável — em vez de migrar
+para trás, apague `backend/sonora.db` e rode a migração de novo.
 
 A aplicação sobe em `http://localhost:8000`:
 
-- `GET /` — chat; redireciona para `/generate` se a sessão ainda não tem perfil
+- `GET /` — chat; a própria página redireciona para `/generate` se a conta ainda não tem perfil
 - `GET /generate` — geração de perfil por texto ou importação de playlist
 - `GET /profile` — visualização e edição do perfil
+- `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`
 - `POST /api/profile/generate-from-text`
 - `POST /api/profile/generate-from-playlist`
-- `GET /api/profile/me`, `POST /api/profile/edit`
+- `GET /api/profile/jobs/{job_id}` — progresso e resultado da geração
+- `GET /api/profile/me`, `POST /api/profile/edit`, `POST /api/profile/confirm`
 - `POST /api/recommendations` — recomendações ranqueadas; exige `message` não vazio
+- `POST /api/feedback` — veredito (positivo/negativo) sobre uma faixa recomendada
+- `POST /api/conversations`, `GET /api/conversations`, `GET /api/conversations/{id}`
 
-A sessão é um cookie (`SESSION_COOKIE_NAME`); não há login.
+A conta é criada e autenticada por `/api/auth` (email e senha, token bearer);
+as rotas exigem esse token. O cliente web (`chat.html`) e o cliente Flutter
+(`mobile/`, ver `mobile/README.md`) consomem essa mesma API.
 
 ## Testes
 

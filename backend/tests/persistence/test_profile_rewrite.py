@@ -16,7 +16,7 @@ from app.services.profile_rewrite import ProfileRewriter
 from app.services.profile_service import ProfileUpdate
 from app.services.proposal_service import ProposalService
 from app.services.request_telemetry import NO_PERSIST, RequestRecord, requested
-from tests._profile_helpers import ScriptedLLM, rock_profile
+from tests._profile_helpers import ScriptedLLM, delivered_reply, rock_profile
 
 SESSION = "rewrite-trigger"
 
@@ -30,19 +30,22 @@ class _VersionBumpingLLM:
     async def generate_json(self, messages, temperature, max_tokens=None):
         await self._db.execute(
             update(UserProfile)
-            .where(UserProfile.session_id == SESSION)
+            .where(UserProfile.user_id == SESSION)
             .values(profile_version=9, display_text="edited elsewhere")
         )
         return {"profile_text": "now leans jazz", "display_text": "jazz"}
 
 
-async def _profile(db) -> None:
-    db.add(rock_profile(SESSION, taste_features='{"genres": ["rock"]}'))
+async def _profile(db) -> int:
+    profile = await rock_profile(db, SESSION, taste_features='{"genres": ["rock"]}')
+    db.add(profile)
     await db.flush()
+    return profile.id
 
 
 async def _accept(
     db,
+    profile_id: int,
     summary: str,
     resolved_at: datetime | None = None,
     kind: str = "chat",
@@ -51,7 +54,7 @@ async def _accept(
     """One addition already accepted, as the window counts it."""
     db.add(
         ProfileProposal(
-            session_id=SESSION,
+            profile_id=profile_id,
             kind=kind,
             status="accepted",
             values=json.dumps({"profile_text": summary}),
@@ -64,10 +67,10 @@ async def _accept(
     await db.flush()
 
 
-async def _applied_rewrite(db, resolved_at: datetime) -> None:
+async def _applied_rewrite(db, profile_id: int, resolved_at: datetime) -> None:
     db.add(
         ProfileProposal(
-            session_id=SESSION,
+            profile_id=profile_id,
             kind="rewrite",
             status="applied",
             values="{}",
@@ -81,6 +84,7 @@ async def _applied_rewrite(db, resolved_at: datetime) -> None:
 
 async def _rate(
     db,
+    profile_id: int,
     count: int,
     label: str = "Song",
     sentiment: str = "positive",
@@ -88,9 +92,9 @@ async def _rate(
 ) -> None:
     """`count` verdicts on fresh recommendations, optionally backdated."""
     memory = MemoryService(db)
-    _, recs = await memory.save_assistant_message(
-        SESSION,
-        "reply",
+    _, recs = await delivered_reply(
+        db,
+        profile_id,
         [
             {
                 "title": f"{label} {i}",
@@ -102,81 +106,81 @@ async def _rate(
         ],
     )
     for rec in recs:
-        feedback = await memory.record_feedback(SESSION, rec.id, sentiment)
+        feedback = await memory.record_feedback(profile_id, rec.id, sentiment)
         if at is not None:
             feedback.created_at = at
     await db.flush()
 
 
-async def test_four_accepted_changes_and_verdicts_short_of_the_wall_do_not_trip(db):
+async def test_four_accepted_changes_and_verdicts_short_of_the_wall_do_not_trip(db, profile_id):
     for i in range(4):
-        await _accept(db, f"change {i}")
-    await _rate(db, 29)
+        await _accept(db, profile_id, f"change {i}")
+    await _rate(db, profile_id, 29)
 
-    assert await ProfileRewriter(db).should_rewrite(SESSION) is False
+    assert await ProfileRewriter(db).should_rewrite(profile_id) is False
 
 
-async def test_an_edit_counts_once_toward_the_threshold(db):
+async def test_an_edit_counts_once_toward_the_threshold(db, profile_id):
     """The window trips on the fifth addition, not on the edit that made it four."""
     for i in range(3):
-        await _accept(db, f"change {i}")
-    await _accept(db, "edited by hand", kind="edit")
+        await _accept(db, profile_id, f"change {i}")
+    await _accept(db, profile_id, "edited by hand", kind="edit")
     rewriter = ProfileRewriter(db)
 
-    assert await rewriter.should_rewrite(SESSION) is False
+    assert await rewriter.should_rewrite(profile_id) is False
 
-    await _accept(db, "change 3")
+    await _accept(db, profile_id, "change 3")
 
-    assert await rewriter.should_rewrite(SESSION) is True
-
-
-async def test_thirty_verdicts_trip_the_trigger_on_their_own(db):
-    await _rate(db, 30)
-
-    assert await ProfileRewriter(db).should_rewrite(SESSION) is True
+    assert await rewriter.should_rewrite(profile_id) is True
 
 
-async def test_the_last_applied_rewrite_anchors_the_next_window(db):
+async def test_thirty_verdicts_trip_the_trigger_on_their_own(db, profile_id):
+    await _rate(db, profile_id, 30)
+
+    assert await ProfileRewriter(db).should_rewrite(profile_id) is True
+
+
+async def test_the_last_applied_rewrite_anchors_the_next_window(db, profile_id):
     """What an earlier rewrite already reconciled is spent."""
     before = datetime.now(timezone.utc) - timedelta(days=2)
     for i in range(5):
-        await _accept(db, f"old change {i}", resolved_at=before)
-    await _rate(db, 30, label="Old", at=before)
-    await _applied_rewrite(db, datetime.now(timezone.utc) - timedelta(days=1))
+        await _accept(db, profile_id, f"old change {i}", resolved_at=before)
+    await _rate(db, profile_id, 30, label="Old", at=before)
+    await _applied_rewrite(db, profile_id, datetime.now(timezone.utc) - timedelta(days=1))
     rewriter = ProfileRewriter(db)
 
-    assert await rewriter.should_rewrite(SESSION) is False
+    assert await rewriter.should_rewrite(profile_id) is False
 
-    await _rate(db, 30, label="New")
+    await _rate(db, profile_id, 30, label="New")
 
-    assert await rewriter.should_rewrite(SESSION) is True
+    assert await rewriter.should_rewrite(profile_id) is True
 
 
-async def test_a_pending_proposal_holds_the_rewrite_back(db):
+async def test_a_pending_proposal_holds_the_rewrite_back(db, profile_id):
     """A rewrite would strand the proposal on a version it cannot apply to."""
-    await _rate(db, 30)
+    await _rate(db, profile_id, 30)
     await ProposalService(db).propose(
-        SESSION,
+        profile_id,
         ProfileUpdate(expected_version=1, values=(("profile_text", "now likes jazz"),)),
         kind="chat",
         summary="jazz instead of rock",
     )
 
-    assert await ProfileRewriter(db).should_rewrite(SESSION) is False
+    assert await ProfileRewriter(db).should_rewrite(profile_id) is False
 
 
-async def test_a_recorded_addition_leaves_a_pending_proposal_pending(db):
+async def test_a_recorded_addition_leaves_a_pending_proposal_pending(db, profile_id):
     """record_applied never waits on the user, so it must not take the open slot."""
     proposals = ProposalService(db)
     pending = await proposals.propose(
-        SESSION,
+        profile_id,
         ProfileUpdate(expected_version=1, values=(("profile_text", "now likes jazz"),)),
         kind="chat",
         summary="jazz instead of rock",
     )
 
     recorded = await proposals.record_applied(
-        SESSION,
+        profile_id,
         kind="edit",
         status="accepted",
         values={"display_text": "jazz"},
@@ -189,7 +193,7 @@ async def test_a_recorded_addition_leaves_a_pending_proposal_pending(db):
     assert recorded.resolved_at is not None
     assert json.loads(recorded.diff)["added"] == ["jazz"]
     assert pending.status == "pending"
-    still_pending = await proposals.pending(SESSION)
+    still_pending = await proposals.pending(profile_id)
     assert still_pending.id == pending.id
 
 
@@ -205,12 +209,12 @@ async def test_run_applies_the_rewrite_and_records_the_new_anchor(db, monkeypatc
         ]
     )
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    await _profile(db)
-    await _accept(db, "stop recommending pagode")
-    await _rate(db, 1, label="Loved")
-    await _rate(db, 1, label="Hated", sentiment="negative")
+    profile_id = await _profile(db)
+    await _accept(db, profile_id, "stop recommending pagode")
+    await _rate(db, profile_id, 1, label="Loved")
+    await _rate(db, profile_id, 1, label="Hated", sentiment="negative")
 
-    outcome = await ProfileRewriter(db).run(SESSION)
+    outcome = await ProfileRewriter(db).run(profile_id)
 
     assert (outcome.applied, outcome.display_text, outcome.profile_version) == (
         True, "jazz", 2
@@ -243,19 +247,19 @@ async def test_run_keeps_the_list_moves_of_the_hand_edits_in_its_window(db, monk
         "taste_features": {"genres": ["Jazz", "Rock"], "avoid": []},
     }])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    await _profile(db)
-    await _accept(db, "+ genres: metal", diff={"features": {"genres": {"add": ["metal"]}}})
+    profile_id = await _profile(db)
+    await _accept(db, profile_id, "+ genres: metal", diff={"features": {"genres": {"add": ["metal"]}}})
     await _accept(
-        db, "+ genres: blues\n+ avoid: pagode", kind="edit",
+        db, profile_id, "+ genres: blues\n+ avoid: pagode", kind="edit",
         diff={"features": {"genres": {"add": ["blues"]}, "avoid": {"add": ["pagode"]}}},
     )
     await _accept(
-        db, "- genres: rock", kind="edit",
+        db, profile_id, "- genres: rock", kind="edit",
         diff={"features": {"genres": {"remove": ["rock"]}}},
     )
-    await _rate(db, 1)
+    await _rate(db, profile_id, 1)
 
-    outcome = await ProfileRewriter(db).run(SESSION)
+    outcome = await ProfileRewriter(db).run(profile_id)
 
     assert outcome.applied is True
     stored = await profile_service.get_profile(db, SESSION)
@@ -270,10 +274,10 @@ async def test_a_failed_rewrite_leaves_the_profile_and_the_window_alone(db, monk
         profile_service, "get_llm_for_role", lambda _role: ScriptedLLM([None])
     )
     monkeypatch.setattr(profile_service, "get_fallback_llm_for_role", lambda _role: None)
-    await _profile(db)
-    await _rate(db, 30)
+    profile_id = await _profile(db)
+    await _rate(db, profile_id, 30)
 
-    outcome = await ProfileRewriter(db).run(SESSION)
+    outcome = await ProfileRewriter(db).run(profile_id)
 
     assert (outcome.applied, outcome.display_text, outcome.profile_version) == (
         False, None, None
@@ -288,17 +292,17 @@ async def test_a_profile_edited_mid_rewrite_leaves_the_rewrite_unapplied(db, mon
     monkeypatch.setattr(
         profile_service, "get_llm_for_role", lambda _role: _VersionBumpingLLM(db)
     )
-    await _profile(db)
-    await _rate(db, 1)
+    profile_id = await _profile(db)
+    await _rate(db, profile_id, 1)
 
-    outcome = await ProfileRewriter(db).run(SESSION)
+    outcome = await ProfileRewriter(db).run(profile_id)
 
     assert (outcome.applied, outcome.display_text, outcome.profile_version) == (
         False, None, None
     )
     stored = await db.execute(
         select(UserProfile.profile_text, UserProfile.display_text)
-        .where(UserProfile.session_id == SESSION)
+        .where(UserProfile.user_id == SESSION)
     )
     assert stored.one() == ("likes rock", "edited elsewhere")
     assert await db.scalar(select(func.count()).select_from(ProfileProposal)) == 0
@@ -308,11 +312,11 @@ async def test_a_no_persist_run_spends_no_profile_call(db, monkeypatch):
     """A run that may not write must not pay for a rewrite it would throw away."""
     llm = ScriptedLLM([])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    await _profile(db)
-    await _rate(db, 1)
+    profile_id = await _profile(db)
+    await _rate(db, profile_id, 1)
 
     outcome = await ProfileRewriter(db).run(
-        SESSION, RequestRecord(arms=requested(NO_PERSIST))
+        profile_id, RequestRecord(arms=requested(NO_PERSIST))
     )
 
     assert outcome.applied is False

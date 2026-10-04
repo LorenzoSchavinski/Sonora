@@ -18,7 +18,9 @@ from app.catalog.search.providers import enabled_providers
 from app.catalog.text_normalize import normalize_dedup_key
 from app.config import get_settings
 from app.llm.prompts.responder_prompt import ShortageFacts
-from app.services import ranker_v2, responder
+from app.models.conversation import Conversation
+from app.models.profile import UserProfile
+from app.services import conversation_service, ranker_v2, responder
 from app.services.artist_discography import more_by_artist_proposals
 from app.services.candidate_roles import (
     MORE_BY_ARTIST,
@@ -41,7 +43,13 @@ from app.services.output_validation import (
 )
 from app.services.persistence_outbox import PersistenceEnqueueError
 from app.services.planner import PlanDecision
-from app.services.proposer import ProposalBatch, ProposerFailure, propose_tracks
+from app.services.proposer import (
+    ProposalBatch,
+    ProposerFailure,
+    propose_raw_tracks,
+    propose_tracks,
+)
+from app.services.reply_text import text
 from app.services.shortage_causes import (
     DISCOGRAPHY_FALLBACK_PREFIX,
     DISCOGRAPHY_LISTED,
@@ -54,10 +62,12 @@ from app.services.shortage_causes import (
     technical_cause,
 )
 from app.services.request_telemetry import (
+    RAW_LLM,
     DeliveredTrack,
     PoolTrack,
     ProfileGenreOverlap,
     RequestRecord,
+    apply_arm,
     persisting,
 )
 
@@ -161,8 +171,9 @@ def _proposer_failure_counts() -> dict[str, int]:
 async def generate_recommendations(
     message: str,
     limit: int | None,
-    session_id: str,
+    profile_id: int,
     db: AsyncSession,
+    conversation: Conversation,
     plan: PlanDecision,
     constraints: ConstraintSet,
     record: RequestRecord | None = None,
@@ -178,6 +189,12 @@ async def generate_recommendations(
         record = RequestRecord()
     final_limit = _clamp_limit(limit)
     memory = MemoryService(db)
+    if apply_arm(record, RAW_LLM):
+        return await _recommend_raw_llm(
+            message, constraints, final_limit, memory, profile_id, db,
+            record=record, conversation=conversation, outbox=outbox,
+            preferred_catalog=preferred_catalog,
+        )
     funnel = record.funnel
     proposer_counts: dict[str, int] = {}
     source_counts: dict[str, int] = {}
@@ -193,7 +210,7 @@ async def generate_recommendations(
             with record.stage("more_by_retrieval"):
                 sample = await more_by_artist_proposals(
                     focus,
-                    session_id,
+                    profile_id,
                     constraints.proposer.desired_count,
                     blocklist=constraints.proposer.active_blocklist,
                     degraded=constraints.degraded,
@@ -235,8 +252,8 @@ async def generate_recommendations(
             funnel.update(_proposer_failure_counts())
             return await _finish_v2(
                 message, plan, constraints, [], final_limit,
-                source_counts, memory, session_id, db, gate_batch=[], record=record,
-                outbox=outbox, language=language,
+                source_counts, memory, profile_id, db, gate_batch=[], record=record,
+                conversation=conversation, outbox=outbox, language=language,
             )
         proposals = batch.tracks
         proposer_counts = _proposer_drop_counts(batch)
@@ -267,8 +284,8 @@ async def generate_recommendations(
         funnel["ranked"] = 0
         return await _finish_v2(
             message, plan, constraints, [], final_limit,
-            source_counts, memory, session_id, db, gate_batch=[], record=record,
-            outbox=outbox, language=language,
+            source_counts, memory, profile_id, db, gate_batch=[], record=record,
+            conversation=conversation, outbox=outbox, language=language,
         )
 
     # The builder already read the blocklist this turn, so reuse it instead of
@@ -323,8 +340,9 @@ async def generate_recommendations(
     _stamp_responder_roles(top_ranked, constraints)
     return await _finish_v2(
         message, plan, constraints, top_ranked, final_limit,
-        source_counts, memory, session_id, db, gate_batch=kept, ranked=ranked,
+        source_counts, memory, profile_id, db, gate_batch=kept, ranked=ranked,
         record=record,
+        conversation=conversation,
         outbox=outbox,
         language=language,
     )
@@ -355,25 +373,26 @@ class _V2Response:
 
 async def _finalize_delivery(
     record: RequestRecord,
-    session_id: str,
+    profile_id: int,
     db: AsyncSession,
-    summary: str,
+    conversation_id: int,
+    message_id: int | None,
     items: list[dict],
     recommendations: list[dict],
     *,
-    user_message: str,
     outbox=None,
 ) -> None:
-    """Commit only the durable enqueue after response evidence is complete."""
+    """Commit only the durable enqueue of what hangs off a reply already in the
+    transcript, after response evidence is complete."""
     record.set_response_delivery(items)
     with record.stage("persist") if persisting(record) else _nullcontext():
         await record.finalize(
-            session_id=session_id,
+            profile_id=profile_id,
             db=db,
             persistence_payload={
                 "kind": "assistant_recommendation_response",
-                "user_message": {"content": user_message},
-                "assistant_message": {"content": summary},
+                "conversation_id": conversation_id,
+                "message_id": message_id,
                 "recommendations": recommendations,
             },
             outbox=outbox,
@@ -388,12 +407,13 @@ async def _finish_v2(
     limit: int,
     source_counts: dict[str, int],
     memory: MemoryService,
-    session_id: str,
+    profile_id: int,
     db: AsyncSession,
     *,
     gate_batch: Sequence[CandidateTrack],
     ranked: Sequence[CandidateTrack] = (),
     record: RequestRecord,
+    conversation: Conversation,
     outbox=None,
     language: str,
 ) -> dict:
@@ -418,10 +438,109 @@ async def _finish_v2(
         user_message, plan, constraints, pool, limit,
         gate_batch=gate_batch, record=record, language=language,
     )
+    return await _deliver_v2(
+        user_message, constraints, response, source_counts, memory, profile_id, db,
+        ranked=ranked, record=record, conversation=conversation, outbox=outbox,
+    )
+
+
+async def _recommend_raw_llm(
+    user_message: str,
+    constraints: ConstraintSet,
+    limit: int,
+    memory: MemoryService,
+    profile_id: int,
+    db: AsyncSession,
+    *,
+    record: RequestRecord,
+    conversation: Conversation,
+    outbox,
+    preferred_catalog: str | None,
+) -> dict:
+    """The raw_llm arm: the model's picks in its own order, verified and enriched
+    only to be measured. Gates are counted, never applied; no ranker or responder."""
+    funnel = record.funnel
+    profile = await db.get(UserProfile, profile_id)
+    try:
+        with record.stage("proposer"):
+            batch = await propose_raw_tracks(
+                user_message, profile.profile_text, k_deliver_for(limit), record
+            )
+    except ProposerFailure as exc:
+        logger.warning("[recommend-raw] proposer failed: %s", exc)
+        funnel.update(_proposer_failure_counts())
+        candidates: list[CandidateTrack] = []
+    else:
+        funnel.update(_proposer_drop_counts(batch))
+        if batch.tracks:
+            focus = constraints.gates.focus_artist
+            storefront_country = focus.country if focus is not None else None
+            with record.stage("verification"):
+                verification = await verify_proposals(
+                    batch.tracks,
+                    enabled_providers(),
+                    per_name_limit=5,
+                    record=record,
+                    storefront_country=storefront_country,
+                    preferred=preferred_catalog,
+                )
+            candidates = verification.candidates
+            funnel.update(_verification_counts(len(batch.tracks), verification))
+        else:
+            candidates = []
+            funnel.update(_empty_verification_counts())
+    if candidates:
+        record.defer_enrichment_cache = True
+        with record.stage("enrichment"):
+            await enrich_candidates(candidates, db, record)
+        _, would_gate = apply_gates(
+            candidates,
+            constraints.gates,
+            constraints.ranker,
+            constraints.ranker_context,
+        )
+        funnel["raw_would_gate"] = sum(would_gate.values())
+        for reason, count in would_gate.items():
+            funnel[f"raw_would_gate_{reason}"] = count
+    else:
+        cause = technical_cause(constraints, funnel)
+        if cause is not None:
+            record.degraded = True
+            record.outcome = "error"
+            record.error = cause
+    response = _V2Response(
+        picks=[RepairedPick(candidate, justification="") for candidate in candidates],
+        summary="",
+        counts={"delivered": len(candidates)},
+    )
+    return await _deliver_v2(
+        user_message, constraints, response, _source_counts(candidates), memory,
+        profile_id, db, ranked=(), record=record, conversation=conversation,
+        outbox=outbox,
+    )
+
+
+async def _deliver_v2(
+    user_message: str,
+    constraints: ConstraintSet,
+    response: _V2Response,
+    source_counts: dict[str, int],
+    memory: MemoryService,
+    profile_id: int,
+    db: AsyncSession,
+    *,
+    ranked: Sequence[CandidateTrack],
+    record: RequestRecord,
+    conversation: Conversation,
+    outbox=None,
+) -> dict:
+    """Delivery evidence, funnel fold-in and persistence for ready picks.
+    `ranked` is the full pre-slice ranking the candidate pool is built from."""
+    funnel = record.funnel
     if response.picks:
         constraints.memory = MemorySnapshot(
-            persisted_seen_history=await memory.persisted_seen_history(session_id),
-            rejected_history=await memory.rejected_history(session_id),
+            persisted_seen_history=await memory.persisted_seen_history(profile_id),
+            rejected_history=await memory.rejected_history(profile_id),
         )
     # Separate evidence sources: active decay and permanent rejection affect
     # delivery only.
@@ -461,18 +580,27 @@ async def _finish_v2(
         _candidate_to_item(pick.candidate, pick.justification)
         for pick in response.picks
     ]
+    # Before the enqueue: the transcript must outlive a failure to enqueue what
+    # hangs off it, and the reply's id is what those rows key on.
+    message_id = (
+        await conversation_service.record_turn(
+            db, conversation, user_message, response.summary
+        )
+        if persisting(record)
+        else None
+    )
     try:
         await _finalize_delivery(
             record,
-            session_id,
+            profile_id,
             db,
-            response.summary,
+            conversation.id,
+            message_id,
             items,
             [
                 _candidate_to_recommendation(pick.candidate, pick.justification)
                 for pick in response.picks
             ],
-            user_message=user_message,
             outbox=outbox,
         )
     except PersistenceEnqueueError:
@@ -491,6 +619,8 @@ async def _finish_v2(
         # delivered — that is `RequestRecord.delivered_sources`.
         "source_counts": source_counts,
         "verification_counts": funnel,
+        "conversation_id": conversation.id,
+        "message_id": message_id,
     }
 
 
@@ -498,7 +628,7 @@ async def _no_candidates_response(
     user_message: str, constraints: ConstraintSet, record: RequestRecord, language: str
 ) -> _V2Response:
     """The empty-handed reply: a real responder call in no-candidates mode fed the
-    cause facts, with the English templates surviving only when that call fails."""
+    cause facts, with the fixed templates surviving only when that call fails."""
     funnel = record.funnel
     # Whichever zero path arrived here delivers no track and stops its timings
     # early. Marked once, at the frame all of them pass. A zero-delivery turn we
@@ -525,21 +655,23 @@ async def _no_candidates_response(
         return _V2Response(picks=[], summary=summary, counts={"delivered": 0})
     except responder.ResponderFailure as exc:
         logger.warning("v2 responder no-candidates fallback: %s", exc)
+        # The copy above is prompt input; this one the listener reads directly,
+        # so it is rendered in their language.
+        facts = no_candidate_facts(constraints, funnel, language)
+        descriptor = request_descriptor(constraints, language)
         if our_failure:
             # Our failure, not a bad request: asking the listener to broaden
             # here would blame them for our outage.
             summary = " ".join([
-                "We hit a technical problem while working on "
-                f"{request_descriptor(constraints)}.",
+                text("fallback_technical", language).format(descriptor=descriptor),
                 *facts,
-                "Please try the same request again in a moment.",
+                text("fallback_technical_retry", language),
             ])
         else:
             summary = " ".join([
-                "We could not find any tracks matching "
-                f"{request_descriptor(constraints)}.",
+                text("fallback_no_match", language).format(descriptor=descriptor),
                 *facts,
-                "Could you broaden or adjust the request?",
+                text("fallback_no_match_broaden", language),
             ])
         return _V2Response(
             picks=[],
@@ -622,6 +754,9 @@ async def _respond_v2(
             gates,
             limit,
             gate_batch=gate_batch,
+            language=language,
+            core_context=constraints.ranker_context,
+            novelty=constraints.ranker.novelty,
             genre_targets=constraints.ranker.target_genres,
             resolved_seed_labels=_resolved_seed_labels(constraints),
         )
@@ -643,14 +778,17 @@ async def _respond_v2(
             counts[key] = counts.get(key, 0) + value
         return _V2Response(picks=[], summary=empty.summary, counts=counts)
     if summary is None:
-        # Deterministic English fallback, parameterized from the request; the
-        # templated shortage sentence survives only here.
-        summary = (
-            f"We found {repair.counts['delivered']} verified track(s) matching "
-            f"{request_descriptor(constraints)}."
+        # Deterministic fallback, parameterized from the request; the templated
+        # shortage sentence survives only here.
+        summary = text("fallback_delivered", language).format(
+            delivered=repair.counts["delivered"],
+            descriptor=request_descriptor(constraints, language),
         )
         extra = shortage_sentence(
-            delivered=repair.counts["delivered"], ranked=ranked, k_deliver=k_deliver
+            delivered=repair.counts["delivered"],
+            ranked=ranked,
+            k_deliver=k_deliver,
+            language=language,
         )
         if extra:
             summary += f" {extra}"
@@ -701,13 +839,13 @@ def _unverified_claim_count(picks: list[RepairedPick], gates) -> int:
     Whole-word only: "pop" would otherwise match inside "popular"."""
     count = 0
     for pick in picks:
-        text = pick.justification.lower()
+        justification = pick.justification.lower()
         roles = pick.candidate.roles
         genre_claim = (
             UNVERIFIED_GENRE in roles
             and gates.genre_gate is not None
             and any(
-                re.search(rf"\b{re.escape(term.lower())}\b", text)
+                re.search(rf"\b{re.escape(term.lower())}\b", justification)
                 for term in gates.genre_gate
             )
         )
@@ -715,7 +853,7 @@ def _unverified_claim_count(picks: list[RepairedPick], gates) -> int:
             UNVERIFIED_COUNTRY in roles
             and gates.country_gate is not None
             and any(
-                re.search(rf"\b{re.escape(code.lower())}\b", text)
+                re.search(rf"\b{re.escape(code.lower())}\b", justification)
                 for code in gates.country_gate
             )
         )
@@ -748,7 +886,7 @@ def _delivered_track(
     persisted_history_artists: set[str] | None,
     profile_genres: set[str],
 ) -> DeliveredTrack:
-    """One per-track telemetry row, built in `_finish_v2` — the last frame holding
+    """One per-track telemetry row, built in `_deliver_v2` — the last frame holding
     the ranking and enrichment evidence the response shapes drop."""
     candidate = pick.candidate
     artist_key = normalize_dedup_key(candidate.artist)
@@ -927,7 +1065,7 @@ def _candidate_to_item(cand: CandidateTrack, reason: str) -> dict:
 
 
 def _candidate_to_recommendation(cand: CandidateTrack, reason: str) -> dict:
-    """Shape MemoryService.save_assistant_message persists as a Recommendation row."""
+    """Shape MemoryService.save_recommendations persists as a Recommendation row."""
     return {
         "source": cand.source,
         "source_id": cand.source_id,

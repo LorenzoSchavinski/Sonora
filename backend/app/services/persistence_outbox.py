@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Mapping
 
 from sqlalchemy import and_, func, select, update
@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
 from app.models.persistence_job import PERSISTENCE_PAYLOAD_VERSION, PersistenceJob
+from app.utc_time import as_utc, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -92,10 +93,6 @@ class DrainResult:
     timed_out: bool
 
 
-def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 def is_transient_database_error(error: BaseException) -> bool:
     if isinstance(error, TransientDatabaseError):
         return True
@@ -127,12 +124,6 @@ def sanitize_error_text(value: str | BaseException | None) -> str | None:
         text,
     )
     return text[:253] + "..." if len(text) > 256 else text
-
-
-def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
 
 
 def _json_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -201,7 +192,7 @@ class PersistenceOutbox:
         self._settling: set[str] = set()
 
     def _now(self) -> datetime:
-        return _as_utc(self._clock())
+        return as_utc(self._clock())
 
     def _retry_delay(self, attempt_count: int) -> float:
         index = min(max(attempt_count - 1, 0), len(self._retry_delays) - 1)
@@ -226,7 +217,7 @@ class PersistenceOutbox:
         self,
         session: AsyncSession,
         request_id: str,
-        session_id: str,
+        profile_id: int,
         payload: Mapping[str, Any],
         *,
         payload_schema_version: int = PERSISTENCE_PAYLOAD_VERSION,
@@ -235,8 +226,8 @@ class PersistenceOutbox:
         self._ensure_accepting()
         if not isinstance(request_id, str) or not request_id or len(request_id) > 128:
             raise ValueError("request_id must be a nonempty string of at most 128 characters")
-        if not isinstance(session_id, str) or not session_id or len(session_id) > 64:
-            raise ValueError("session_id must be a nonempty string of at most 64 characters")
+        if not isinstance(profile_id, int) or isinstance(profile_id, bool) or profile_id < 1:
+            raise ValueError("profile_id must be a positive integer")
         if (
             not isinstance(payload_schema_version, int)
             or isinstance(payload_schema_version, bool)
@@ -248,7 +239,7 @@ class PersistenceOutbox:
         if existing is not None:
             self._assert_duplicate_matches(
                 existing,
-                session_id=session_id,
+                profile_id=profile_id,
                 payload_schema_version=payload_schema_version,
                 payload=payload_value,
             )
@@ -256,7 +247,7 @@ class PersistenceOutbox:
         now = self._now()
         job = PersistenceJob(
             request_id=request_id,
-            session_id=session_id,
+            profile_id=profile_id,
             payload_schema_version=payload_schema_version,
             payload=payload_value,
             state="queued",
@@ -278,7 +269,7 @@ class PersistenceOutbox:
                 raise
             self._assert_duplicate_matches(
                 existing,
-                session_id=session_id,
+                profile_id=profile_id,
                 payload_schema_version=payload_schema_version,
                 payload=payload_value,
             )
@@ -289,7 +280,7 @@ class PersistenceOutbox:
         self,
         session: AsyncSession,
         request_id: str,
-        session_id: str,
+        profile_id: int,
         payload: Mapping[str, Any],
         *,
         payload_schema_version: int = PERSISTENCE_PAYLOAD_VERSION,
@@ -301,7 +292,7 @@ class PersistenceOutbox:
                 result = await self.enqueue_in_transaction(
                     session,
                     request_id,
-                    session_id,
+                    profile_id,
                     payload,
                     payload_schema_version=payload_schema_version,
                 )
@@ -345,14 +336,14 @@ class PersistenceOutbox:
             job = await self._find_job(session, request_id)
             return job
 
-    async def last_job_unsettled(self, session_id: str) -> bool:
+    async def last_job_unsettled(self, profile_id: int) -> bool:
         """Whether this session's newest job hasn't reached durable success, i.e.
         writes a reader cannot rely on yet. A retried job that later succeeds no
         longer counts, even if an older attempt for the same session failed."""
         async with self._session_factory() as session:
             newest_state = await session.scalar(
                 select(PersistenceJob.state)
-                .where(PersistenceJob.session_id == session_id)
+                .where(PersistenceJob.profile_id == profile_id)
                 .order_by(PersistenceJob.id.desc())
                 .limit(1)
             )
@@ -572,7 +563,7 @@ class PersistenceOutbox:
                 running=counts.get("running", 0),
                 succeeded=counts.get("succeeded", 0),
                 failed=counts.get("failed", 0),
-                oldest_queued=_as_utc(oldest) if oldest is not None else None,
+                oldest_queued=as_utc(oldest) if oldest is not None else None,
                 last_error=self._last_error or sanitize_error_text(last_error),
             )
 
@@ -827,12 +818,12 @@ class PersistenceOutbox:
     def _assert_duplicate_matches(
         existing: PersistenceJob,
         *,
-        session_id: str,
+        profile_id: int,
         payload_schema_version: int,
         payload: Mapping[str, Any],
     ) -> None:
         if (
-            existing.session_id != session_id
+            existing.profile_id != profile_id
             or existing.payload_schema_version != payload_schema_version
             or _canonical_payload(existing.payload) != _canonical_payload(payload)
         ):

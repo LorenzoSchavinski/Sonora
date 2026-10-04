@@ -22,7 +22,7 @@ from app.llm.prompts.planner_prompt import build_planner_prompt
 from app.llm.fallback_telemetry import record_fallback, reset_fallback_counts
 from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
 from app.models.feedback import SENTIMENTS
-from app.services import profile_service
+from app.models.profile import UserProfile
 from app.services.memory_service import MemoryService
 from app.services.reply_text import text
 from app.services.request_telemetry import LLMStage, RequestRecord, llm_stage, served
@@ -363,7 +363,8 @@ async def _plan_via_fallback(
 
 
 async def plan(
-    session_id: str,
+    profile_id: int,
+    conversation_id: int,
     user_message: str,
     db: AsyncSession,
     record: RequestRecord | None = None,
@@ -377,8 +378,8 @@ async def plan(
     memory = MemoryService(db)
     # Read before this request enters the durable conversation, so the message
     # being planned never appears in its own context window.
-    recent = await memory.get_recent_messages(session_id)
-    profile = await profile_service.get_profile(db, session_id)
+    recent = await memory.get_recent_messages(profile_id, conversation_id)
+    profile = await db.get(UserProfile, profile_id)
     language = "en" if profile is None else profile.language
 
     messages = build_planner_prompt(

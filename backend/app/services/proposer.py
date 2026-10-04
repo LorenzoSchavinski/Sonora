@@ -3,17 +3,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from app.catalog.alias_index import TrackAliasIndex
 from app.llm.base import LLMMessage, is_retryable, retry_delay_seconds, strip_code_fence
 from app.llm.prompts.proposer_prompt import build_proposer_prompt
+from app.llm.prompts.raw_llm_prompt import build_raw_llm_prompt
 from app.llm.fallback_telemetry import record_fallback
 from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
 from app.services.constraints.model import ConstraintSet
 from app.services.planner import PlanDecision
 from app.services.request_telemetry import (
-    PROPOSER_NAIVE_WORDING,
+    PROPOSER_MINIMAL,
     LLMStage,
     RequestRecord,
     apply_arm,
@@ -124,7 +126,16 @@ def _proposed_pair(raw_track: object) -> tuple[str, str] | None:
 def _clean_tracks(
     raw_tracks: list[object], constraints: ConstraintSet
 ) -> ProposalBatch:
-    count = min(constraints.proposer.desired_count, _MAX_CLEANED_PROPOSALS)
+    return _cleaned(
+        raw_tracks,
+        min(constraints.proposer.desired_count, _MAX_CLEANED_PROPOSALS),
+        constraints.proposer.active_blocklist,
+    )
+
+
+def _cleaned(
+    raw_tracks: list[object], count: int, blocklisted_keys: set[tuple[str, str]]
+) -> ProposalBatch:
     raw_count = len(raw_tracks)
     if count <= 0:
         return ProposalBatch(tracks=[], raw_count=raw_count, blocklisted=0, malformed=0)
@@ -133,7 +144,7 @@ def _clean_tracks(
     # the whole list registers first so the widening needs a unique romanization.
     pairs = [_proposed_pair(raw_track) for raw_track in raw_tracks]
     blocklist = TrackAliasIndex(
-        constraints.proposer.active_blocklist,
+        blocklisted_keys,
         probes=(pair for pair in pairs if pair is not None),
     )
     tracks: list[ProposedTrack] = []
@@ -172,7 +183,7 @@ def _log_batch(batch: ProposalBatch) -> None:
 
 async def _propose_via_fallback(
     messages: list[LLMMessage],
-    constraints: ConstraintSet,
+    clean: Callable[[list[object]], ProposalBatch],
     stage: LLMStage,
     record: RequestRecord | None,
 ) -> ProposalBatch | None:
@@ -204,7 +215,7 @@ async def _propose_via_fallback(
         logger.warning("[proposer] fallback response was not a parseable payload")
         return None
     served(record, "proposer", by_fallback=True)
-    return _clean_tracks(raw_tracks, constraints)
+    return clean(raw_tracks)
 
 
 async def propose_tracks(
@@ -215,8 +226,30 @@ async def propose_tracks(
     # Marked here, the only frame that builds a prompt: the more_by branch skips
     # the proposer, so its row must not claim an ablation no model ever saw.
     prompt = build_proposer_prompt(
-        plan, constraints, naive_wording=apply_arm(record, PROPOSER_NAIVE_WORDING)
+        plan, constraints, minimal=apply_arm(record, PROPOSER_MINIMAL)
     )
+    return await _request_batch(
+        prompt, lambda raw_tracks: _clean_tracks(raw_tracks, constraints), record
+    )
+
+
+async def propose_raw_tracks(
+    message: str, profile_text: str, count: int, record: RequestRecord | None = None
+) -> ProposalBatch:
+    """The raw_llm arm's batch: request and profile in, only malformed entries
+    cleaned out. Same role, settings and failure contract as propose_tracks."""
+    prompt = build_raw_llm_prompt(message, profile_text, count)
+    return await _request_batch(
+        prompt, lambda raw_tracks: _cleaned(raw_tracks, count, set()), record
+    )
+
+
+async def _request_batch(
+    prompt: str,
+    clean: Callable[[list[object]], ProposalBatch],
+    record: RequestRecord | None,
+) -> ProposalBatch:
+    """The §14 retry policy around one proposer prompt, then the fallback."""
     messages = [LLMMessage(role="user", content=prompt)]
 
     # Keep the failure class separate from the last attempt. A retryable failure
@@ -266,14 +299,14 @@ async def propose_tracks(
             logger.warning("[proposer] response was not a parseable {\"tracks\": [...]} payload")
             raise ProposerFailure("unparseable_output")
         served(record, "proposer")
-        batch = _clean_tracks(raw_tracks, constraints)
+        batch = clean(raw_tracks)
         _log_batch(batch)
         return batch
 
     if last_failure == "provider" and saw_outage:
         # The primary is out of attempts against what looks like an outage, so
         # the same prompt may be answerable elsewhere.
-        batch = await _propose_via_fallback(messages, constraints, stage, record)
+        batch = await _propose_via_fallback(messages, clean, stage, record)
         if batch is not None:
             _log_batch(batch)
             return batch

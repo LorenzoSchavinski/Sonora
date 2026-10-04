@@ -9,6 +9,7 @@ from app.models.seen_track import SeenTrack
 from app.services.memory_service import MemoryService
 from app.services.output_validation import RepairedPick
 from app.services.recommendation_service import _delivered_track, _filter_blocked
+from tests._profile_helpers import ensure_user
 
 SESSION = "cutover-session"
 
@@ -18,7 +19,8 @@ def _candidate(artist: str, title: str) -> CandidateTrack:
 
 
 async def _profile(db) -> UserProfile:
-    profile = UserProfile(session_id=SESSION, profile_text="likes shoegaze")
+    await ensure_user(db, SESSION)
+    profile = UserProfile(user_id=SESSION, profile_text="likes shoegaze")
     db.add(profile)
     await db.flush()
     return profile
@@ -28,11 +30,11 @@ async def test_blocklist_filters_seen_and_rejected_candidates(db):
     profile = await _profile(db)
     svc = MemoryService(db)
     await svc.add_seen_tracks(
-        SESSION, [{"title": "Seen Song", "artist": "Seen Artist"}], source="playlist_import"
+        profile.id, [{"title": "Seen Song", "artist": "Seen Artist"}], source="playlist_import"
     )
     # Rejected long ago: past the decay window, kept by the feedback rule.
     rejected = Recommendation(
-        session_id=SESSION,
+        profile_id=profile.id,
         source="deezer", title="Hated Song", artist="Hated Artist",
         title_key="hated song", artist_key="hated artist",
         external_url="https://example.com/t",
@@ -40,7 +42,7 @@ async def test_blocklist_filters_seen_and_rejected_candidates(db):
     )
     db.add(rejected)
     await db.flush()
-    db.add(Feedback(session_id=SESSION, recommendation_id=rejected.id, sentiment="negative"))
+    db.add(Feedback(profile_id=profile.id, recommendation_id=rejected.id, sentiment="negative"))
     await db.flush()
 
     candidates = [
@@ -48,16 +50,17 @@ async def test_blocklist_filters_seen_and_rejected_candidates(db):
         _candidate("Hated Artist", "Hated Song"),
         _candidate("Fresh Artist", "Fresh Song"),
     ]
-    kept, dropped = _filter_blocked(candidates, await svc.active_blocklist(SESSION))
+    kept, dropped = _filter_blocked(candidates, await svc.active_blocklist(profile.id))
 
     assert dropped == 2
     assert [c.artist for c in kept] == ["Fresh Artist"]
 
 
 async def test_known_history_sources_are_distinct(db):
+    profile = await _profile(db)
     now = datetime.now(timezone.utc)
     recent_seen = SeenTrack(
-        session_id=SESSION,
+        profile_id=profile.id,
         title="Recent Song",
         artist="Recent Artist",
         title_key="recent song",
@@ -65,7 +68,7 @@ async def test_known_history_sources_are_distinct(db):
         created_at=now,
     )
     decayed_seen = SeenTrack(
-        session_id=SESSION,
+        profile_id=profile.id,
         title="Decayed Song",
         artist="Decayed Artist",
         title_key="decayed song",
@@ -73,7 +76,7 @@ async def test_known_history_sources_are_distinct(db):
         created_at=now - timedelta(days=210),
     )
     rejected = Recommendation(
-        session_id=SESSION,
+        profile_id=profile.id,
         source="deezer",
         title="Rejected Song",
         artist="Rejected Artist",
@@ -84,13 +87,13 @@ async def test_known_history_sources_are_distinct(db):
     )
     db.add_all([recent_seen, decayed_seen, rejected])
     await db.flush()
-    db.add(Feedback(session_id=SESSION, recommendation_id=rejected.id, sentiment="negative"))
+    db.add(Feedback(profile_id=profile.id, recommendation_id=rejected.id, sentiment="negative"))
     await db.flush()
 
     svc = MemoryService(db)
-    persisted = await svc.persisted_seen_history(SESSION)
-    rejected_history = await svc.rejected_history(SESSION)
-    active = await svc.active_blocklist(SESSION)
+    persisted = await svc.persisted_seen_history(profile.id)
+    rejected_history = await svc.rejected_history(profile.id)
+    active = await svc.active_blocklist(profile.id)
     recent_key = ("recent artist", "recent song")
     decayed_key = ("decayed artist", "decayed song")
     rejected_key = ("rejected artist", "rejected song")
@@ -122,33 +125,13 @@ async def test_known_history_sources_are_distinct(db):
     assert core_track.artist_in_profile is True
 
 
-async def test_recent_recommendation_labels_are_newest_first(db):
-    svc = MemoryService(db)
-    for i in range(3):
-        await svc.save_assistant_message(
-            SESSION, "reply", [{"title": f"Song {i}", "artist": "Artist", "source": "deezer"}]
-        )
-    await svc.save_assistant_message(
-        "other-session", "reply", [{"title": "Foreign", "artist": "Artist", "source": "deezer"}]
-    )
-
-    assert await svc.recent_recommendation_labels(SESSION) == [
-        "Artist — Song 2",
-        "Artist — Song 1",
-        "Artist — Song 0",
-    ]
-    assert await svc.recent_recommendation_labels(SESSION, limit=2) == [
-        "Artist — Song 2",
-        "Artist — Song 1",
-    ]
-
-
 async def test_playlist_import_track_shape_is_stored(db):
     """The dicts extract_tracks_from_playlist yields feed add_seen_tracks as-is."""
+    profile = await _profile(db)
     tracks = [
         {"title": "Song A", "artist": "Artist A", "album": "Album A", "deezer_album_id": "42"},
         {"title": "Song B", "artist": "Artist B", "album": None, "genres": ["rock"]},
     ]
     svc = MemoryService(db)
-    assert await svc.add_seen_tracks(SESSION, tracks, source="playlist_import") == 2
-    assert ("artist a", "song a") in await svc.active_blocklist(SESSION)
+    assert await svc.add_seen_tracks(profile.id, tracks, source="playlist_import") == 2
+    assert ("artist a", "song a") in await svc.active_blocklist(profile.id)
