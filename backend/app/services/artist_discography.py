@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 # Most recordings one turn may draw: each is verified downstream, so this is
 # what keeps a prolific artist from becoming hundreds of catalog lookups.
-_MAX_SAMPLE = 40
+_MAX_SAMPLE = 30
 # How many tracks the non-MB fallback asks each source for; the window's depth
 # is the only defence against the endpoints' popularity ordering.
 _FALLBACK_WINDOW = 100
