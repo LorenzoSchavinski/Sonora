@@ -1,17 +1,24 @@
 import 'package:flutter/material.dart';
 
-import '../../app/theme/tokens.dart';
-
-/// The drawn record: concentric grooves around a canvas spindle, spinning slowly.
+/// The brand record artwork; turns once per [spin], or stays still when null.
 class BrandDisc extends StatefulWidget {
-  const BrandDisc({
+  /// The original art, with its highlight.
+  const BrandDisc.original({
     this.size = 26,
-    this.spin = const Duration(seconds: 9),
+    this.spin = const Duration(seconds: 30),
     super.key,
-  });
+  }) : asset = 'assets/artwork/brand_disc.png';
 
+  /// The highlight-free art, so a spinning disc shows no fixed glare.
+  const BrandDisc.plain({
+    this.size = 26,
+    this.spin = const Duration(seconds: 30),
+    super.key,
+  }) : asset = 'assets/artwork/brand_disc_plain.png';
+
+  final String asset;
   final double size;
-  final Duration spin;
+  final Duration? spin;
 
   @override
   State<BrandDisc> createState() => _BrandDiscState();
@@ -19,83 +26,41 @@ class BrandDisc extends StatefulWidget {
 
 class _BrandDiscState extends State<BrandDisc>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(
-    vsync: this,
-    duration: widget.spin,
-  );
+  late final AnimationController? _controller = widget.spin == null
+      ? null
+      : AnimationController(vsync: this, duration: widget.spin);
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final controller = _controller;
+    if (controller == null) return;
     if (MediaQuery.disableAnimationsOf(context)) {
-      _controller.stop();
-    } else if (!_controller.isAnimating) {
-      _controller.repeat();
+      controller.stop();
+    } else if (!controller.isAnimating) {
+      controller.repeat();
     }
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _controller?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final colors = context.colors;
+    final disc = Image.asset(
+      widget.asset,
+      width: widget.size,
+      height: widget.size,
+      filterQuality: FilterQuality.high,
+    );
+    final controller = _controller;
     return RepaintBoundary(
-      child: RotationTransition(
-        turns: _controller,
-        child: CustomPaint(
-          size: Size.square(widget.size),
-          painter: _DiscPainter(
-            record: colors.record,
-            groove: colors.discGroove,
-            spindle: colors.canvas,
-          ),
-        ),
-      ),
+      child: controller == null
+          ? disc
+          : RotationTransition(turns: controller, child: disc),
     );
   }
-}
-
-class _DiscPainter extends CustomPainter {
-  const _DiscPainter({
-    required this.record,
-    required this.groove,
-    required this.spindle,
-  });
-
-  final Color record;
-  final Color groove;
-  final Color spindle;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final radius = size.width / 2;
-    final unit = radius / 13;
-    final center = Offset(radius, radius);
-    canvas.drawCircle(center, radius, Paint()..color = record);
-    final grooveStroke = Paint()
-      ..color = groove
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = unit;
-    canvas.drawCircle(center, 6.5 * unit, grooveStroke);
-    canvas.drawCircle(center, 9.5 * unit, grooveStroke);
-    canvas.drawCircle(center, 2.5 * unit, Paint()..color = spindle);
-    canvas.drawCircle(
-      center,
-      radius - unit / 2,
-      Paint()
-        ..color = const Color(0x26000000)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = unit,
-    );
-  }
-
-  @override
-  bool shouldRepaint(_DiscPainter oldDelegate) =>
-      oldDelegate.record != record ||
-      oldDelegate.groove != groove ||
-      oldDelegate.spindle != spindle;
 }
