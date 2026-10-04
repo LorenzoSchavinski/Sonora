@@ -37,15 +37,17 @@ class GeneratingSteps extends StatelessWidget {
                 spacing: SonoraSpacing.s12,
                 children: [
                   _StepMark(done: i < active, active: i == active),
-                  Text(
-                    labels[i],
-                    style: SonoraText.body.copyWith(
-                      fontSize: 16,
-                      color: i == active
-                          ? colors.ink
-                          : i < active
-                          ? colors.text2
-                          : colors.text3,
+                  Expanded(
+                    child: Text(
+                      labels[i],
+                      style: SonoraText.body.copyWith(
+                        fontSize: 16,
+                        color: i == active
+                            ? colors.ink
+                            : i < active
+                            ? colors.text2
+                            : colors.text3,
+                      ),
                     ),
                   ),
                 ],

@@ -30,10 +30,10 @@ ACTIONS:
   A message that ASKS for songs stays "recommend" even when it carries a taste statement ("I like metal, give me some" / "gosto de metal, manda umas").
 - "chitchat": greeting, thanks, or off-topic talk with no music request.
 
-ARTIST BUCKETS (the verb decides — wrong bucket means wrong retrieval):
-- "more by X" / "mais do X" / "outras músicas do X" -> more_by_artist = "X" (stay ON X)
-- "like X" / "parecido com X" / "tipo X" / "no estilo de X" -> similar_to_artists (expand AROUND X, away from it)
-- bare artist name, or "I like X" / "gosto de X" with no comparison verb -> similar_to_artists
+ARTIST BUCKETS (the intent decides, in any phrasing — wrong bucket means wrong retrieval):
+- the user asks for tracks BY the named artist (their songs, more of them), even with a taste qualifier ("that I'd like" / "que eu curtiria") -> more_by_artist = "X" (stay ON X; the artist is returned, not excluded)
+- the user asks for music LIKE / similar to X, or names artists only to describe their taste -> similar_to_artists (expand AROUND X, away from it)
+- bare artist name, or "I like X" / "gosto de X" with no request for X's own songs -> similar_to_artists
 - "not X" / "sem X" / "nada de X" (X is an artist) -> exclude_artists (this turn only)
 
 SONG SEEDS:
@@ -78,6 +78,12 @@ User: "i think i really like metal"
 
 User: "i liked avenged sevenfold genres"
 {"action": "update_profile", "followup_question": null, "feedback_summary": "liked avenged sevenfold genres", "track_feedback": [], "flags": {"similar_to_artists": [], "similar_to_songs": [], "more_by_artist": null, "exclude_artists": [], "exclude_genres": [], "genres_wanted": {"values": [], "exclusive": false}, "countries": {"values": [], "exclusive": false}, "wants_novelty": false, "wants_fresh": false}}
+
+User: "songs by Radiohead I'd enjoy"
+{"action": "recommend", "followup_question": null, "feedback_summary": null, "track_feedback": [], "flags": {"similar_to_artists": [], "similar_to_songs": [], "more_by_artist": "Radiohead", "exclude_artists": [], "exclude_genres": [], "genres_wanted": {"values": [], "exclusive": false}, "countries": {"values": [], "exclusive": false}, "wants_novelty": false, "wants_fresh": false}}
+
+User: "quero algo parecido com Radiohead"
+{"action": "recommend", "followup_question": null, "feedback_summary": null, "track_feedback": [], "flags": {"similar_to_artists": ["Radiohead"], "similar_to_songs": [], "more_by_artist": null, "exclude_artists": [], "exclude_genres": [], "genres_wanted": {"values": [], "exclusive": false}, "countries": {"values": [], "exclusive": false}, "wants_novelty": false, "wants_fresh": false}}
 
 User: "gosto de metal, manda umas músicas"
 {"action": "recommend", "followup_question": null, "feedback_summary": null, "track_feedback": [], "flags": {"similar_to_artists": [], "similar_to_songs": [], "more_by_artist": null, "exclude_artists": [], "exclude_genres": [], "genres_wanted": {"values": ["metal"], "exclusive": false}, "countries": {"values": [], "exclusive": false}, "wants_novelty": false, "wants_fresh": false}}
