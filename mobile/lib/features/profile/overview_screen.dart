@@ -30,6 +30,8 @@ class ProfileOverviewScreen extends ConsumerWidget {
     final profile = profileState.value?.profile;
     // The router sends a session without a profile to /setup.
     if (profile == null) return const ScreenLoading();
+    final rewriting = profileState.requireValue.rewriting;
+    final savingCatalog = profileState.requireValue.savingCatalog;
     return Scaffold(
       body: Padding(
         padding: SonoraSpacing.screenPaddingWithNav(context),
@@ -70,11 +72,14 @@ class ProfileOverviewScreen extends ConsumerWidget {
                         title: text.serviceSectionTitle,
                         lead: text.serviceSectionLead,
                         gap: 16,
-                        child: ServiceTiles(
-                          selected: profile.preferredCatalog,
-                          onSelected: (service) => ref
-                              .read(profileProvider.notifier)
-                              .setCatalog(service),
+                        child: _WriteLock(
+                          locked: rewriting || savingCatalog,
+                          child: ServiceTiles(
+                            selected: profile.preferredCatalog,
+                            onSelected: (service) => ref
+                                .read(profileProvider.notifier)
+                                .setCatalog(service),
+                          ),
                         ),
                       ),
                     ),
@@ -113,7 +118,10 @@ class ProfileOverviewScreen extends ConsumerWidget {
                         title: text.languageSectionTitle,
                         lead: text.languageSectionLead,
                         gap: 14,
-                        child: const LanguageRow(),
+                        child: _WriteLock(
+                          locked: rewriting,
+                          child: const LanguageRow(),
+                        ),
                       ),
                     ),
                     const SizedBox(height: 26),
@@ -131,11 +139,27 @@ class ProfileOverviewScreen extends ConsumerWidget {
                 ),
               ),
             ),
-            const SizedBox(height: 14),
-            const BottomNav(current: NavTab.profile),
           ],
         ),
       ),
+      bottomNavigationBar: const BottomNav(current: NavTab.profile),
+    );
+  }
+}
+
+/// Holds a profile-writing control inert while a rewrite lands or a save is in
+/// flight, so no write races it.
+class _WriteLock extends StatelessWidget {
+  const _WriteLock({required this.locked, required this.child});
+
+  final bool locked;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      ignoring: locked,
+      child: Opacity(opacity: locked ? 0.35 : 1, child: child),
     );
   }
 }

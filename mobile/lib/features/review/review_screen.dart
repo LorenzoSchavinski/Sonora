@@ -22,8 +22,8 @@ class ReviewScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final colors = context.colors;
     final text = AppText.of(context);
-    final presentation =
-        ref.watch(profileProvider).requireValue.profile!.presentation;
+    final profileState = ref.watch(profileProvider).requireValue;
+    final presentation = profileState.profile!.presentation;
     // First-review is the only way here; back must not exit past it.
     return PopScope(
       canPop: false,
@@ -61,7 +61,9 @@ class ReviewScreen extends ConsumerWidget {
                         child: ReviewPanel(
                           statement: presentation.statement,
                           body: presentation.body,
-                          onEdit: () => showProfileEditor(context, ref),
+                          onEdit: profileState.rewriting
+                              ? null
+                              : () => showProfileEditor(context, ref),
                         ),
                       ),
                       const SizedBox(height: 22),

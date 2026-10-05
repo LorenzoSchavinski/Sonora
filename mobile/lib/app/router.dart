@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../features/chat/chat_screen.dart';
+import '../features/library/library_screen.dart';
+import '../features/library/track_screen.dart';
 import '../features/login/login_screen.dart';
 import '../features/profile/detail_screen.dart';
 import '../features/profile/overview_screen.dart';
@@ -23,6 +25,8 @@ const List<String> _order = [
   '/setup',
   '/generating',
   '/review',
+  '/library',
+  '/library/track',
   '/chat',
   '/profile',
   '/profile/detail',
@@ -32,7 +36,13 @@ const List<String> _order = [
 const Set<String> _public = {'/splash', '/welcome', '/login'};
 
 /// Reachable only once a profile exists.
-const Set<String> _needsProfile = {'/chat', '/profile', '/profile/detail'};
+const Set<String> _needsProfile = {
+  '/library',
+  '/library/track',
+  '/chat',
+  '/profile',
+  '/profile/detail',
+};
 
 final routerProvider = Provider<GoRouter>((ref) {
   // go_router rebuilds the stack bottom up, so the last index seen is the
@@ -78,12 +88,26 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         path: '/generating',
-        pageBuilder: (context, state) =>
-            page(state, const GeneratingScreen()),
+        pageBuilder: (context, state) => page(state, const GeneratingScreen()),
       ),
       GoRoute(
         path: '/review',
         pageBuilder: (context, state) => page(state, const ReviewScreen()),
+      ),
+      GoRoute(
+        path: '/library',
+        pageBuilder: (context, state) => page(state, const LibraryScreen()),
+        routes: [
+          GoRoute(
+            path: 'track',
+            pageBuilder: (context, state) => page(
+              state,
+              TrackScreen(
+                recommendationId: int.parse(state.uri.queryParameters['id']!),
+              ),
+            ),
+          ),
+        ],
       ),
       GoRoute(
         path: '/chat',
@@ -108,11 +132,7 @@ final routerProvider = Provider<GoRouter>((ref) {
 
 /// Keeps the session out of the screens: a signed out visitor is sent to login
 /// and a signed in one without a profile to setup.
-String? _redirect(
-  Ref ref,
-  String location, {
-  required bool generatingPushed,
-}) {
+String? _redirect(Ref ref, String location, {required bool generatingPushed}) {
   final auth = ref.read(authProvider).value;
   // The stored session is still being checked; splash is holding the screen.
   if (auth == null) return null;

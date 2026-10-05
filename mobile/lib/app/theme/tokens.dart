@@ -166,9 +166,11 @@ abstract final class SonoraSpacing {
     );
   }
 
-  /// Same as [screenPadding] but bottomless: [BottomNav] reserves its own safe-area gap.
+  /// Same as [screenPadding] but ending at the gap above [BottomNav], which holds the safe area.
   static EdgeInsets screenPaddingWithNav(BuildContext context) =>
-      screenPadding(context).copyWith(bottom: 0);
+      screenPadding(context).copyWith(bottom: _navGap);
+
+  static const double _navGap = 14;
 
   static const double s8 = 8;
   static const double s12 = 12;

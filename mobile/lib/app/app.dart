@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../l10n/generated/app_localizations.dart';
+import '../widgets/progress/rewrite_toast.dart';
 import 'theme/theme_data.dart';
 
 class SonoraApp extends StatelessWidget {
@@ -27,10 +28,17 @@ class SonoraApp extends StatelessWidget {
       locale: locale,
       localizationsDelegates: AppText.localizationsDelegates,
       supportedLocales: AppText.supportedLocales,
-      builder: (context, child) => GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
-        child: child,
+      builder: (context, child) => Stack(
+        fit: StackFit.expand,
+        children: [
+          GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
+            child: child,
+          ),
+          // Above the Navigator, so it stays put across tabs and pushed pages.
+          const RewriteToast(),
+        ],
       ),
     );
   }

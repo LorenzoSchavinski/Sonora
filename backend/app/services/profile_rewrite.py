@@ -42,15 +42,16 @@ class ProfileRewriter:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def should_rewrite(self, profile_id: int) -> bool:
-        """Whether this profile's window has tripped either threshold."""
+    async def should_rewrite(self, profile_id: int, added_verdicts: int = 0) -> bool:
+        """Whether this profile's window has tripped either threshold, counting
+        `added_verdicts` more than are recorded."""
         # A pending proposal is prepared against the current profile_version; a
         # rewrite would strand it on a version it cannot apply to.
         if await ProposalService(self.db).pending(profile_id) is not None:
             return False
         anchor = await rewrite_anchor(self.db, profile_id)
         feedbacks = await MemoryService(self.db).feedback_count_since(profile_id, anchor)
-        if feedbacks >= FEEDBACK_THRESHOLD:
+        if feedbacks + added_verdicts >= FEEDBACK_THRESHOLD:
             return True
         changes = await accepted_changes_since(self.db, profile_id, anchor)
         return len(changes) >= ACCEPTED_CHANGES_THRESHOLD
@@ -130,6 +131,13 @@ async def rewrite_if_due(
     if not await rewriter.should_rewrite(profile_id):
         return None
     return await rewriter.run(profile_id, record)
+
+
+async def next_verdict_fields(db: AsyncSession, profile_id: int) -> dict:
+    """Whether one more verdict trips the rewrite, so a client can show the wait
+    from the moment it sends that verdict."""
+    tripped = await ProfileRewriter(db).should_rewrite(profile_id, added_verdicts=1)
+    return {"rewrite_on_next_verdict": tripped}
 
 
 def rewrite_response_fields(outcome: RewriteOutcome | None) -> dict:

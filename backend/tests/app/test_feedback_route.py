@@ -1,5 +1,6 @@
-"""The feedback route: a verdict lands on the newest recommendation of that
-(source, source_id) in the chat it was shown in, and nothing else is reachable.
+"""The feedback routes: a chat verdict lands on the newest recommendation of that
+(source, source_id) in the chat it was shown in, a library verdict on the
+profile's own row by id, and nothing else is reachable.
 """
 from datetime import datetime, timedelta, timezone
 
@@ -160,6 +161,37 @@ async def test_resubmitting_without_a_comment_clears_the_stored_one(db):
     # populate_existing: read the row back rather than the identity map's copy.
     stored = await db.get(Feedback, body["id"], populate_existing=True)
     assert stored.comment is None
+
+
+async def _put(db, profile_id: int, recommendation_id: int, sentiment: str) -> dict:
+    return await feedback_api.set_verdict(
+        recommendation_id,
+        feedback_api.VerdictRequest(sentiment=sentiment),
+        profile_id=profile_id,
+        db=db,
+    )
+
+
+async def test_a_verdict_by_id_flips_the_stored_one(db):
+    conversation = await _chat_in(db)
+    recommendation = await _seed(db, conversation, "d6", "Flipped Song")
+    await _put(db, conversation.profile_id, recommendation.id, "negative")
+
+    body = await _put(db, conversation.profile_id, recommendation.id, "positive")
+
+    stored = await db.get(Feedback, body["id"], populate_existing=True)
+    assert (stored.recommendation_id, stored.sentiment) == (recommendation.id, "positive")
+
+
+async def test_a_verdict_by_id_on_another_profiles_row_is_not_found(db):
+    conversation = await _chat_in(db)
+    theirs = await _chat_in(db, "other-session")
+    recommendation = await _seed(db, theirs, "d7", "Their Song")
+
+    with pytest.raises(HTTPException) as raised:
+        await _put(db, conversation.profile_id, recommendation.id, "positive")
+
+    assert raised.value.status_code == 404
 
 
 async def test_the_verdict_that_fills_the_window_rewrites_the_profile(db, monkeypatch):

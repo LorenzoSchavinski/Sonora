@@ -7,10 +7,10 @@ import '../../app/theme/tokens.dart';
 import '../../app/theme/typography.dart';
 import '../../l10n/generated/app_localizations.dart';
 import '../icons/icons.dart';
-import 'sliding_pill.dart';
 
 /// The app's top level screens, in pill order.
 enum NavTab {
+  library(SonoraGlyph.library, '/library'),
   chat(SonoraGlyph.chat, '/chat'),
   profile(SonoraGlyph.settings, '/profile');
 
@@ -20,73 +20,141 @@ enum NavTab {
   final String route;
 
   String label(AppText text) => switch (this) {
+    NavTab.library => text.navLibraryLabel,
     NavTab.chat => text.navChatLabel,
     NavTab.profile => text.navSettingsLabel,
   };
 }
 
-/// Floating outlined pill switching between chat and profile.
+const double _inset = 6;
+const double _height = 54;
+
+/// Floating outlined pill of the top level tabs: the current one spelled out,
+/// the others icon only. Built for [Scaffold.bottomNavigationBar], which the keyboard covers.
 class BottomNav extends StatelessWidget {
   const BottomNav({required this.current, super.key});
 
   final NavTab current;
 
-  void _select(BuildContext context, NavTab tab) {
-    if (tab != current) context.go(tab.route);
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    // Below the safe area, transparent and still tappable, so taps near the edge register.
+    final belowSafeArea = math.max(8.0, MediaQuery.paddingOf(context).bottom);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: SonoraSpacing.gutter),
+      child: Stack(
+        children: [
+          Positioned(
+            left: 0,
+            right: 0,
+            top: 0,
+            height: _height + 2 * _inset,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: colors.surfaceInput,
+                border: Border.all(color: colors.controlBorder),
+                borderRadius: BorderRadius.circular(SonoraRadii.pill),
+                boxShadow: [colors.navShadow],
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: _inset),
+            child: Row(
+              children: [
+                for (final tab in NavTab.values)
+                  if (tab == current)
+                    _Tab(tab: tab, selected: true, belowSafeArea: belowSafeArea)
+                  else
+                    Expanded(
+                      child: _Tab(
+                        tab: tab,
+                        selected: false,
+                        belowSafeArea: belowSafeArea,
+                      ),
+                    ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
   }
+}
+
+class _Tab extends StatelessWidget {
+  const _Tab({
+    required this.tab,
+    required this.selected,
+    required this.belowSafeArea,
+  });
+
+  final NavTab tab;
+  final bool selected;
+  final double belowSafeArea;
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final text = AppText.of(context);
-    // Below the safe area, transparent and still tappable, so taps near the edge register.
-    final belowSafeArea = math.max(8.0, MediaQuery.paddingOf(context).bottom);
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        SlidingPill(
-          count: NavTab.values.length,
-          index: current.index,
-          onChanged: (i) => _select(context, NavTab.values[i]),
-          inset: 6,
-          height: 54,
-          slide: const Duration(milliseconds: 400),
-          shadows: [colors.navShadow],
-          segmentBuilder: (context, i) => TweenAnimationBuilder<double>(
-            tween: Tween<double>(end: i == current.index ? 1 : 0),
-            duration: const Duration(milliseconds: 250),
-            builder: (context, t, _) => Row(
+    final label = tab.label(AppText.of(context));
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      excludeSemantics: true,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          if (!selected) context.go(tab.route);
+        },
+        child: Padding(
+          padding: EdgeInsets.only(top: _inset, bottom: _inset + belowSafeArea),
+          child: Container(
+            height: _height,
+            padding: const EdgeInsets.symmetric(horizontal: 18),
+            decoration: selected
+                ? BoxDecoration(
+                    color: colors.surfaceUser,
+                    borderRadius: BorderRadius.circular(SonoraRadii.pill),
+                  )
+                : null,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
               mainAxisAlignment: MainAxisAlignment.center,
-              spacing: 12,
               children: [
                 SonoraIcon(
-                  NavTab.values[i].glyph,
+                  tab.glyph,
                   size: 24,
-                  color: Color.lerp(colors.text2, colors.moss, t)!,
+                  color: selected ? colors.moss : colors.text2,
                 ),
-                Text(
-                  NavTab.values[i].label(text),
-                  style: SonoraText.nav.copyWith(
-                    color: Color.lerp(colors.text2, colors.ink, t)!,
+                if (selected)
+                  // Each tab's screen mounts its own nav, so the label grows in on mount.
+                  TweenAnimationBuilder<double>(
+                    tween: Tween<double>(begin: 0, end: 1),
+                    duration: const Duration(milliseconds: 250),
+                    curve: SonoraCurves.easeOut,
+                    builder: (context, t, child) => ClipRect(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        widthFactor: t,
+                        child: Opacity(opacity: t, child: child),
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 10),
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        style: SonoraText.nav.copyWith(color: colors.ink),
+                      ),
+                    ),
                   ),
-                ),
               ],
             ),
           ),
         ),
-        Row(
-          children: [
-            for (final tab in NavTab.values)
-              Expanded(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => _select(context, tab),
-                  child: SizedBox(height: belowSafeArea),
-                ),
-              ),
-          ],
-        ),
-      ],
+      ),
     );
   }
 }

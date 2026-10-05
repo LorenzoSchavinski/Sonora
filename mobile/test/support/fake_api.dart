@@ -5,6 +5,7 @@ import 'package:sonora/api/models/auth_user.dart';
 import 'package:sonora/api/models/chat_reply.dart';
 import 'package:sonora/api/models/conversation.dart';
 import 'package:sonora/api/models/generation_job.dart';
+import 'package:sonora/api/models/library.dart';
 import 'package:sonora/api/models/profile.dart';
 import 'package:sonora/api/models/proposal.dart';
 import 'package:sonora/api/models/recommendation.dart';
@@ -18,7 +19,14 @@ const sampleProfile = Profile(
       'Core identity: indie, soul and alternative with textured, hand-made production.\n'
       'Anchor artists: Bon Iver, Little Simz, Radiohead.',
   tasteFeatures: TasteFeatures(
-    genres: ['indie', 'alternative', 'soul', 'experimental hip hop', 'jazz fusion', 'electronic'],
+    genres: [
+      'indie',
+      'alternative',
+      'soul',
+      'experimental hip hop',
+      'jazz fusion',
+      'electronic',
+    ],
     instruments: ['guitar', 'piano', 'synths', 'expressive vocals'],
     artistsCore: ['bon iver', 'little simz', 'radiohead'],
     avoid: ['overly polished production'],
@@ -64,7 +72,10 @@ class FakeApi implements SonoraApi {
   int createCalls = 0;
 
   /// What [getConversation] answers with.
-  ConversationTranscript transcript = const ConversationTranscript(id: 1, messages: []);
+  ConversationTranscript transcript = const ConversationTranscript(
+    id: 1,
+    messages: [],
+  );
   Completer<ConversationTranscript>? pendingTranscript;
 
   /// What [startGeneration] hands back.
@@ -84,7 +95,9 @@ class FakeApi implements SonoraApi {
 
   /// Thrown by the next edit instead of answering it.
   ApiError? editError;
+  Completer<EditResult>? pendingEdit;
   bool failMeOnce = false;
+  Completer<MeResult>? pendingMe;
 
   /// What [me] reports as still unresolved.
   Proposal? pendingProposal;
@@ -113,10 +126,22 @@ class FakeApi implements SonoraApi {
 
   /// Thrown by [feedback] instead of answering it.
   bool failFeedback = false;
+  Completer<RewriteFields>? pendingFeedback;
   int feedbackCalls = 0;
 
   /// What [turnProgress] answers with.
   TurnStage? turnStage;
+
+  /// What [listLibrary] answers with.
+  LibraryPage libraryPage = const LibraryPage(items: []);
+  Completer<LibraryPage>? pendingLibrary;
+
+  /// Thrown by [listLibrary] instead of answering it.
+  ApiError? libraryError;
+
+  /// What [recommendationFeedback] answers with.
+  VerdictResult verdictResult = const VerdictResult();
+  Completer<VerdictResult>? pendingVerdict;
 
   @override
   Future<AuthUser> register(String email, String password) async {
@@ -189,6 +214,8 @@ class FakeApi implements SonoraApi {
       failMeOnce = false;
       throw const ApiError(0, null, kind: ApiErrorKind.offline);
     }
+    final pending = pendingMe;
+    if (pending != null) return pending.future;
     return MeResult(profile: profile, pendingProposal: pendingProposal);
   }
 
@@ -230,6 +257,8 @@ class FakeApi implements SonoraApi {
   }) async {
     final error = editError;
     if (error != null) throw error;
+    final pending = pendingEdit;
+    if (pending != null) return pending.future;
     final current = profile!;
     final edited =
         genres != null ||
@@ -304,6 +333,31 @@ class FakeApi implements SonoraApi {
   }) async {
     feedbackCalls++;
     if (failFeedback) throw const ApiError(500, 'feedback failed');
+    final pending = pendingFeedback;
+    if (pending != null) return pending.future;
     return RewriteFields.none;
+  }
+
+  @override
+  Future<VerdictResult> recommendationFeedback(
+    int recommendationId,
+    Sentiment sentiment,
+  ) async {
+    final pending = pendingVerdict;
+    if (pending != null) return pending.future;
+    return verdictResult;
+  }
+
+  @override
+  Future<LibraryPage> listLibrary({
+    required LibraryFilter filter,
+    String query = '',
+    int? cursor,
+  }) async {
+    final error = libraryError;
+    if (error != null) throw error;
+    final pending = pendingLibrary;
+    if (pending != null) return pending.future;
+    return libraryPage;
   }
 }

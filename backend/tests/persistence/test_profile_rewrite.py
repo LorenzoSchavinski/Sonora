@@ -140,6 +140,19 @@ async def test_thirty_verdicts_trip_the_trigger_on_their_own(db, profile_id):
     assert await ProfileRewriter(db).should_rewrite(profile_id) is True
 
 
+async def test_the_verdict_before_the_wall_announces_the_rewrite(db, profile_id):
+    """The client shows the rewrite card from the moment it sends the tripping verdict."""
+    await _rate(db, profile_id, 28)
+    rewriter = ProfileRewriter(db)
+
+    assert await rewriter.should_rewrite(profile_id, added_verdicts=1) is False
+
+    await _rate(db, profile_id, 1, label="Last")
+
+    assert await rewriter.should_rewrite(profile_id, added_verdicts=1) is True
+    assert await rewriter.should_rewrite(profile_id) is False
+
+
 async def test_the_last_applied_rewrite_anchors_the_next_window(db, profile_id):
     """What an earlier rewrite already reconciled is spent."""
     before = datetime.now(timezone.utc) - timedelta(days=2)

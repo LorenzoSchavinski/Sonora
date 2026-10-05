@@ -11,6 +11,7 @@ import '../../state/chat_entry.dart';
 import '../../state/conversations_provider.dart';
 import '../../state/preview/player.dart';
 import '../../state/profile_controller.dart';
+import '../../state/verdict_generation_provider.dart';
 import '../../widgets/controls/bottom_nav.dart';
 import 'widgets/chat_entry_tile.dart';
 import 'widgets/chat_header.dart';
@@ -44,6 +45,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   void initState() {
     super.initState();
     _player = ref.read(previewPlayerProvider);
+    // Post frame: riverpod refuses a state change during build.
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => unawaited(ref.read(chatProvider.notifier).syncVerdicts()),
+    );
   }
 
   @override
@@ -72,6 +77,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     ref.listen(chatProvider, (previous, next) {
       if (next.entries.length > (previous?.entries.length ?? 0)) _queueScroll();
     });
+    // A library write can land after chat mounted.
+    ref.listen(
+      verdictGenerationProvider,
+      (_, _) => unawaited(chat.syncVerdicts()),
+    );
     return Scaffold(
       body: Padding(
         padding: SonoraSpacing.screenPaddingWithNav(context),
@@ -98,8 +108,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   blocked: blocked,
                   onSend: chat.send,
                 ),
-                const SizedBox(height: 14),
-                const BottomNav(current: NavTab.chat),
               ],
             ),
             if (_menuOpen)
@@ -117,6 +125,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           ],
         ),
       ),
+      bottomNavigationBar: const BottomNav(current: NavTab.chat),
     );
   }
 

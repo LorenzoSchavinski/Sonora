@@ -8,6 +8,7 @@ import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sonora/api/api_error.dart';
 import 'package:sonora/api/http_api.dart';
+import 'package:sonora/api/models/library.dart';
 import 'package:sonora/api/session_store.dart';
 
 void main() {
@@ -39,37 +40,37 @@ void main() {
         onUnauthenticated: () => calls++,
       );
 
-      await expectLater(api.me(), throwsA(_ofKind(ApiErrorKind.unauthenticated)));
+      await expectLater(
+        api.me(),
+        throwsA(_ofKind(ApiErrorKind.unauthenticated)),
+      );
       expect(await session.read(), isNull);
       expect(calls, 1);
     },
   );
 
-  test(
-    'a 401 from a stale token does not clear a newer sign-in',
-    () async {
-      var calls = 0;
-      final pending = Completer<http.Response>();
-      final client = MockClient((request) => pending.future);
-      final session = SessionStore();
-      await session.write('old-token');
-      final api = HttpSonoraApi(
-        'http://test',
-        client,
-        session,
-        onUnauthenticated: () => calls++,
-      );
+  test('a 401 from a stale token does not clear a newer sign-in', () async {
+    var calls = 0;
+    final pending = Completer<http.Response>();
+    final client = MockClient((request) => pending.future);
+    final session = SessionStore();
+    await session.write('old-token');
+    final api = HttpSonoraApi(
+      'http://test',
+      client,
+      session,
+      onUnauthenticated: () => calls++,
+    );
 
-      final request = api.me();
-      // A newer sign-in lands while the old token's request is still in flight.
-      await session.write('new-token');
-      pending.complete(http.Response('{}', 401));
-      await expectLater(request, throwsA(isA<ApiError>()));
+    final request = api.me();
+    // A newer sign-in lands while the old token's request is still in flight.
+    await session.write('new-token');
+    pending.complete(http.Response('{}', 401));
+    await expectLater(request, throwsA(isA<ApiError>()));
 
-      expect(await session.read(), 'new-token');
-      expect(calls, 0);
-    },
-  );
+    expect(await session.read(), 'new-token');
+    expect(calls, 0);
+  });
 
   test('login stores the token and returns the user it fetches', () async {
     final client = MockClient((request) async {
@@ -90,6 +91,43 @@ void main() {
     expect(user.email, 'a@b.com');
     expect(await session.read(), 'tok123');
   });
+
+  test('a library query with & and spaces reaches the server intact', () async {
+    late Uri url;
+    final client = MockClient((request) async {
+      url = request.url;
+      return http.Response(jsonEncode({'items': [], 'next_cursor': null}), 200);
+    });
+    final api = HttpSonoraApi('http://test', client, SessionStore());
+
+    await api.listLibrary(
+      filter: LibraryFilter.liked,
+      query: 'simon & garfunkel #1',
+      cursor: 40,
+    );
+
+    expect(url.path, '/api/library');
+    expect(url.queryParameters, {
+      'filter': 'liked',
+      'q': 'simon & garfunkel #1',
+      'cursor': '40',
+    });
+  });
+
+  test(
+    'a library response that does not match the model is an ApiError',
+    () async {
+      final client = MockClient(
+        (request) async => http.Response(jsonEncode({'items': 'oops'}), 200),
+      );
+      final api = HttpSonoraApi('http://test', client, SessionStore());
+
+      await expectLater(
+        api.listLibrary(filter: LibraryFilter.liked),
+        throwsA(_ofKind(ApiErrorKind.server)),
+      );
+    },
+  );
 }
 
 /// A client-side failure carries the kind and no message: the copy is localized
