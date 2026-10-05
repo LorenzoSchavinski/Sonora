@@ -95,8 +95,28 @@
   "languageLabel": "language",
   "languageSheetLead": "choose your language",
   "logoutLabel": "log out",
+  "navLibraryLabel": "library",
   "navChatLabel": "chat",
   "navSettingsLabel": "settings",
+
+  "libraryHeadline": "your library",
+  "librarySearchPlaceholder": "search your library",
+  "librarySearchClearLabel": "clear search",
+  "libraryFilterAll": "all",
+  "libraryFilterLiked": "liked",
+  "libraryFilterDisliked": "disliked",
+  "librarySectionToday": "today",
+  "librarySectionYesterday": "yesterday",
+  "librarySectionThisWeek": "this week",
+  "libraryEmpty": "nothing here yet. ask the chat for some music.",
+  "libraryNoMatches": "nothing matches that.",
+  "libraryLoadError": "Couldn't load your library.",
+  "listenOn": "listen on {source}",
+  "@listenOn": {
+    "placeholders": {
+      "source": { "type": "String" }
+    }
+  },
 
   "themeLabel": "theme",
   "themeSheetLead": "how sonora looks",
@@ -149,7 +169,10 @@
   "editSuggestionSheetLead": "rewrite it in your words, then accept",
   "saveAndAcceptLabel": "save and accept",
 
+  "rewritingProfileTitle": "rewriting your profile",
   "rewritingProfileMessage": "rewriting your profile from what you've been picking",
+  "rewritingLibraryMessage": "this takes a few seconds. likes and edits come back when it's done.",
+  "rewritingDismiss": "ok",
   "profileUpdatedEvent": "profile updated · v{version}",
   "@profileUpdatedEvent": {
     "placeholders": {

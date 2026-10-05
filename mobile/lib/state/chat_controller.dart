@@ -14,6 +14,7 @@ import 'clock_provider.dart';
 import 'login_generation_provider.dart';
 import 'preview/player.dart';
 import 'profile_controller.dart';
+import 'verdict_generation_provider.dart';
 
 /// The open conversation and the transcript on screen.
 class ChatState {
@@ -60,10 +61,19 @@ class ChatController extends Notifier<ChatState> {
   /// Pause between recommendation cards as they land.
   final Duration cardGap;
 
+  /// The library verdict counter the transcript's verdicts reflect.
+  int _syncedVerdicts = 0;
+
+  /// Chat verdict taps so far, and those whose request has not ended; a
+  /// verdict sync never patches over either.
+  int _verdictWrites = 0;
+  int _verdictsInFlight = 0;
+
   @override
   ChatState build() {
     // Per account: each sign in and out rebuilds the transcript.
     ref.watch(loginGenerationProvider);
+    _syncedVerdicts = ref.read(verdictGenerationProvider);
     final subscription = _profile.events.listen(_onProfileEvent);
     ref.onDispose(subscription.cancel);
     unawaited(_openPendingProposal());
@@ -138,7 +148,10 @@ class ChatController extends Notifier<ChatState> {
       for (final item in reply.items) {
         await Future<void>.delayed(cardGap);
         if (session != _session) return;
-        _setEntries([...state.entries, RecommendationEntry(item: item)]);
+        _setEntries([
+          ...state.entries,
+          RecommendationEntry(item: item, messageId: reply.messageId),
+        ]);
       }
       final proposal = reply.proposal;
       if (proposal != null) {
@@ -148,7 +161,7 @@ class ChatController extends Notifier<ChatState> {
           ProposalEntry(proposal: proposal, summary: proposal.summary),
         ]);
       }
-      _profile.applyRewrite(reply.rewrite);
+      _profile.applyRewrite(reply.rewrite, RewriteOrigin.chat);
     } finally {
       if (session == _session) {
         _setEntries(_withoutTyping.toList(growable: false));
@@ -235,6 +248,8 @@ class ChatController extends Notifier<ChatState> {
     // Shown at once; a failed call puts the untouched entry back.
     _replace(entry, entry.copyWith(verdict: sentiment));
     final session = _session;
+    _verdictWrites++;
+    _verdictsInFlight++;
     try {
       final rewrite = await _api.feedback(
         conversationId: state.conversationId!,
@@ -243,11 +258,57 @@ class ChatController extends Notifier<ChatState> {
         sentiment: sentiment,
       );
       if (session != _session) return;
-      _profile.applyRewrite(rewrite);
+      _profile.applyRewrite(rewrite, RewriteOrigin.chat);
     } on ApiError {
       if (session != _session) return;
       _replace(entry, entry);
+    } finally {
+      _verdictsInFlight--;
+      // A library sync skipped or discarded while this tap was in flight catches up now.
+      unawaited(syncVerdicts());
     }
+  }
+
+  /// Patches the open transcript's verdicts from the stored ones once a
+  /// library write moved them; cards, order and pending sends stay untouched.
+  Future<void> syncVerdicts() async {
+    final id = state.conversationId;
+    final counter = ref.read(verdictGenerationProvider);
+    if (id == null || counter == _syncedVerdicts || _verdictsInFlight > 0) {
+      return;
+    }
+    final generation = state.loadGeneration;
+    final session = _session;
+    final writes = _verdictWrites;
+    final ConversationTranscript transcript;
+    try {
+      transcript = await _api.getConversation(id);
+    } on ApiError {
+      return;
+    }
+    if (generation != state.loadGeneration || session != _session) return;
+    // A chat tap since the fetch started would be reverted by this older read.
+    if (writes != _verdictWrites || _verdictsInFlight > 0) return;
+    if (ref.read(verdictGenerationProvider) != counter) return;
+    final stored = {
+      for (final message in transcript.messages)
+        for (final card in message.recommendations)
+          (message.id, card.recommendation.id): ?card.verdict,
+    };
+    _setEntries([
+      for (final entry in state.entries) _withStoredVerdict(entry, stored),
+    ]);
+    _syncedVerdicts = counter;
+  }
+
+  ChatEntry _withStoredVerdict(
+    ChatEntry entry,
+    Map<(int, String), Sentiment> stored,
+  ) {
+    if (entry is! RecommendationEntry) return entry;
+    final verdict = stored[(entry.messageId, entry.item.id)];
+    if (verdict == null || verdict == entry.verdict) return entry;
+    return entry.copyWith(verdict: verdict);
   }
 
   /// Empties the transcript and claims a conversation, idempotent; a
@@ -255,7 +316,11 @@ class ChatController extends Notifier<ChatState> {
   Future<void> newConversation() async {
     if (ref.read(chatSendingProvider)) return;
     unawaited(ref.read(previewPlayerProvider).stop());
-    final pendingId = ref.read(profileProvider).value?.pendingProposal?.conversationId;
+    final pendingId = ref
+        .read(profileProvider)
+        .value
+        ?.pendingProposal
+        ?.conversationId;
     if (pendingId != null) {
       await _load(pendingId, highlightPending: true);
       return;
@@ -289,6 +354,7 @@ class ChatController extends Notifier<ChatState> {
     final generation = state.loadGeneration + 1;
     state = ChatState(conversationId: id, loadGeneration: generation);
     final session = _session;
+    final verdicts = ref.read(verdictGenerationProvider);
     final ConversationTranscript transcript;
     try {
       transcript = await _api.getConversation(id);
@@ -301,6 +367,9 @@ class ChatController extends Notifier<ChatState> {
     }
     if (generation != state.loadGeneration || session != _session) return;
     _setEntries(_entriesOf(transcript, highlightPending));
+    _syncedVerdicts = verdicts;
+    // A library write that landed during the fetch may not be in this transcript.
+    await syncVerdicts();
   }
 
   List<ChatEntry> _entriesOf(
@@ -316,7 +385,11 @@ class ChatController extends Notifier<ChatState> {
       entries.add(AssistantMessage(message.content));
       for (final card in message.recommendations) {
         entries.add(
-          RecommendationEntry(item: card.recommendation, verdict: card.verdict),
+          RecommendationEntry(
+            item: card.recommendation,
+            verdict: card.verdict,
+            messageId: message.id,
+          ),
         );
       }
       final stored = message.proposal;
@@ -334,11 +407,18 @@ class ChatController extends Notifier<ChatState> {
     return entries;
   }
 
+  /// Only rewrites the chat triggered itself show in the transcript.
   void _onProfileEvent(ProfileEvent event) {
     switch (event) {
-      case ProfileRewriteStarted():
+      case ProfileRewriteStarted(:final origin):
+        if (origin != RewriteOrigin.chat) return;
         _setEntries([...state.entries, RewriteEntry()]);
-      case ProfileRewriteDone(:final version):
+      case ProfileRewriteDone(:final origin, :final version):
+        // A newer rewrite from elsewhere can supersede the chat's own, whose done then never fires.
+        if (origin != RewriteOrigin.chat &&
+            !state.entries.any((entry) => entry is RewriteEntry)) {
+          return;
+        }
         _setEntries([
           for (final entry in state.entries)
             if (entry is! RewriteEntry) entry,

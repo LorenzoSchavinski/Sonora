@@ -14,6 +14,8 @@ import '../../../state/chat_entry.dart';
 import '../../../state/preview/controller.dart';
 import '../../../state/preview/player.dart';
 import '../../../widgets/icons/icons.dart';
+import '../../../widgets/track/track_source.dart';
+import '../../../widgets/track/verdict_button.dart';
 
 class RecommendationCard extends ConsumerWidget {
   const RecommendationCard({required this.entry, super.key});
@@ -115,20 +117,12 @@ class RecommendationCard extends ConsumerWidget {
                 mainAxisSize: MainAxisSize.min,
                 spacing: 10,
                 children: [
-                  _Verdict(
-                    glyph: SonoraGlyph.like,
-                    label: text.likeLabel,
-                    pressed: entry.verdict == Sentiment.positive,
-                    turns: -8 / 360,
-                    onTap: () => chat.setVerdict(entry, Sentiment.positive),
-                  ),
-                  _Verdict(
-                    glyph: SonoraGlyph.dislike,
-                    label: text.dislikeLabel,
-                    pressed: entry.verdict == Sentiment.negative,
-                    turns: 8 / 360,
-                    onTap: () => chat.setVerdict(entry, Sentiment.negative),
-                  ),
+                  for (final sentiment in Sentiment.values)
+                    VerdictButton(
+                      sentiment: sentiment,
+                      pressed: entry.verdict == sentiment,
+                      onTap: () => chat.setVerdict(entry, sentiment),
+                    ),
                 ],
               ),
               _play(preview, ref),
@@ -223,81 +217,7 @@ class _Badge extends StatelessWidget {
         borderRadius: BorderRadius.circular(apple ? 8 : 15),
       ),
       child: Center(
-        child: SonoraIcon(
-          switch (source) {
-            'spotify' => SonoraGlyph.spotify,
-            'itunes' => SonoraGlyph.apple,
-            'deezer' => SonoraGlyph.deezer,
-            'youtube' => SonoraGlyph.youtube,
-            _ => SonoraGlyph.note,
-          },
-          size: 18,
-          color: Colors.white,
-        ),
-      ),
-    );
-  }
-}
-
-class _Verdict extends StatelessWidget {
-  const _Verdict({
-    required this.glyph,
-    required this.label,
-    required this.pressed,
-    required this.turns,
-    required this.onTap,
-  });
-
-  final SonoraGlyph glyph;
-  final String label;
-  final bool pressed;
-
-  /// Tilt applied to the glyph once the verdict is set.
-  final double turns;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    return Semantics(
-      button: true,
-      label: label,
-      selected: pressed,
-      child: GestureDetector(
-        onTap: onTap,
-        child: SizedBox(
-          width: 44,
-          height: 44,
-          child: Center(
-            child: AnimatedContainer(
-              width: 40,
-              height: 40,
-              duration: const Duration(milliseconds: 200),
-              decoration: BoxDecoration(
-                color: pressed ? colors.moss : Colors.transparent,
-                border: Border.all(color: pressed ? colors.moss : colors.ink),
-                shape: BoxShape.circle,
-              ),
-              child: Center(
-                child: AnimatedRotation(
-                  turns: pressed ? turns : 0,
-                  duration: const Duration(milliseconds: 250),
-                  curve: SonoraCurves.spring,
-                  child: AnimatedScale(
-                    scale: pressed ? 1.1 : 1,
-                    duration: const Duration(milliseconds: 250),
-                    curve: SonoraCurves.spring,
-                    child: SonoraIcon(
-                      glyph,
-                      size: 18,
-                      color: pressed ? colors.onMoss : colors.ink,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
+        child: SonoraIcon(sourceGlyph(source), size: 18, color: Colors.white),
       ),
     );
   }

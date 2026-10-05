@@ -296,3 +296,18 @@ async def test_resubmitted_feedback_updates_a_single_row(db, profile_id):
     rows = result.scalars().all()
     assert len(rows) == 1
     assert (rows[0].sentiment, rows[0].comment) == ("negative", "second")
+
+
+async def test_resending_the_same_verdict_keeps_its_timestamp(db, profile_id):
+    """An identical resend must not move a consumed verdict into the next
+    profile rewrite window."""
+    svc = MemoryService(db)
+    _, recs = await delivered_reply(db, profile_id, [_track("Same Song", "Same Artist")])
+    first = await svc.record_feedback(profile_id, recs[0].id, "positive")
+    first.created_at = _old(months=3)
+    await db.flush()
+    cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+
+    await svc.record_feedback(profile_id, recs[0].id, "positive")
+
+    assert await svc.feedback_count_since(profile_id, cutoff) == 0
