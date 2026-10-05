@@ -356,7 +356,7 @@ async def _plan_via_fallback(
     except Exception as exc:
         # An unusable fallback answer is still a failed fallback: what broke
         # the turn remains the primary's outage.
-        logger.warning("planner fallback provider failed: %s", exc)
+        logger.warning("planner fallback provider failed: %s: %s", type(exc).__name__, exc)
         return None
     served(record, "planner", by_fallback=True)
     return decision
@@ -408,7 +408,10 @@ async def plan(
             last_failure = "provider"
             retryable = is_retryable(exc)
             saw_outage = saw_outage or retryable
-            logger.warning("planner attempt %d provider failure: %s", attempt, exc)
+            logger.warning(
+                "planner attempt %d provider failure: %s: %s",
+                attempt, type(exc).__name__, exc,
+            )
             if attempt == 1:
                 if not retryable:
                     # A refusal or a misconfigured role answers the same way

@@ -6,6 +6,7 @@ import 'models/profile.dart';
 import 'models/proposal.dart';
 import 'models/recommendation.dart';
 import 'models/rewrite.dart';
+import 'models/turn_stage.dart';
 
 class EditResult {
   const EditResult({required this.profile, required this.rewrite});
@@ -80,4 +81,7 @@ abstract class SonoraApi {
   Future<ConversationTranscript> getConversation(int id);
 
   Future<ChatReply> recommend(String message, int conversationId, {int? limit});
+
+  /// Null when no turn is running in the chat, or it has not reached a public step.
+  Future<TurnStage?> turnProgress(int conversationId);
 }

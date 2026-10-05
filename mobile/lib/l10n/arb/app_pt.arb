@@ -135,6 +135,11 @@
 
   "emptyStatePrompt": "o que combina com hoje?",
 
+  "turnStageWorking": "trabalhando no seu pedido",
+  "turnStageUnderstanding": "entendendo seu pedido",
+  "turnStageSearching": "procurando faixas",
+  "turnStageWriting": "escrevendo a resposta",
+
   "genericErrorMessage": "algo deu errado.",
   "errorOffline": "sem conexão. confira sua rede.",
   "transcriptLoadError": "Não foi possível recuperar esta conversa."

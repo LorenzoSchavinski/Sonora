@@ -16,9 +16,9 @@ import '../../state/profile_controller.dart';
 import '../../widgets/brand/wordmark.dart';
 import '../../widgets/layout/screen_header.dart';
 import '../../widgets/motion/rise_in.dart';
+import '../../widgets/progress/progress_steps.dart';
 import 'widgets/floating_record.dart';
 import 'widgets/generating_failure.dart';
-import 'widgets/generating_steps.dart';
 
 class GeneratingScreen extends ConsumerStatefulWidget {
   const GeneratingScreen({super.key});
@@ -69,7 +69,7 @@ class _GeneratingScreenState extends ConsumerState<GeneratingScreen> {
   Future<void> _finish() async {
     final last = _stepOf(GenerationStage.saving);
     setState(() => _finalStep = last);
-    await Future<void>.delayed(GeneratingSteps.pulse);
+    await Future<void>.delayed(ProgressSteps.pulse);
     if (!mounted) return;
     setState(() => _finalStep = last + 1);
     await Future<void>.delayed(const Duration(seconds: 3));
@@ -132,7 +132,7 @@ class _GeneratingScreenState extends ConsumerState<GeneratingScreen> {
                       child: Center(
                         child: SizedBox(
                           width: 240,
-                          child: GeneratingSteps(
+                          child: ProgressSteps(
                             labels: _stepLabels(
                               text,
                               progress?.source ?? _source,

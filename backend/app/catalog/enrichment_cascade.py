@@ -63,7 +63,10 @@ async def enrich_track(track: dict[str, Any]) -> tuple[dict[str, Any], dict[str,
                 result = await lookup(title, artist)
         except Exception as exc:
             stats[source] = "error"
-            logger.warning("%s lookup failed for %r by %r: %s", source, title, artist, exc)
+            logger.warning(
+                "%s lookup failed for %r by %r: %s: %s",
+                source, title, artist, type(exc).__name__, exc,
+            )
             logger.debug(
                 "enrichment %s error for %r by %r: genres=%d tags=%d",
                 source,
