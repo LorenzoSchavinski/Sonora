@@ -209,8 +209,8 @@ async def _get_pool() -> asyncpg.Pool | None:
         except Exception as exc:
             _init_failed_at = time.monotonic()
             logger.warning(
-                "MusicBrainz pool init failed, disabling MB lookup for %ds: %s",
-                int(_POOL_INIT_RETRY_COOLDOWN_S), exc,
+                "MusicBrainz pool init failed, disabling MB lookup for %ds: %s: %s",
+                int(_POOL_INIT_RETRY_COOLDOWN_S), type(exc).__name__, exc,
             )
             return None
 
@@ -221,7 +221,7 @@ async def _try(pool: asyncpg.Pool, query: str, *params: Any) -> asyncpg.Record |
         async with pool.acquire() as conn:
             return await conn.fetchrow(query, *params)
     except Exception as exc:
-        logger.warning("MB query failed: %s", exc)
+        logger.warning("MB query failed: %s: %s", type(exc).__name__, exc)
         return None
 
 
@@ -231,7 +231,7 @@ async def _try_all(pool: asyncpg.Pool, query: str, *params: Any) -> list[asyncpg
         async with pool.acquire() as conn:
             return await conn.fetch(query, *params)
     except Exception as exc:
-        logger.debug("MB query failed: %s", exc)
+        logger.debug("MB query failed: %s: %s", type(exc).__name__, exc)
         return []
 
 
@@ -256,7 +256,7 @@ async def _fetch_row(pool: asyncpg.Pool, query: str, *params: Any) -> asyncpg.Re
         async with pool.acquire() as conn:
             return await conn.fetchrow(query, *params)
     except Exception as exc:
-        raise MusicBrainzUnavailable(f"musicbrainz query failed: {exc}") from exc
+        raise MusicBrainzUnavailable(f"musicbrainz query failed: {type(exc).__name__}: {exc}") from exc
 
 
 async def _fetch_rows(pool: asyncpg.Pool, query: str, *params: Any) -> list[asyncpg.Record]:
@@ -264,7 +264,7 @@ async def _fetch_rows(pool: asyncpg.Pool, query: str, *params: Any) -> list[asyn
         async with pool.acquire() as conn:
             return await conn.fetch(query, *params)
     except Exception as exc:
-        raise MusicBrainzUnavailable(f"musicbrainz query failed: {exc}") from exc
+        raise MusicBrainzUnavailable(f"musicbrainz query failed: {type(exc).__name__}: {exc}") from exc
 
 
 def _row_to_dict(row: asyncpg.Record) -> dict[str, Any]:

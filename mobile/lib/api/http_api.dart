@@ -12,6 +12,7 @@ import 'models/profile.dart';
 import 'models/proposal.dart';
 import 'models/recommendation.dart';
 import 'models/rewrite.dart';
+import 'models/turn_stage.dart';
 import 'session_store.dart';
 import 'sonora_api.dart';
 
@@ -196,6 +197,14 @@ class HttpSonoraApi implements SonoraApi {
       'conversation_id': conversationId,
       'limit': ?limit,
     }),
+  );
+
+  @override
+  Future<TurnStage?> turnProgress(int conversationId) async => turnStageFromJson(
+    await _send(
+      'GET',
+      '/api/recommendations/progress?conversation_id=$conversationId',
+    ),
   );
 
   Future<Map<String, dynamic>> _send(

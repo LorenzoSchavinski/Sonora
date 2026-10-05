@@ -1,15 +1,16 @@
 import 'package:flutter/material.dart';
 
-import '../../../app/theme/tokens.dart';
-import '../../../app/theme/typography.dart';
-import '../../../widgets/icons/icons.dart';
+import '../../app/theme/tokens.dart';
+import '../../app/theme/typography.dart';
+import '../icons/icons.dart';
 
-/// The three sketching steps: everything before [active] is done, [active] pulses.
-class GeneratingSteps extends StatelessWidget {
-  const GeneratingSteps({
+/// Ordered steps: everything before [active] is done, [active] pulses.
+class ProgressSteps extends StatelessWidget {
+  const ProgressSteps({
     required this.labels,
     required this.active,
     this.caption,
+    this.compact = false,
     super.key,
   });
 
@@ -22,26 +23,37 @@ class GeneratingSteps extends StatelessWidget {
   /// Sits under the active step, for a stage that can count its work.
   final String? caption;
 
+  /// Smaller text and marks, for an inline panel.
+  final bool compact;
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final markSize = compact ? 14.0 : 18.0;
+    final markGap = compact ? 10.0 : SonoraSpacing.s12;
+    final labelStyle = compact
+        ? SonoraText.explanation
+        : SonoraText.body.copyWith(fontSize: 16);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: 14,
+      spacing: compact ? 6 : 14,
       children: [
         for (var i = 0; i < labels.length; i++)
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
-                spacing: SonoraSpacing.s12,
+                spacing: markGap,
                 children: [
-                  _StepMark(done: i < active, active: i == active),
+                  _StepMark(
+                    done: i < active,
+                    active: i == active,
+                    size: markSize,
+                  ),
                   Expanded(
                     child: Text(
                       labels[i],
-                      style: SonoraText.body.copyWith(
-                        fontSize: 16,
+                      style: labelStyle.copyWith(
                         color: i == active
                             ? colors.ink
                             : i < active
@@ -54,7 +66,7 @@ class GeneratingSteps extends StatelessWidget {
               ),
               if (i == active && caption != null)
                 Padding(
-                  padding: const EdgeInsets.only(left: 30, top: 4),
+                  padding: EdgeInsets.only(left: markSize + markGap, top: 4),
                   child: Text(
                     caption!,
                     style: SonoraText.tiny.copyWith(color: colors.text3),
@@ -68,10 +80,15 @@ class GeneratingSteps extends StatelessWidget {
 }
 
 class _StepMark extends StatefulWidget {
-  const _StepMark({required this.done, required this.active});
+  const _StepMark({
+    required this.done,
+    required this.active,
+    required this.size,
+  });
 
   final bool done;
   final bool active;
+  final double size;
 
   @override
   State<_StepMark> createState() => _StepMarkState();
@@ -81,7 +98,7 @@ class _StepMarkState extends State<_StepMark>
     with SingleTickerProviderStateMixin {
   late final AnimationController _pulse = AnimationController(
     vsync: this,
-    duration: GeneratingSteps.pulse,
+    duration: ProgressSteps.pulse,
   );
 
   @override
@@ -120,8 +137,8 @@ class _StepMarkState extends State<_StepMark>
         builder: (context, _) {
           final t = Curves.easeInOut.transform(_pulse.value);
           return Container(
-            width: 18,
-            height: 18,
+            width: widget.size,
+            height: widget.size,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               color: widget.done ? colors.moss : null,
@@ -143,7 +160,7 @@ class _StepMarkState extends State<_StepMark>
                 ? Center(
                     child: SonoraIcon(
                       SonoraGlyph.check,
-                      size: 10,
+                      size: widget.size * 5 / 9,
                       color: colors.onMoss,
                     ),
                   )

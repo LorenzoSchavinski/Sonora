@@ -37,7 +37,7 @@ async def _lastfm_tags(names: list[str], degraded: list[str]) -> list[str]:
         try:
             return list(await artist_top_tags(name))
         except Exception as exc:  # contract says [] on failure; degrade if it leaks
-            logger.warning("lastfm artist_top_tags failed for %r: %s", name, exc)
+            logger.warning("lastfm artist_top_tags failed for %r: %s: %s", name, type(exc).__name__, exc)
             degraded.append("lastfm_unavailable")
             return []
 
@@ -69,7 +69,7 @@ async def resolve_one_artist(
     try:
         row = await resolve_artist(name)
     except Exception as exc:  # MusicBrainzUnavailable, or any surprise: no answer either way
-        logger.warning("mb resolve_artist failed for %r: %s", name, exc)
+        logger.warning("mb resolve_artist failed for %r: %s: %s", name, type(exc).__name__, exc)
         degraded.append("mb_unavailable")
         lookup_failed = True
         row = None
@@ -142,7 +142,7 @@ async def resolve_one_song(entry: dict, degraded: list[str]) -> ResolvedSong:
     try:
         row = await resolve_recording(title, query_artist)
     except Exception as exc:  # see resolve_one_artist: MusicBrainzUnavailable or a surprise
-        logger.warning("mb resolve_recording failed for %r: %s", title, exc)
+        logger.warning("mb resolve_recording failed for %r: %s: %s", title, type(exc).__name__, exc)
         degraded.append("mb_unavailable")
         lookup_failed = True
         row = None
@@ -218,7 +218,7 @@ async def _discogs_attempt(name: str) -> dict | None:
     try:
         return await artist_info(name)
     except Exception as exc:  # contract says None on failure; fall back instead
-        logger.warning("discogs artist_info failed for %r: %s", name, exc)
+        logger.warning("discogs artist_info failed for %r: %s: %s", name, type(exc).__name__, exc)
         return None
 
 
@@ -226,7 +226,7 @@ async def _lastfm_attempt(name: str) -> str | None:
     try:
         return await artist_bio(name)
     except Exception as exc:  # contract says None on failure; fall back instead
-        logger.warning("lastfm artist_bio failed for %r: %s", name, exc)
+        logger.warning("lastfm artist_bio failed for %r: %s: %s", name, type(exc).__name__, exc)
         return None
 
 

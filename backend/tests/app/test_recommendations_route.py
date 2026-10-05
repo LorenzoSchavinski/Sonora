@@ -1,6 +1,6 @@
 """The recommend route's exception boundary, the chat it writes its turn into,
-the profile-proposal turn, and the chat verdicts that ride along any planned
-action.
+the profile-proposal turn, the progress poll, and the chat verdicts that ride
+along any planned action.
 """
 import asyncio
 import json
@@ -387,6 +387,29 @@ async def test_a_crashed_turn_keeps_the_question_in_the_transcript(db, monkeypat
     assert raised.status_code == 500
     assert await _transcript(db, conversation) == [("user", "more like that")]
     assert conversation.title == "more like that"
+
+
+async def test_progress_reads_the_running_step_and_no_turn_leaves_one(db, monkeypatch):
+    """A poll mid-planner sees its public step; a finished turn clears it."""
+    conversation = await _chat_in(db, "progress-turn")
+    planning, release = asyncio.Event(), asyncio.Event()
+
+    async def paused_plan(*_args, **_kwargs):
+        planning.set()
+        await release.wait()
+        return PlanDecision(action="chitchat")
+
+    def poll():
+        return recommendations.progress(conversation.id, profile_id=conversation.profile_id)
+
+    monkeypatch.setattr(recommendations.planner, "plan", paused_plan)
+    _says(monkeypatch, "hey")
+    turn = asyncio.create_task(_chat(db, conversation, "hello"))
+    await asyncio.wait_for(planning.wait(), timeout=0.5)
+    assert await poll() == {"stage": "understanding"}
+    release.set()
+    await turn
+    assert await poll() == {"stage": None}
 
 
 async def _stored_profile(session_factory, user_id: str) -> UserProfile:
