@@ -206,7 +206,7 @@ async def _propose_via_fallback(
             response_format=_PROPOSAL_RESPONSE_FORMAT,
         )
     except Exception as exc:
-        logger.warning("[proposer] fallback provider failed: %s", exc)
+        logger.warning("[proposer] fallback provider failed: %s: %s", type(exc).__name__, exc)
         return None
     raw_tracks = _parse_tracks(response.content)
     if raw_tracks is None:
@@ -271,7 +271,8 @@ async def _request_batch(
             retryable = is_retryable(exc)
             saw_outage = saw_outage or retryable
             logger.warning(
-                "proposer attempt %d provider failure: %s", attempt, exc
+                "proposer attempt %d provider failure: %s: %s",
+                attempt, type(exc).__name__, exc,
             )
             last_failure = "provider"
             if attempt == 1:

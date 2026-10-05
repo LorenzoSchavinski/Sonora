@@ -234,6 +234,10 @@ class RequestRecord:
     schema_version: int = TELEMETRY_SCHEMA_VERSION
     started: float | None = None
     clock: Callable[[], float] = field(default=monotonic, repr=False, compare=False)
+    # Told each stage's name on entry, so a live view can follow the turn.
+    on_stage: Callable[[str], None] | None = field(
+        default=None, repr=False, compare=False
+    )
     # How the turn ended, set by `failed` for everything but a clean one.
     # Anything but "ok" carries partial timings; aggregators must drop the row.
     outcome: str = "ok"
@@ -313,6 +317,8 @@ class RequestRecord:
     def stage(self, name: str) -> Iterator[None]:
         """Record `name`'s elapsed seconds; timing only, never cancels.
         Accumulates, since a stage can run twice in one turn."""
+        if self.on_stage is not None:
+            self.on_stage(name)
         start = self.clock()
         try:
             yield

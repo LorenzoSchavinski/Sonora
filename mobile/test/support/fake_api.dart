@@ -9,6 +9,7 @@ import 'package:sonora/api/models/profile.dart';
 import 'package:sonora/api/models/proposal.dart';
 import 'package:sonora/api/models/recommendation.dart';
 import 'package:sonora/api/models/rewrite.dart';
+import 'package:sonora/api/models/turn_stage.dart';
 import 'package:sonora/api/sonora_api.dart';
 
 /// A seeded profile, shared by tests that need one already on the api.
@@ -114,6 +115,9 @@ class FakeApi implements SonoraApi {
   bool failFeedback = false;
   int feedbackCalls = 0;
 
+  /// What [turnProgress] answers with.
+  TurnStage? turnStage;
+
   @override
   Future<AuthUser> register(String email, String password) async {
     final error = authError;
@@ -155,6 +159,9 @@ class FakeApi implements SonoraApi {
     if (pending != null) return pending.future;
     return reply;
   }
+
+  @override
+  Future<TurnStage?> turnProgress(int conversationId) async => turnStage;
 
   @override
   Future<ConversationSummary> createConversation() async {

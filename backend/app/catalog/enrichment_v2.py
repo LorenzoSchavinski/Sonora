@@ -661,7 +661,9 @@ def _finish_refresh(key: tuple[str, str], task: asyncio.Task) -> None:
     _refresh_tasks.discard(task)
     _refreshing.discard(key)
     if not task.cancelled() and (exc := task.exception()) is not None:
-        logger.warning("enrichment refresh failed for %s: %s", key, exc)
+        logger.warning(
+            "enrichment refresh failed for %s: %s: %s", key, type(exc).__name__, exc
+        )
 
 
 def _spawn_refresh(key: tuple[str, str], artist: str, title: str) -> None:

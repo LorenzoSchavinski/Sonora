@@ -87,7 +87,7 @@ async def generate_profile(
                 messages, temperature=_PROFILE_TEMPERATURE, max_tokens=_PROFILE_MAX_TOKENS
             )
     except Exception as exc:
-        logger.warning("profile fallback provider failed: %s", exc)
+        logger.warning("profile fallback provider failed: %s: %s", type(exc).__name__, exc)
     raise GenerationError("profile_llm_failed", _PROFILE_LLM_FAILED) from primary_failure
 
 

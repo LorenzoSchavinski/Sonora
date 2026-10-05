@@ -214,7 +214,10 @@ async def _fallback_discography(name: str, degraded: list[str]) -> _Discography:
             )
             continue
         except Exception as exc:
-            logger.warning("%s discography listing unavailable for %r: %s", source, name, exc)
+            logger.warning(
+                "%s discography listing unavailable for %r: %s: %s",
+                source, name, type(exc).__name__, exc,
+            )
             degraded.append(f"{source}_unavailable")
             unavailable = True
             continue

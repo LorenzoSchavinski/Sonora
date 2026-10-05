@@ -450,11 +450,15 @@ async def _search_proposal(
             )
             continue
         if isinstance(provider_results, BaseException):
+            # Cancellation and shutdown are not provider outcomes to count.
+            if not isinstance(provider_results, Exception):
+                raise provider_results
             failed_responses += 1
             logger.warning(
-                "catalog provider %s failed for %r: %s",
+                "catalog provider %s failed for %r: %s: %s",
                 provider_name,
                 query,
+                type(provider_results).__name__,
                 provider_results,
             )
             continue

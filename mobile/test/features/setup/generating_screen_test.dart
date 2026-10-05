@@ -2,9 +2,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sonora/api/models/generation_job.dart';
 import 'package:sonora/features/setup/generating_screen.dart';
-import 'package:sonora/features/setup/widgets/generating_steps.dart';
 import 'package:sonora/state/api_provider.dart';
 import 'package:sonora/state/generate_request_provider.dart';
+import 'package:sonora/widgets/progress/progress_steps.dart';
 
 import '../../support/fake_api.dart';
 import '../../support/fonts.dart';
@@ -47,7 +47,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     await tester.pump(_poll);
 
-    expect(find.byType(GeneratingSteps), findsNothing);
+    expect(find.byType(ProgressSteps), findsNothing);
     expect(
       find.text('that playlist has fewer than 3 tracks.'),
       findsOneWidget,
