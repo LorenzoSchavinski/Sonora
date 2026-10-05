@@ -177,7 +177,7 @@ async def _call_fallback(
             response_format=spec.response_format,
         )
     except Exception as exc:
-        logger.warning("responder fallback provider failed: %s", exc)
+        logger.warning("responder fallback provider failed: %s: %s", type(exc).__name__, exc)
         return None
     payload = spec.parse(response.content)
     if payload is None:
@@ -212,7 +212,10 @@ async def _call(
             retryable = is_retryable(exc)
             last_failure = "provider_error"
             saw_outage = saw_outage or retryable
-            logger.warning("responder attempt %d provider failure: %s", attempt, exc)
+            logger.warning(
+                "responder attempt %d provider failure: %s: %s",
+                attempt, type(exc).__name__, exc,
+            )
             # An outage, unlike a refusal, is worth another attempt or another
             # provider.
             if attempt == 1 and retryable:

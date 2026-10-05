@@ -13,7 +13,7 @@ import 'proposal_card.dart';
 import 'recommendation_card.dart';
 import 'rewrite_card.dart';
 import 'time_stamp.dart';
-import 'typing_dots.dart';
+import 'turn_progress.dart';
 
 /// One transcript slot; entries are immutable value objects, so an untouched
 /// tile rebuilds cheaply when the list around it changes.
@@ -44,7 +44,7 @@ class ChatEntryTile extends ConsumerWidget {
           text: text,
           fromUser: false,
         ),
-        TypingIndicator() => const TypingDots(),
+        TypingIndicator() => const TurnProgress(),
         final RecommendationEntry card => RecommendationCard(entry: card),
         final ProposalEntry proposal => ProposalCard(entry: proposal),
         RewriteEntry() => const RewriteCard(),

@@ -75,7 +75,7 @@ async def _get_json(
         response = await _get_client().get(f"{API_BASE}{path}", params=params)
         response.raise_for_status()
     except Exception as exc:
-        logger.warning("Deezer API request failed for %s: %s", path, exc)
+        logger.warning("Deezer API request failed for %s: %s: %s", path, type(exc).__name__, exc)
         raise DeezerTransportError(f"deezer {path} did not answer") from exc
     try:
         data = response.json()

@@ -23,6 +23,7 @@ from app.services import (
     profile_service,
     recommendation_service,
     responder,
+    turn_progress,
 )
 from app.services.constraints import ConflictOverride, build_constraints
 from app.services.constraints.pending_conflict import confirms, take
@@ -287,6 +288,9 @@ async def recommend(
             detail={"pending_proposal": await pending_fields(pending, profile)},
         )
 
+    record.on_stage = lambda name: turn_progress.advance(
+        profile_id, payload.conversation_id, name
+    )
     try:
         # Emitted in the `finally`, not at any single exit: every planner action
         # owes exactly one row.
@@ -302,6 +306,7 @@ async def recommend(
                 await _save_failed_user_message(message, conversation, db, record)
             raise
         finally:
+            turn_progress.end(profile_id, payload.conversation_id)
             # Per-request LLM tallies live in request-scoped ContextVars; folded
             # here, where every exit passes once. Absolute counts cannot double.
             _fold_request_counters(record)
@@ -330,6 +335,15 @@ async def recommend(
     except Exception as exc:
         logger.exception("recommendation generation failed")
         raise HTTPException(status_code=500, detail=_INTERNAL_FAILURE) from exc
+
+
+@router.get("/progress")
+async def progress(
+    conversation_id: int,
+    profile_id: int = Depends(get_profile_id),
+) -> dict:
+    """The public step of the chat's running turn; null when none is running."""
+    return {"stage": turn_progress.current(profile_id, conversation_id)}
 
 
 def _confirmed_avoid(
