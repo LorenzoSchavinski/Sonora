@@ -712,7 +712,8 @@ async def test_concurrent_profile_updates_do_not_lose_version(db):
 async def test_full_rewrite_proposes_the_new_profile_against_the_read_version(
     db, monkeypatch
 ):
-    """The rewrite returns a canonicalized proposal and writes nothing yet."""
+    """The rewrite returns a canonicalized proposal and writes nothing yet; the
+    old brief stays out of its input so the new one is written fresh."""
     llm = ScriptedLLM(
         [
             {
@@ -727,7 +728,7 @@ async def test_full_rewrite_proposes_the_new_profile_against_the_read_version(
         UserProfile(
             user_id=SESSION,
             profile_text="likes rock",
-            taste_features='{"genres": ["rock"]}',
+            taste_features='{"genres": ["rock"], "recommendation_brief": "loud rock"}',
             profile_version=3,
         )
     )
@@ -738,6 +739,9 @@ async def test_full_rewrite_proposes_the_new_profile_against_the_read_version(
         db, profile_id, ["stop recommending pagode"], [], []
     )
 
+    user = llm.prompts[0][1].content
+    current = user.split("<current_features>\n", 1)[1].split("\n</current_features>", 1)[0]
+    assert json.loads(current) == {"genres": ["rock"]}
     assert proposal.expected_version == 3
     assert dict(proposal.values) == {
         "profile_text": "now leans jazz",

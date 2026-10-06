@@ -505,6 +505,39 @@ async def test_responder_prompt_content(case, db, catalog, memory):
     _assert_content(case, text, RESPONDER_INVARIANTS)
 
 
+async def test_responder_profile_carries_confirmed_changes_under_novelty(
+    db, catalog, memory
+):
+    """The reply writer reads the lagging brief on every turn, so the accepted
+    "+ / -" lines ride inside its profile block even where the proposer drops them."""
+    profile = UserProfile(user_id=SESSION, taste_features=PROFILE_FEATURES)
+    db.add(profile)
+    await db.flush()
+    db.add(
+        ProfileProposal(
+            profile_id=profile.id, kind="chat", status="accepted", values="{}",
+            expected_version=1, summary="+ jazz\n- rock",
+            diff=json.dumps({"added": ["jazz"], "removed": ["rock"]}),
+            resolved_at=datetime.now(timezone.utc),
+        )
+    )
+    await db.flush()
+    decision = PlanDecision(flags=PlanFlags(wants_novelty=True))
+    constraints = await build_constraints(decision, profile.id, memory, conversation_id=CHAT)
+
+    text = build_responder_prompt(
+        USER_MESSAGE, decision.flags, constraints.grounding, _candidates(), K_DELIVER,
+        novelty=constraints.novelty_framing, profile=constraints.responder,
+    )[1].content
+    assert "newer than the profile they summarize; where they conflict, these win" in text
+    assert (
+        text.index("LISTENER PROFILE")
+        < text.index("In brief: 90s dream pop.")
+        < text.index("  + jazz\n  - rock")
+        < text.index("Never present a pick as matching it.")
+    )
+
+
 # -- profile prompts: profile_text and display_text English, whatever the user's language
 
 LANGUAGE_NAMES = [

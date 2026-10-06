@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+from app.llm.prompts.recent_changes import recent_changes_lines
 from app.services.constraints.builder import song_block_keys
 from app.services.constraints.model import (
     ConstraintSet,
@@ -237,11 +238,7 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
                 f" — a reference point, not a target{steer}"
             )
         if directives.recent_feedback:
-            lines.append(
-                "  Recent confirmed changes (+ added line, - removed line), newer than the "
-                "profile they summarize; where they conflict, these win:"
-            )
-            lines.extend(f"    {line}" for line in directives.recent_feedback)
+            lines.extend(recent_changes_lines(directives.recent_feedback, "  "))
         if seeded:
             lines.append(
                 "  The seeds above lead: propose tracks in their stylistic space. This "

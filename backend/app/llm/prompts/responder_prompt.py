@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from app.catalog.search.candidate import CandidateTrack
 from app.llm.base import LLMMessage
 from app.llm.prompts.language import language_name
+from app.llm.prompts.recent_changes import recent_changes_lines
 from app.services.constraints.model import (
     GroundingContext,
     ResolvedArtist,
@@ -250,6 +251,7 @@ def _profile_block(profile: ResponderDirectives | None, novelty: bool) -> str | 
         profile.profile_brief
         or profile.profile_genres
         or profile.profile_core_artists
+        or profile.recent_feedback
     ):
         return None
     if novelty:
@@ -276,6 +278,8 @@ def _profile_block(profile: ResponderDirectives | None, novelty: bool) -> str | 
         lines.append(f"Genres they listen to: {', '.join(profile.profile_genres)}.")
     if profile.profile_core_artists:
         lines.append(f"Artists they listen to: {', '.join(profile.profile_core_artists)}.")
+    if profile.recent_feedback:
+        lines.extend(recent_changes_lines(profile.recent_feedback))
     lines.append(rule)
     return "\n".join(lines)
 
