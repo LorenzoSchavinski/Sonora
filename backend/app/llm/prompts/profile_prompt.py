@@ -2,6 +2,8 @@ from app.llm.base import LLMMessage
 from app.llm.prompts.taste_vocab import GENRES_CSV, INSTRUMENTS_CSV
 from app.services.proposal_history import MAX_ACCEPTED_CHANGES
 
+_RECOMMENDATION_BRIEF = "<2-3 plain English sentences, no artist names: the center of this taste and what ties it together in concrete sound (energy, mood, tempo, production, vocals, era); which side styles matter and how much against that center; a dominant sung language or regional scene when the profile clearly shows one, as a share ('mostly Japanese-language rock'), never a requirement. only what the profile supports. never avoids or dislikes (those live only in avoid), counts, markdown or citation marks>"
+
 # The profile is English end to end; the summary shown to a pt-BR user is a
 # stored translation, never the LLM's own Portuguese.
 _GENERATION_SYSTEM_PROMPT = f"""Generate a music profile based on the user's description.
@@ -49,7 +51,7 @@ Output schema (JSON only, no markdown fences):
   "profile_text": "detailed profile in third person, English, running text, no length limit",
   "display_text": "summary of profile_text, English, \\n-separated, max 20 lines",
   "taste_features": {{
-    "recommendation_brief": "<2-3 dense sentences: dominant sonic identity in concrete terms (genres, production, energy, mood); strongest artist anchors as reference. no nationality labels unless user-stated. never states avoids or dislikes: those live only in avoid>",
+    "recommendation_brief": "{_RECOMMENDATION_BRIEF}",
   "genres": [<5-12 vocab terms when evidence supports the minimum, otherwise empty>],
     "instruments": [<0-10 vocab terms>],
     "artists_core": ["<artists with 3+ tracks in playlist OR user-named central artists; preserve original capitalization>"],
@@ -113,7 +115,7 @@ Output schema (JSON only, no markdown fences):
   "profile_text": "...",
   "display_text": "...",
   "taste_features": {{
-    "recommendation_brief": "<2-3 dense sentences: dominant sonic identity in concrete terms (genres, production, energy, mood); strongest artist anchors as reference. no nationality labels unless user-stated. never states avoids or dislikes: those live only in avoid>",
+    "recommendation_brief": "{_RECOMMENDATION_BRIEF}",
      "genres": [<5-12 vocab terms when evidence supports the minimum, otherwise empty>],
     "instruments": [<0-10 vocab terms>],
     "artists_core": ["<artists with 3+ tracks in playlist OR user-named central artists; preserve original capitalization>"],
@@ -216,7 +218,7 @@ SCHEMA — every field is required; use "" or [] when there is nothing to say:
   "profile_text": "the full new profile in third person, English, running text, no length limit",  // ONE STRING, never a dict, list, or nested JSON
   "display_text": "summary of profile_text, English, \\n-separated, max 20 lines",  // ONE STRING, never an array
   "taste_features": {{
-    "recommendation_brief": "<2-3 dense sentences: dominant sonic identity in concrete terms (genres, production, energy, mood); strongest artist anchors as reference. never states avoids or dislikes: those live only in avoid>",
+    "recommendation_brief": "{_RECOMMENDATION_BRIEF}",
     "genres": [<0-20 terms from the GENRES vocabulary below>],
     "instruments": [<0-20 terms from the INSTRUMENTS vocabulary below>],
     "artists_core": ["<artists central to this listener; preserve original capitalization>"],

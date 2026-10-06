@@ -218,6 +218,8 @@ class ResponderDirectives:
     profile_genres: list[str] = field(default_factory=list)
     profile_core_artists: list[str] = field(default_factory=list)
     profile_avoid: list[str] = field(default_factory=list)
+    # The proposer's recent_feedback, kept on novelty and focus turns too.
+    recent_feedback: list[str] = field(default_factory=list)
 
 
 @dataclass

@@ -661,9 +661,12 @@ async def rewrite_profile(
         db, profile_id, await rewrite_anchor(db, profile_id), kinds=("edit",)
     )
 
+    current_features = canonical_taste_features(stored_features(taste_features))
+    # The new brief is written fresh from the profile; the old one would only anchor it.
+    current_features.pop("recommendation_brief", None)
     messages = build_profile_rewrite_prompt(
         profile_text,
-        canonical_taste_features(stored_features(taste_features)),
+        current_features,
         accepted_changes,
         liked,
         disliked,

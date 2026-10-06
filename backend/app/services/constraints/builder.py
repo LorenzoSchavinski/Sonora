@@ -438,16 +438,13 @@ async def build_constraints(
         s.resolved for s in [*seed_artists, *seed_songs]
     )
 
+    has_taste = not empty_profile or bool(profile_instruments) or bool(profile_brief)
     # Taste is a secondary steer on every turn; novelty inverts it into departure lists.
-    profile_background = (
-        (not empty_profile or bool(profile_instruments) or bool(profile_brief))
-        and not novelty
-        and focus is None
-    )
+    profile_background = has_taste and not novelty and focus is None
     # The hard avoid line already states held avoids, so feedback skips their list moves.
     recent_feedback = (
         await recent_chat_feedback(memory.db, profile_id, stored_avoid)
-        if profile_background
+        if has_taste
         else []
     )
     proposer = ProposerDirectives(
@@ -466,7 +463,7 @@ async def build_constraints(
             _uniq(profile_core_artists) if profile_background else []
         ),
         profile_instruments=_uniq(profile_instruments) if profile_background else [],
-        recent_feedback=recent_feedback,
+        recent_feedback=recent_feedback if profile_background else [],
     )
 
     # The reply writer gets the taste whenever there is one, unlike the proposer's
@@ -476,6 +473,7 @@ async def build_constraints(
         profile_genres=_uniq(profile_genres),
         profile_core_artists=_uniq(profile_core_artists),
         profile_avoid=profile_avoid,
+        recent_feedback=recent_feedback,
     )
 
     return ConstraintSet(
