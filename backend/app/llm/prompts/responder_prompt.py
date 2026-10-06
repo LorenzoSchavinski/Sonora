@@ -251,7 +251,7 @@ def _profile_block(profile: ResponderDirectives | None, novelty: bool) -> str | 
         profile.profile_brief
         or profile.profile_genres
         or profile.profile_core_artists
-        or profile.recent_feedback
+        or profile.recent_changes
     ):
         return None
     if novelty:
@@ -278,8 +278,8 @@ def _profile_block(profile: ResponderDirectives | None, novelty: bool) -> str | 
         lines.append(f"Genres they listen to: {', '.join(profile.profile_genres)}.")
     if profile.profile_core_artists:
         lines.append(f"Artists they listen to: {', '.join(profile.profile_core_artists)}.")
-    if profile.recent_feedback:
-        lines.extend(recent_changes_lines(profile.recent_feedback))
+    if profile.recent_changes:
+        lines.extend(recent_changes_lines(profile.recent_changes))
     lines.append(rule)
     return "\n".join(lines)
 
@@ -289,8 +289,9 @@ def _avoid_line(profile: ResponderDirectives | None) -> str | None:
     if profile is None or not profile.profile_avoid:
         return None
     return (
-        "Standing restriction on every request: the listener avoids "
-        f"{', '.join(profile.profile_avoid)}."
+        f"Standing restriction: the listener avoids {', '.join(profile.profile_avoid)}. "
+        "It is already enforced on the candidates; never mention it and never steer "
+        "the reply toward it."
     )
 
 

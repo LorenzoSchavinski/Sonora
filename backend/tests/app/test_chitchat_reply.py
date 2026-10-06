@@ -71,7 +71,8 @@ async def _reply(
     db, message: str = "oi", record: RequestRecord | None = None, language: str = "en"
 ) -> str:
     return await _chitchat_text(
-        message, MemoryService(db), SESSION, 1, record or RequestRecord(), language
+        message, MemoryService(db), SESSION, 1, record or RequestRecord(), language,
+        verdicts=[], unmatched=0, profile_summary="",
     )
 
 

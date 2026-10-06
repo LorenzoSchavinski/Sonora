@@ -88,6 +88,8 @@ class PlanDecision:
     flags: PlanFlags = field(default_factory=PlanFlags)
     # Reactions to earlier recommendations; a side channel that never moves the action.
     track_feedback: tuple[TrackFeedback, ...] = ()
+    # The user agreed to the prompt's <pending_question>; meaningless without one.
+    confirms_pending: bool = False
     # Set when a deterministic fallback replaced the LLM's answer:
     # "invalid_output" (unusable JSON after retry) | "provider_error" (outage).
     fallback_reason: str | None = None
@@ -182,8 +184,7 @@ def _track_feedback(raw) -> tuple[TrackFeedback, ...]:
 
 
 def parse_plan(raw: str) -> PlanDecision:
-    """Parse the planner's raw text into a PlanDecision. JSON wrappers are tolerated
-    and off-schema raises for the retry path; only track_feedback degrades to empty."""
+    """Malformed planner output raises ValueError; absent confirmation defaults to false."""
     try:
         data = json.loads(extract_json_object(raw))
     except (json.JSONDecodeError, TypeError) as exc:
@@ -197,9 +198,9 @@ def parse_plan(raw: str) -> PlanDecision:
         raise ValueError(
             "planner output is missing fields: " + ", ".join(sorted(missing))
         )
-    # track_feedback is in the schema but out of `required_fields`: it is parsed
-    # leniently below, so its absence is not a schema violation.
-    extra = set(data) - required_fields - {"track_feedback"}
+    # track_feedback and confirms_pending are in the schema but out of
+    # `required_fields`: both only matter on turns that carry their context block.
+    extra = set(data) - required_fields - {"track_feedback", "confirms_pending"}
     if extra:
         raise ValueError(
             "planner output has unexpected fields: " + ", ".join(sorted(extra))
@@ -260,6 +261,9 @@ def parse_plan(raw: str) -> PlanDecision:
         raise ValueError("planner flag wants_novelty is not boolean")
     if not isinstance(wants_fresh, bool):
         raise ValueError("planner flag wants_fresh is not boolean")
+    confirms_pending = data.get("confirms_pending", False)
+    if not isinstance(confirms_pending, bool):
+        raise ValueError("planner field confirms_pending is not boolean")
     flags = PlanFlags(
         similar_to_artists=_str_list(raw_flags.get("similar_to_artists"), "similar_to_artists"),
         similar_to_songs=_song_list(raw_flags.get("similar_to_songs")),
@@ -277,11 +281,13 @@ def parse_plan(raw: str) -> PlanDecision:
         feedback_summary=feedback,
         flags=flags,
         track_feedback=_track_feedback(data.get("track_feedback", nested_feedback)),
+        confirms_pending=confirms_pending,
     )
 
 
-def _active_flag_names(flags: PlanFlags) -> list[str]:
-    """Names of the non-empty flags for a terse log — never their values."""
+def flag_names(decision: PlanDecision) -> list[str]:
+    """Names of the non-empty flags and of track_feedback, never their values."""
+    flags = decision.flags
     names = []
     if flags.similar_to_artists:
         names.append("similar_to_artists")
@@ -301,15 +307,15 @@ def _active_flag_names(flags: PlanFlags) -> list[str]:
         names.append("wants_novelty")
     if flags.wants_fresh:
         names.append("wants_fresh")
+    if decision.track_feedback:
+        names.append("track_feedback")
     return names
 
 
 def _report_decision(decision: PlanDecision, record: RequestRecord | None) -> None:
     """Publish the action and which flags fired, names only, to the log and the
     record. Every return from `plan` passes through here, fallbacks included."""
-    names = _active_flag_names(decision.flags)
-    if decision.track_feedback:
-        names.append("track_feedback")
+    names = flag_names(decision)
     if record is not None:
         record.planner_action = decision.action
         record.planner_flags = names
@@ -354,6 +360,7 @@ async def plan(
     db: AsyncSession,
     record: RequestRecord | None = None,
     recent_recommendations: Sequence[str] = (),
+    pending_terms: Sequence[str] = (),
 ) -> PlanDecision:
     """Read context and extract intent. Never raises for LLM/provider/parse
     failures; db errors from the context reads still propagate."""
@@ -374,6 +381,7 @@ async def plan(
         "" if profile is None else profile.display_text or "",
         recent_recommendations,
         language,
+        pending_terms,
     )
 
     last_failure = ""

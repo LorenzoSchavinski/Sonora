@@ -1,7 +1,5 @@
-"""The auto-applied rewrite trigger: which window trips it (five accepted
-changes or thirty verdicts, each on its own), what anchors the next one, and
-what a single run writes.
-"""
+"""The auto-applied rewrite trigger: which window trips it (five accepted changes or thirty
+verdicts, each on its own), what anchors the next one, and what a single run writes."""
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -35,8 +33,8 @@ class _VersionBumpingLLM:
         return {"profile_text": "now leans jazz", "display_text": "jazz"}
 
 
-async def _profile(db) -> int:
-    profile = await rock_profile(db, SESSION, taste_features='{"genres": ["rock"]}')
+async def _profile(db, **fields) -> int:
+    profile = await rock_profile(db, SESSION, **{"taste_features": '{"genres": ["rock"]}', **fields})
     db.add(profile)
     await db.flush()
     return profile.id
@@ -210,13 +208,14 @@ async def test_a_recorded_addition_leaves_a_pending_proposal_pending(db, profile
 
 
 async def test_run_applies_the_rewrite_and_records_the_new_anchor(db, monkeypatch):
-    """One run writes the profile and leaves the applied row the next window anchors on."""
+    """One run writes the profile, keeping the stored avoid list whatever the
+    answer says, and leaves the applied row the next window anchors on."""
     llm = ScriptedLLM(
         [
             {
                 "profile_text": "now leans jazz",
                 "display_text": "jazz",
-                "taste_features": {"genres": ["Jazz"]},
+                "taste_features": {"genres": ["Jazz"], "avoid": ["pagode"]},
             }
         ]
     )
@@ -233,7 +232,7 @@ async def test_run_applies_the_rewrite_and_records_the_new_anchor(db, monkeypatc
     )
     stored = await profile_service.get_profile(db, SESSION)
     assert stored.profile_text == "now leans jazz"
-    assert json.loads(stored.taste_features) == {"genres": ["jazz"]}
+    assert json.loads(stored.taste_features) == {"genres": ["jazz"], "avoid": []}
 
     applied = await db.scalar(
         select(ProfileProposal).where(ProfileProposal.kind == "rewrite")
@@ -245,26 +244,36 @@ async def test_run_applies_the_rewrite_and_records_the_new_anchor(db, monkeypatc
     assert '+ "jazz"' in applied.summary
 
     prompt = "\n".join(message.content for message in llm.prompts[0])
+    assert "<current_display_text>\nrock\n</current_display_text>" in prompt
     assert "stop recommending pagode" in prompt
     assert "Rated Artist — Loved 0" in prompt
     assert "Rated Artist — Hated 0" in prompt
 
 
-async def test_run_keeps_the_list_moves_of_the_hand_edits_in_its_window(db, monkeypatch):
+async def test_run_keeps_the_lines_and_list_moves_of_the_hand_edits(db, monkeypatch):
     """The LLM may drop what a chat proposal moved, but a hand edit is the user's
-    explicit choice: its moves are re-applied over the rewritten lists."""
+    explicit choice: older edits' lines and every edit's moves are re-applied."""
     llm = ScriptedLLM([{
         "profile_text": "now leans jazz",
         "display_text": "jazz",
         "taste_features": {"genres": ["Jazz", "Rock"], "avoid": []},
     }])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    profile_id = await _profile(db)
-    await _accept(db, profile_id, "+ genres: metal", diff={"features": {"genres": {"add": ["metal"]}}})
-    await _accept(
-        db, profile_id, "+ genres: blues\n+ avoid: pagode", kind="edit",
-        diff={"features": {"genres": {"add": ["blues"]}, "avoid": {"add": ["pagode"]}}},
+    profile_id = await _profile(
+        db,
+        display_text="rock\nloves blues",
+        taste_features='{"genres": ["metal", "blues"], "avoid": ["pagode"]}',
     )
+    await _accept(
+        db, profile_id, "+ loves blues\n+ genres: blues\n+ avoid: pagode", kind="edit",
+        resolved_at=datetime.now(timezone.utc) - timedelta(days=2),
+        diff={
+            "added": ["loves blues"],
+            "features": {"genres": {"add": ["blues"]}, "avoid": {"add": ["pagode"]}},
+        },
+    )
+    await _applied_rewrite(db, profile_id, datetime.now(timezone.utc) - timedelta(days=1))
+    await _accept(db, profile_id, "+ genres: metal", diff={"features": {"genres": {"add": ["metal"]}}})
     await _accept(
         db, profile_id, "- genres: rock", kind="edit",
         diff={"features": {"genres": {"remove": ["rock"]}}},
@@ -275,9 +284,35 @@ async def test_run_keeps_the_list_moves_of_the_hand_edits_in_its_window(db, monk
 
     assert outcome.applied is True
     stored = await profile_service.get_profile(db, SESSION)
+    assert stored.display_text == "jazz\nloves blues"
     assert json.loads(stored.taste_features) == {
         "genres": ["jazz", "blues"], "avoid": ["pagode"],
     }
+
+
+async def test_run_leaves_a_hand_edit_undone_by_a_later_change_undone(db, monkeypatch):
+    """A later accepted change outranks an older hand edit, so the rewrite must
+    not bring back what that change took out."""
+    llm = ScriptedLLM([{
+        "profile_text": "likes rock",
+        "display_text": "rock",
+        "taste_features": {"genres": ["Rock"]},
+    }])
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
+    profile_id = await _profile(db)
+    await _accept(
+        db, profile_id, "+ genres: metal", kind="edit",
+        diff={"features": {"genres": {"add": ["metal"]}}},
+    )
+    await _accept(
+        db, profile_id, "- genres: metal", diff={"features": {"genres": {"remove": ["metal"]}}},
+    )
+
+    outcome = await ProfileRewriter(db).run(profile_id)
+
+    assert outcome.applied is True
+    stored = await profile_service.get_profile(db, SESSION)
+    assert json.loads(stored.taste_features) == {"genres": ["rock"], "avoid": []}
 
 
 async def test_a_failed_rewrite_leaves_the_profile_and_the_window_alone(db, monkeypatch):

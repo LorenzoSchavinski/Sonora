@@ -2,7 +2,7 @@ import logging
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,7 +20,8 @@ from app.services.profile_service import (
     serialize_profile,
 )
 from app.services.proposal_service import ProposalService, pending_fields
-from app.services.taste_lists import normalize_list, unknown_terms
+from app.services.taste_lists import TasteList, unknown_terms
+from app.text_limits import DISPLAY_TEXT_MAX_LENGTH, TASTE_DESCRIPTION_MAX_LENGTH
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +83,7 @@ async def _refuse_pending_proposal(db: AsyncSession, profile_id: int | None) -> 
 
 
 class TextProfileRequest(BaseModel):
-    description: str = Field(..., min_length=1)
+    description: str = Field(..., min_length=1, max_length=TASTE_DESCRIPTION_MAX_LENGTH)
     language: Language = "en"
 
 
@@ -92,20 +93,15 @@ class PlaylistProfileRequest(BaseModel):
 
 
 class EditProfileRequest(BaseModel):
-    display_text: str | None = Field(None, min_length=1)
+    display_text: str | None = Field(None, min_length=1, max_length=DISPLAY_TEXT_MAX_LENGTH)
     preferred_catalog: PreferredCatalog | None = None
     language: Language | None = None
-    genres: list[str] | None = None
-    instruments: list[str] | None = None
-    artists_core: list[str] | None = None
-    avoid: list[str] | None = None
+    genres: TasteList | None = None
+    instruments: TasteList | None = None
+    artists_core: TasteList | None = None
+    avoid: TasteList | None = None
     # The version the lists were edited against; required with any list.
     expected_version: int | None = None
-
-    @field_validator(*TASTE_LISTS)
-    @classmethod
-    def _normalize_terms(cls, value: list[str] | None) -> list[str] | None:
-        return None if value is None else normalize_list(value)
 
     @property
     def lists(self) -> dict[str, list[str]]:

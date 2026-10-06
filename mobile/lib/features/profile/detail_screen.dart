@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../api/api_error.dart';
 import '../../api/models/profile.dart';
+import '../../app/input_limits.dart';
 import '../../app/theme/tokens.dart';
 import '../../app/theme/typography.dart';
 import '../../l10n/generated/app_localizations.dart';
@@ -285,6 +286,7 @@ class _ProseSection extends StatelessWidget {
               ? EditableLine(
                   text: prose!.text,
                   controller: prose,
+                  maxLength: displayTextMaxLength,
                   style: proseStyle,
                 )
               : Column(

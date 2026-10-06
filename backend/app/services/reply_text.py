@@ -50,13 +50,18 @@ _REPLIES = {
     },
     "conflict_avoid": {
         "en": (
-            "You told me you hate {genre}, but you're asking for it now. "
-            "Do you really want it?"
+            "You told me you hate {terms}, but this request goes against that. "
+            "Do you still want me to go ahead?"
         ),
         "pt-BR": (
-            "Você me disse que odeia {genre}, mas está pedindo agora. "
+            "Você me disse que odeia {terms}, mas está pedindo agora. "
             "Quer mesmo?"
         ),
+    },
+    # Joins the last two of the avoid terms one conflict question names.
+    "term_list": {
+        "en": "{rest} and {last}",
+        "pt-BR": "{rest} e {last}",
     },
     "conflict_genre": {
         "en": (

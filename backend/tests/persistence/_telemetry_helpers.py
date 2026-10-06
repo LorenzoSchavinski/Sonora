@@ -130,7 +130,7 @@ async def route(
     """The real route, with the planner scripted to `decision`."""
     async def plan(
         _profile_id, _conversation_id, _message, _db, record=None,
-        recent_recommendations=(),
+        recent_recommendations=(), pending_terms=(),
     ):
         for role in fallback_roles:
             record_fallback(role)

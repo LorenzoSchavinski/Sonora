@@ -266,8 +266,7 @@ async def test_profile_edit_keeps_the_lines_verbatim_and_applies_the_list_moves(
     db, session_factory, monkeypatch
 ):
     """The user's lines land as written; the LLM answers only the list moves the
-    edit implies, and its own lines are ignored. profile_text waits for the
-    rewrite. The edit is recorded as an accepted addition carrying the diff."""
+    edit implies, and its own lines are ignored."""
     llm = ScriptedLLM([{
         "added": ["not the user's line"],
         "removed": ["no pagode"],
@@ -588,9 +587,8 @@ async def test_a_chat_proposal_is_none_when_no_provider_answers(db, monkeypatch)
 async def test_a_chat_proposal_strips_lines_and_drops_what_it_cannot_apply(
     db, monkeypatch, caplog
 ):
-    """Removals match shown lines whitespace-insensitively; an addition already
-    shown is not added twice; a removal naming nothing shown is dropped and
-    logged, without costing the valid parts."""
+    """Removals match shown lines whitespace-insensitively; an addition already shown is not
+    added twice; a removal naming nothing shown is dropped and logged, without costing the rest."""
     llm = ScriptedLLM(
         [{"added": ["no pagode", " jazz "], "removed": ["  rock", "not shown"]}]
     )
@@ -735,9 +733,7 @@ async def test_full_rewrite_proposes_the_new_profile_against_the_read_version(
     await db.commit()
     profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
 
-    proposal = await profile_service.rewrite_profile(
-        db, profile_id, ["stop recommending pagode"], [], []
-    )
+    proposal = await profile_service.rewrite_profile(db, profile_id, None, [], [], [])
 
     user = llm.prompts[0][1].content
     current = user.split("<current_features>\n", 1)[1].split("\n</current_features>", 1)[0]
@@ -746,7 +742,7 @@ async def test_full_rewrite_proposes_the_new_profile_against_the_read_version(
     assert dict(proposal.values) == {
         "profile_text": "now leans jazz",
         "display_text": "jazz",
-        "taste_features": '{"genres": ["jazz", "bebop"], "instruments": ["piano"]}',
+        "taste_features": '{"genres": ["jazz", "bebop"], "instruments": ["piano"], "avoid": []}',
     }
     stored = await profile_service.get_profile(db, SESSION)
     assert stored.profile_text == "likes rock"

@@ -1,5 +1,5 @@
 """Reads over the proposals log: the last rewrite anchor and the changes
-accepted since it, as the proposer and the rewrite prompts render them."""
+accepted since it, as the proposer, responder and rewrite prompts render them."""
 import json
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
@@ -16,30 +16,38 @@ ADDITION_KINDS: tuple[ProposalKind, ...] = ("chat", "edit")
 # Newest accepted changes a prompt carries: enough to show a pattern, few enough
 # that the stored profile stays the spine.
 MAX_ACCEPTED_CHANGES = 10
-# Lines one of them contributes: a hand edit may rewrite the whole summary, and
-# one such change must not fill the window on its own.
-MAX_CHANGE_LINES = 8
+# Lines one of them contributes: a whole summary's worth (display_text holds up
+# to 20 lines), so a hand edit rewriting it reads in full yet stays bounded.
+MAX_CHANGE_LINES = 20
+
+
+def _capped(lines: list[str]) -> list[str]:
+    """The first lines, with a count of the rest so a cut change never reads as whole."""
+    if len(lines) <= MAX_CHANGE_LINES:
+        return lines
+    return [*lines[:MAX_CHANGE_LINES], f"({len(lines) - MAX_CHANGE_LINES} more lines not shown)"]
 
 
 @dataclass(frozen=True)
 class AcceptedChange:
     diff: ProfileDiff
     summary: str
+    kind: ProposalKind
 
     def lines(self, held_avoid: Collection[str] = ()) -> list[str]:
         """Its diff as a prompt reads it, minus avoid adds already held; its summary when the diff is empty."""
         if self.diff == ProfileDiff():
-            return self.summary.splitlines()[:MAX_CHANGE_LINES]
+            return _capped(self.summary.splitlines())
         held = {term.casefold() for term in held_avoid}
         avoid = FeatureMoves(
             add=tuple(term for term in self.diff.avoid.add if term.casefold() not in held),
             remove=self.diff.avoid.remove,
         )
-        return replace(self.diff, avoid=avoid).sentences()[:MAX_CHANGE_LINES]
+        return _capped(replace(self.diff, avoid=avoid).sentences())
 
 
-def _change(diff: str | None, summary: str) -> AcceptedChange:
-    return AcceptedChange(ProfileDiff.from_json(json.loads(diff) if diff else {}), summary)
+def _change(diff: str | None, summary: str, kind: ProposalKind) -> AcceptedChange:
+    return AcceptedChange(ProfileDiff.from_json(json.loads(diff) if diff else {}), summary, kind)
 
 
 async def rewrite_anchor(db: AsyncSession, profile_id: int) -> datetime | None:
@@ -62,10 +70,11 @@ async def accepted_changes_since(
     profile_id: int,
     anchor: datetime | None,
     kinds: Sequence[ProposalKind] = ADDITION_KINDS,
+    until: datetime | None = None,
 ) -> list[AcceptedChange]:
-    """The additions accepted since the anchor, oldest first."""
+    """The additions accepted after the anchor and up to `until`, oldest first."""
     statement = (
-        select(ProfileProposal.diff, ProfileProposal.summary)
+        select(ProfileProposal.diff, ProfileProposal.summary, ProfileProposal.kind)
         .where(
             ProfileProposal.profile_id == profile_id,
             ProfileProposal.kind.in_(kinds),
@@ -75,11 +84,13 @@ async def accepted_changes_since(
     )
     if anchor is not None:
         statement = statement.where(ProfileProposal.resolved_at > anchor)
+    if until is not None:
+        statement = statement.where(ProfileProposal.resolved_at <= until)
     result = await db.execute(statement)
-    return [_change(diff, summary) for diff, summary in result.all()]
+    return [_change(diff, summary, kind) for diff, summary, kind in result.all()]
 
 
-async def recent_chat_feedback(
+async def recent_changes(
     db: AsyncSession, profile_id: int, held_avoid: Collection[str]
 ) -> list[str]:
     """The newest chat proposals and hand edits accepted since the last rewrite, as

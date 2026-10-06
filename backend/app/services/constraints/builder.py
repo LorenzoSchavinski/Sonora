@@ -1,9 +1,6 @@
-"""Deterministic constraint builder: canonicalize seed and exclusion references
-via MB, validate conflicts on the canonical forms, compose the ConstraintSet.
-Reads only — the route owns the transaction; nothing here commits.
-"""
+"""Canonicalizes seeds and exclusions via MB, checks conflicts on the canonical
+forms and composes the ConstraintSet. Reads only; the route owns the transaction."""
 import asyncio
-import json
 import logging
 from dataclasses import dataclass
 
@@ -30,8 +27,8 @@ from app.services.constraints.model import (
     ResolvedArtist,
     ResolvedSong,
     ResponderDirectives,
+    avoid_artist_index,
 )
-from app.services.constraints.pending_conflict import remember
 from app.services.constraints.seed_resolution import (
     gap_fill_bio,
     resolve_one_artist,
@@ -40,8 +37,9 @@ from app.services.constraints.seed_resolution import (
 from app.services.fuzzy_genre import genres_overlap
 from app.services.genre_tags import clean_tags
 from app.services.memory_service import MemoryService
-from app.services.planner import PlanDecision
-from app.services.proposal_history import recent_chat_feedback
+from app.services.planner import PlanDecision, PlanFlags
+from app.services.profile_service import stored_features
+from app.services.proposal_history import recent_changes
 from app.services.reply_text import text
 from app.services.request_telemetry import RequestRecord, substage
 
@@ -114,7 +112,7 @@ def _clean_list(raw) -> list[str]:
 
 
 def _clean_vocab_list(raw) -> list[str]:
-    """Normalize legacy profile vocabulary before it reaches ranker or prompts."""
+    """Vocabulary terms in their canonical spelling, as the ranker and prompts read them."""
     return [
         canonical_taste_term(value.strip())
         for value in raw
@@ -123,23 +121,28 @@ def _clean_vocab_list(raw) -> list[str]:
 
 
 def _taste_features(profile) -> dict:
-    """Parsed taste_features; unreadable or non-object payloads read as empty."""
-    if profile is None:
-        return {}
-    try:
-        parsed = json.loads(profile.taste_features or "{}")
-    except (TypeError, ValueError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+    return {} if profile is None else stored_features(profile.taste_features)
 
 
-def _avoided_genre(wanted: list[str], avoid: list[str]) -> str | None:
-    """First avoid term, in profile order, that a wanted genre overlaps. An avoid
-    entry naming an artist never overlaps a genre, so the artist path owns those."""
-    for term in avoid:
-        if any(genres_overlap(genre, term) for genre in wanted):
-            return term
-    return None
+def _requested_avoid(flags: PlanFlags, avoid: list[str]) -> tuple[str, ...]:
+    """Every avoid term, in profile order, the request asks for: a wanted genre
+    overlapping it, or a requested artist it names, matched as the avoid gate matches."""
+    # more_by_artist wins over similar_to_artists, so only the active one is checked.
+    artists = [flags.more_by_artist] if flags.more_by_artist else flags.similar_to_artists
+    index = avoid_artist_index(avoid, probes=artists)
+    artist_keys = {index.canonical(name) for name in artists} - {""}
+    return tuple(
+        term for term in avoid
+        if any(genres_overlap(genre, term) for genre in flags.genres_wanted.values)
+        or normalize_dedup_key(term) in artist_keys
+    )
+
+
+def _named(terms: list[str], language: str) -> str:
+    """The terms as one phrase in the listener's language, e.g. "pagode e axé"."""
+    if len(terms) == 1:
+        return terms[0]
+    return text("term_list", language).format(rest=", ".join(terms[:-1]), last=terms[-1])
 
 
 def _completed(task: asyncio.Task) -> bool:
@@ -187,9 +190,8 @@ async def build_constraints(
     memory: MemoryService,
     record: RequestRecord | None = None,
     *,
-    conversation_id: int,
     language: str = "en",
-    lifted_avoid: str | None = None,
+    lifted_avoid: frozenset[str] = frozenset(),
 ) -> ConstraintSet | ConflictOverride:
     if decision.action != "recommend":
         raise ValueError(
@@ -198,17 +200,19 @@ async def build_constraints(
     flags = decision.flags
     degraded: list[str] = []
 
-    # Local read before any external call: a wanted genre the profile avoids ends
-    # the turn with a question, and the confirming turn lifts that one term.
+    # Local read before any external call: a genre or artist the profile avoids
+    # ends the turn with one question naming each, and the confirming turn lifts them all.
     profile_features = _taste_features(await memory.db.get(UserProfile, profile_id))
     stored_avoid = _clean_list(profile_features.get("avoid"))
-    profile_avoid = [term for term in stored_avoid if term != lifted_avoid]
-    avoided = _avoided_genre(flags.genres_wanted.values, profile_avoid)
-    if avoided is not None:
-        remember(profile_id, conversation_id, avoided)
+    profile_avoid = [term for term in stored_avoid if term not in lifted_avoid]
+    avoid_terms = _requested_avoid(flags, profile_avoid)
+    if avoid_terms:
         return ConflictOverride(
-            followup_question=text("conflict_avoid", language).format(genre=avoided),
+            followup_question=text("conflict_avoid", language).format(
+                terms=_named(list(avoid_terms), language)
+            ),
             reason="avoid_conflict",
+            avoid_terms=avoid_terms,
         )
 
     # Phase 1 — MB canonicalization in parallel under the hang guard. Excludes need
@@ -432,24 +436,25 @@ async def build_constraints(
         genres_wanted_active=bool(flags.genres_wanted.values),
     )
 
-    # Profile-grounded only when every seed is unresolved AND nothing else
-    # grounds the request: active genre/country targets mean it is not.
-    all_seeds_unresolved = bool(seed_artists or seed_songs) and not any(
-        s.resolved for s in [*seed_artists, *seed_songs]
+    # Profile-grounded only when every seed is confirmed missing AND nothing else
+    # grounds the request. A failed lookup proves nothing, so its seed still leads.
+    all_seeds_missing = bool(seed_artists or seed_songs) and not any(
+        s.resolved or s.lookup_failed for s in [*seed_artists, *seed_songs]
     )
 
     has_taste = not empty_profile or bool(profile_instruments) or bool(profile_brief)
     # Taste is a secondary steer on every turn; novelty inverts it into departure lists.
     profile_background = has_taste and not novelty and focus is None
-    # The hard avoid line already states held avoids, so feedback skips their list moves.
-    recent_feedback = (
-        await recent_chat_feedback(memory.db, profile_id, stored_avoid)
+    # Changes skip avoid adds the profile holds: the hard avoid line states the
+    # unlifted ones, and a lifted term must read as avoided nowhere this turn.
+    changes = (
+        await recent_changes(memory.db, profile_id, stored_avoid)
         if has_taste
         else []
     )
     proposer = ProposerDirectives(
         active_blocklist=await memory.active_blocklist(profile_id),
-        profile_grounded_only=all_seeds_unresolved
+        profile_grounded_only=all_seeds_missing
         and not flags.genres_wanted.values
         and not flags.countries.values,
         fresh_instruction=flags.wants_fresh,
@@ -463,7 +468,7 @@ async def build_constraints(
             _uniq(profile_core_artists) if profile_background else []
         ),
         profile_instruments=_uniq(profile_instruments) if profile_background else [],
-        recent_feedback=recent_feedback if profile_background else [],
+        recent_changes=changes if profile_background else [],
     )
 
     # The reply writer gets the taste whenever there is one, unlike the proposer's
@@ -473,7 +478,7 @@ async def build_constraints(
         profile_genres=_uniq(profile_genres),
         profile_core_artists=_uniq(profile_core_artists),
         profile_avoid=profile_avoid,
-        recent_feedback=recent_feedback,
+        recent_changes=changes,
     )
 
     return ConstraintSet(

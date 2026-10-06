@@ -68,12 +68,7 @@ class ProfileRewriter:
         )
 
         update = await rewrite_profile(
-            self.db,
-            profile_id,
-            ["\n".join(change.lines()) for change in changes],
-            liked,
-            disliked,
-            record,
+            self.db, profile_id, anchor, changes, liked, disliked, record
         )
         if update is None:
             # A like must not fail because the profile provider is down; the

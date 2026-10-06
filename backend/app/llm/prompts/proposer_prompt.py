@@ -53,7 +53,10 @@ def _artist_context(artist: ResolvedArtist) -> str:
     label = json.dumps(grounding_name, ensure_ascii=False)
     if artist.resolved and artist.query != grounding_name:
         label += f" (request name {json.dumps(artist.query, ensure_ascii=False)})"
-    details = [f"{label} [{'resolved' if artist.resolved else 'unresolved'}]"]
+    state = "resolved" if artist.resolved else "unresolved"
+    if not artist.resolved and artist.lookup_failed:
+        state += "; lookup failed"
+    details = [f"{label} [{state}]"]
     genres = clean_tags(artist.genres, artist.name)
     tags = [t for t in clean_tags(artist.tags, artist.name) if t not in genres]
     if genres:
@@ -121,7 +124,7 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
         or directives.profile_genres
         or directives.profile_core_artists
         or directives.profile_instruments
-        or directives.recent_feedback
+        or directives.recent_changes
     )
     lines = [
         "You are the proposer in a music recommendation workflow.",
@@ -139,35 +142,49 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
         "EFFECTIVE INTENT",
     ]
 
-    if flags.similar_to_artists:
+    if directives.profile_grounded_only:
+        # Similarity lines would invite guessing neighbours of names nothing is known about.
         lines.append(
-            "Artist similarity: find stylistic neighbors of "
-            f"{_quoted(flags.similar_to_artists)}; do not propose those seed artists."
-        )
-    if flags.similar_to_songs:
-        song_seeds = [
-            f"{entry.get('artist') or 'artist not specified'} / {entry['title']}"
-            for entry in flags.similar_to_songs
-        ]
-        lines.append(
-            "Song similarity: use these songs as stylistic seeds: "
-            f"{_quoted(song_seeds)}; do not propose the seed recordings."
-        )
-    if not flags.similar_to_artists and not flags.similar_to_songs:
-        lines.append(
-            "Retrieval: no seed context is available; ground the proposal in the "
-            "explicit intent and the listener profile below."
+            "The named seeds could not be resolved, so nothing is known about them: "
+            "lean on the explicit intent and the listener profile below, and do not "
+            "guess their neighbours."
             if profile_context
-            else "Retrieval: no seed context is available; use explicit intent only."
+            else "The named seeds could not be resolved, so nothing is known about them: "
+            "lean on the explicit intent only, and do not guess their neighbours."
         )
+    else:
+        if flags.similar_to_artists:
+            lines.append(
+                "Artist similarity: find stylistic neighbors of "
+                f"{_quoted(flags.similar_to_artists)}; do not propose those seed artists."
+            )
+        if flags.similar_to_songs:
+            song_seeds = [
+                f"{entry.get('artist') or 'artist not specified'} / {entry['title']}"
+                for entry in flags.similar_to_songs
+            ]
+            lines.append(
+                "Song similarity: use these songs as stylistic seeds: "
+                f"{_quoted(song_seeds)}; do not propose the seed recordings."
+            )
+        if not flags.similar_to_artists and not flags.similar_to_songs:
+            lines.append(
+                "Retrieval: no seed context is available; ground the proposal in the "
+                "explicit intent and the listener profile below."
+                if profile_context
+                else "Retrieval: no seed context is available; use explicit intent only."
+            )
 
     if flags.genres_wanted.values:
         scope = "exclusive" if flags.genres_wanted.exclusive else "preferred"
         lines.append(
             f"Genre direction: {_quoted(flags.genres_wanted.values)} ({scope})."
         )
-    if ranker.target_genres:
-        lines.append(f"Effective genre space: {_quoted(ranker.target_genres)}.")
+    elif ranker.target_genres:
+        lines.append(
+            "Target genre space (the requested genres; with none requested, the "
+            f"seeds' tags): {_quoted(ranker.target_genres)}."
+        )
 
     if flags.countries.values:
         scope = "exclusive" if flags.countries.exclusive else "preferred"
@@ -175,7 +192,10 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
             f"Country direction: {_quoted(flags.countries.values)} ({scope})."
         )
     if ranker.target_countries:
-        lines.append(f"Effective country codes: {_quoted(ranker.target_countries)}.")
+        lines.append(
+            "Target artist countries (ISO codes of the requested countries): "
+            f"{_quoted(ranker.target_countries)}."
+        )
 
     if ranker.novelty:
         lines.append("Exploration: leave the listener profile and seek a different musical area.")
@@ -184,16 +204,14 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
             f"{_quoted(directives.novelty_profile_genres)}."
         )
         lines.append(
-            "Novelty avoid_core_artists: "
-            f"{_quoted(directives.avoid_core_artists)}."
+            "Exploration drops tracks whose primary artist is one of the listener's "
+            f"core artists; never propose them: {_quoted(directives.avoid_core_artists)}."
         )
     if directives.fresh_instruction:
         if ranker.fresh:
             lines.append("Freshness: vary the proposal within the listener profile and recent exposure.")
         else:
             lines.append("Freshness: vary the proposal within the listener profile.")
-    if directives.profile_grounded_only:
-        lines.append("The named seed references were not resolved; keep them as explicit context.")
 
     lines.extend(["", "GROUNDING CONTEXT"])
     if constraints.grounding.seed_artists:
@@ -237,8 +255,8 @@ def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str
                 f"  artists they already listen to: {_quoted(directives.profile_core_artists)}"
                 f" — a reference point, not a target{steer}"
             )
-        if directives.recent_feedback:
-            lines.extend(recent_changes_lines(directives.recent_feedback, "  "))
+        if directives.recent_changes:
+            lines.extend(recent_changes_lines(directives.recent_changes, "  "))
         if seeded:
             lines.append(
                 "  The seeds above lead: propose tracks in their stylistic space. This "

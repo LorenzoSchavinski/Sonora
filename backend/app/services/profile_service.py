@@ -3,6 +3,7 @@ import difflib
 import json
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal, Mapping, Sequence
 
 from sqlalchemy import select, update
@@ -13,11 +14,7 @@ from app.llm.prompts.profile_prompt import (
     build_profile_rewrite_prompt,
     build_profile_update_prompt_feedback,
 )
-from app.llm.prompts.taste_vocab import (
-    ALL_GENRES,
-    ALL_INSTRUMENTS,
-    canonical_taste_term,
-)
+from app.llm.prompts.taste_vocab import TASTE_VOCABS, canonical_taste_term
 from app.llm.base import LLMMessage, is_retryable, retry_delay_seconds
 from app.llm.fallback_telemetry import record_fallback
 from app.llm.roles import get_fallback_llm_for_role, get_llm_for_role
@@ -37,7 +34,7 @@ from app.services.profile_display import (
     strip_emphasis,
     translation_values,
 )
-from app.services.proposal_history import accepted_changes_since, rewrite_anchor
+from app.services.proposal_history import AcceptedChange, accepted_changes_since
 from app.services.request_telemetry import (
     LLMStage,
     RequestRecord,
@@ -59,12 +56,6 @@ _FEEDBACK_MAX_TOKENS = 2048
 _EDIT_CHANGE_HEADING = "The user edited their summary by hand (+ added line, - removed line):"
 # A full rewrite emits every field from scratch, so it needs more room.
 _REWRITE_MAX_TOKENS = 4096
-
-# Controlled vocabularies the profile prompts bind genres/instruments to,
-# casefolded for the save-time drift warning and the chat proposal's term drop.
-_GENRES_VOCAB = frozenset(g.casefold() for g in ALL_GENRES)
-_INSTRUMENTS_VOCAB = frozenset(i.casefold() for i in ALL_INSTRUMENTS)
-_VOCABS = {"genres": _GENRES_VOCAB, "instruments": _INSTRUMENTS_VOCAB}
 
 ProfileEditStatus = Literal["provider", "raw_fallback", "updated", "unchanged"]
 
@@ -251,7 +242,7 @@ def serialize_profile(profile: UserProfile) -> dict:
 
 def _warn_off_vocabulary(user_id: str, features: dict) -> None:
     """Warn when normalized profile vocabulary falls outside the controls."""
-    for field, vocab in (("genres", _GENRES_VOCAB), ("instruments", _INSTRUMENTS_VOCAB)):
+    for field, vocab in TASTE_VOCABS.items():
         terms = features.get(field)
         if not isinstance(terms, list):
             continue
@@ -361,7 +352,7 @@ def _validated_moves(
     already held, removals naming a held entry by its stored spelling, vocab terms only."""
     moves = raw if isinstance(raw, dict) else {}
     add, remove = diff_lines(moves.get("add")), diff_lines(moves.get("remove"))
-    vocab = _VOCABS.get(name)
+    vocab = TASTE_VOCABS.get(name)
     if vocab is not None:
         add = [canonical_taste_term(term) for term in add]
         off_vocab = [term for term in add if term not in vocab]
@@ -610,7 +601,7 @@ async def update_from_feedback(
         return None
     served(record, "profile", by_fallback=from_fallback)
 
-    current = diff_lines(display_text.splitlines())
+    current = display_lines(display_text)
     moves = _feature_moves(profile_id, data, lists)
     added = drop_artist_list_lines(
         [strip_emphasis(line) for line in diff_lines(data.get("added"))],
@@ -634,21 +625,43 @@ async def update_from_feedback(
     return ProfileUpdate(expected_version=expected_version, values=tuple(values), diff=diff)
 
 
+def _held_moves(moves: FeatureMoves, current: Sequence[str]) -> FeatureMoves:
+    """The moves the current list still shows: additions still held, removals still absent."""
+    held = {term.casefold() for term in current}
+    return FeatureMoves(
+        add=tuple(term for term in moves.add if term.casefold() in held),
+        remove=tuple(term for term in moves.remove if term.casefold() not in held),
+    )
+
+
+def _still_in_effect(
+    diff: ProfileDiff, lines: list[str], lists: dict[str, list[str]]
+) -> ProfileDiff:
+    """The part of a hand edit that no later change has undone."""
+    shown = _held_moves(FeatureMoves(add=diff.added, remove=diff.removed), lines)
+    return ProfileDiff(
+        added=shown.add,
+        removed=shown.remove,
+        **{name: _held_moves(diff.moves(name), lists[name]) for name in TASTE_LISTS},
+    )
+
+
 async def rewrite_profile(
     db: AsyncSession,
     profile_id: int,
-    accepted_changes: list[str],
+    anchor: datetime | None,
+    accepted_changes: list[AcceptedChange],
     liked: list[str],
     disliked: list[str],
     record: RequestRecord | None = None,
 ) -> ProfileUpdate | None:
     """Full profile rewrite from the changes accepted and the tracks rated since
-    the last one. None means no rewrite landed and the profile is untouched."""
-    # Scalar columns, not the ORM entity: preparation must not let profile
-    # normalization or a deferred write change the caller's object.
+    `anchor`, the last one. None means no rewrite landed and the profile is untouched."""
+    # Scalar read, as in update_from_feedback.
     result = await db.execute(
         select(
             UserProfile.profile_text,
+            UserProfile.display_text,
             UserProfile.taste_features,
             UserProfile.profile_version,
         ).where(UserProfile.id == profile_id)
@@ -656,12 +669,22 @@ async def rewrite_profile(
     row = result.one_or_none()
     if row is None:
         return None
-    profile_text, taste_features, expected_version = row
-    edits = await accepted_changes_since(
-        db, profile_id, await rewrite_anchor(db, profile_id), kinds=("edit",)
-    )
+    profile_text, display_text, taste_features, expected_version = row
 
     current_features = canonical_taste_features(stored_features(taste_features))
+    held_lines, held_lists = display_lines(display_text), feature_lists(current_features)
+    # Hand edits count for as long as the current profile still shows them.
+    earlier = (
+        await accepted_changes_since(db, profile_id, None, kinds=("edit",), until=anchor)
+        if anchor is not None
+        else []
+    )
+    earlier_edits = [_still_in_effect(edit.diff, held_lines, held_lists) for edit in earlier]
+    window_edits = [
+        _still_in_effect(change.diff, held_lines, held_lists)
+        for change in accepted_changes
+        if change.kind == "edit"
+    ]
     # The new brief is written fresh from the profile; the old one would only anchor it.
     current_features.pop("recommendation_brief", None)
     messages = build_profile_rewrite_prompt(
@@ -670,6 +693,7 @@ async def rewrite_profile(
         accepted_changes,
         liked,
         disliked,
+        display_text=display_text,
     )
     data, from_fallback = await _profile_answer(messages, record, _REWRITE_MAX_TOKENS)
     if data is None:
@@ -687,17 +711,21 @@ async def rewrite_profile(
 
     served(record, "profile", by_fallback=from_fallback)
 
+    # A hand edit is the user's explicit choice; the rewrite may not undo it. Window
+    # edits reach the LLM within the prompt caps, so only older edits' lines are re-added.
     values: dict[str, object] = {"profile_text": new_profile_text}
     if new_display_text:
-        values["display_text"] = "\n".join(
-            drop_artist_list_lines(
-                strip_emphasis(new_display_text).splitlines(), _artists_core(new_features)
-            )
+        lines = drop_artist_list_lines(
+            display_lines(strip_emphasis(new_display_text)), _artists_core(new_features)
         )
+        for edit in earlier_edits:
+            lines = apply_moves(lines, FeatureMoves(add=edit.added, remove=edit.removed))
+        values["display_text"] = "\n".join(lines)
     if isinstance(new_features, dict):
-        # A hand edit is the user's explicit choice; the rewrite may not undo it.
-        for edit in edits:
-            new_features = {**new_features, **_moved_lists(new_features, edit.diff)}
+        for edit in [*earlier_edits, *window_edits]:
+            new_features = {**new_features, **_moved_lists(new_features, edit)}
+        # Avoid holds only stated rejections, and every stated move already landed in it.
+        new_features = {**new_features, "avoid": held_lists["avoid"]}
         values["taste_features"] = json.dumps(canonical_taste_features(new_features))
 
     # The caller applies this proposal; preparation writes nothing.

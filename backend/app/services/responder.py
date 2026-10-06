@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Callable, Generic, TypeVar
 
@@ -333,11 +334,17 @@ async def respond_chitchat(
     record: RequestRecord | None = None,
     *,
     language: str = "en",
+    verdicts: Sequence[tuple[str, str, str]] = (),
+    unmatched: int = 0,
+    profile_summary: str = "",
 ) -> str:
     """Chitchat mode: the plain-text reply. Raises ResponderFailure like the
     other modes — the route answers that with its fixed greeting."""
     reply, from_fallback = await _call(
-        build_chitchat_prompt(user_message, recent_messages, language),
+        build_chitchat_prompt(
+            user_message, recent_messages, language,
+            verdicts=verdicts, unmatched=unmatched, profile_summary=profile_summary,
+        ),
         _CHITCHAT_SPEC,
         record,
     )
