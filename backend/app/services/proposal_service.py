@@ -1,7 +1,7 @@
 """Profile changes held until the user accepts, edits, or rejects them."""
 import json
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,11 +23,11 @@ from app.services.profile_service import (
     ProfileUpdate,
     apply_update,
     canonical_taste_features,
-    diff_lines,
     feature_lists,
     stored_features,
 )
-from app.services.taste_lists import UnknownTermsError, normalize_list, unknown_terms
+from app.services.taste_lists import TasteList, UnknownTermsError, unknown_terms
+from app.text_limits import DISPLAY_TEXT_MAX_LENGTH
 from app.utc_time import utc_now
 
 
@@ -41,11 +41,11 @@ class EditedValues(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    display_text: str | None = None
-    genres: list[str] | None = None
-    instruments: list[str] | None = None
-    artists_core: list[str] | None = None
-    avoid: list[str] | None = None
+    display_text: str | None = Field(None, max_length=DISPLAY_TEXT_MAX_LENGTH)
+    genres: TasteList | None = None
+    instruments: TasteList | None = None
+    artists_core: TasteList | None = None
+    avoid: TasteList | None = None
 
     @field_validator("display_text")
     @classmethod
@@ -56,11 +56,6 @@ class EditedValues(BaseModel):
         if not stripped:
             raise ValueError("display_text must not be blank")
         return stripped
-
-    @field_validator(*TASTE_LISTS)
-    @classmethod
-    def _normalize_terms(cls, value: list[str] | None) -> list[str] | None:
-        return None if value is None else normalize_list(value)
 
     @model_validator(mode="after")
     def _has_an_edit(self) -> "EditedValues":
@@ -102,9 +97,8 @@ async def _merge_edited(
 
 def _applied_diff(profile: UserProfile, values: dict[str, object]) -> ProfileDiff:
     """What an edited accept changes against the profile, as the log claims it."""
-    shown = profile.display_text or ""
-    before = diff_lines(shown.splitlines())
-    after = diff_lines(values.get("display_text", shown).splitlines())
+    before = display_lines(profile.display_text)
+    after = display_lines(values.get("display_text", profile.display_text))
     old_lists = feature_lists(stored_features(profile.taste_features))
     new_lists = feature_lists(stored_features(values.get("taste_features", profile.taste_features)))
     lines = moves_between(before, after)

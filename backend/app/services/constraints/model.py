@@ -2,7 +2,7 @@
 
 ConstraintSet feeds the proposer and ranker; ConflictOverride forces ask_followup.
 """
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass, field
 
@@ -13,6 +13,14 @@ from app.catalog.text_normalize import normalize_dedup_key
 # One tag for every builder fan-out phase (resolution, hints, gap-fill), appended
 # once per stalled phase and never deduped, so its count is how many stalled.
 BUILDER_TIMEOUT = "builder_timeout"
+
+
+def avoid_artist_index(avoid: Iterable[str], probes: Iterable[str]) -> ArtistAliasIndex:
+    """Which artist each avoid term names: the avoid gate and the builder's
+    conflict question must agree on it, cross-script spellings included."""
+    return ArtistAliasIndex(
+        {key for term in avoid if (key := normalize_dedup_key(term))}, probes=probes
+    )
 
 
 @dataclass
@@ -108,10 +116,7 @@ class Gates:
             self.track_blocks,
             probes=((candidate.artist, candidate.title) for candidate in candidates),
         )
-        self._avoid_aliases = ArtistAliasIndex(
-            {key for term in self.avoid if (key := normalize_dedup_key(term))},
-            probes=artists,
-        )
+        self._avoid_aliases = avoid_artist_index(self.avoid, probes=artists)
 
     def blocks_artist(self, artist: str) -> bool:
         """Membership test, cross-script tolerant within the bound batch. An alias
@@ -192,7 +197,7 @@ class RankerContext:
 class ProposerDirectives:
     """What the proposer prompt consumes."""
     active_blocklist: set[tuple[str, str]]  # track_key pairs from MemoryService
-    profile_grounded_only: bool    # all seeds unresolved + no other retrieval flag
+    profile_grounded_only: bool    # all seeds confirmed missing + no other retrieval flag
     fresh_instruction: bool        # instruction-only, without exposure history
     desired_count: int = 30        # [TUNE]
     # The departure reference under novelty — NOT taste_features["avoid"], which
@@ -207,7 +212,7 @@ class ProposerDirectives:
     profile_instruments: list[str] = field(default_factory=list)
     # "+ / -" lines of chat proposals and hand edits accepted since the last
     # rewrite: confirmed taste newer than the profile, so they win on conflict.
-    recent_feedback: list[str] = field(default_factory=list)
+    recent_changes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -218,8 +223,8 @@ class ResponderDirectives:
     profile_genres: list[str] = field(default_factory=list)
     profile_core_artists: list[str] = field(default_factory=list)
     profile_avoid: list[str] = field(default_factory=list)
-    # The proposer's recent_feedback, kept on novelty and focus turns too.
-    recent_feedback: list[str] = field(default_factory=list)
+    # The proposer's recent_changes, kept on novelty and focus turns too.
+    recent_changes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -250,5 +255,6 @@ class ConstraintSet:
 @dataclass
 class ConflictOverride:
     """Authoritative override — the route answers with the question."""
-    followup_question: str         # deterministic English template naming the conflict
+    followup_question: str         # fixed reply in the profile language naming the conflict
     reason: str                    # "artist_conflict" | "genre_conflict" | "avoid_conflict"
+    avoid_terms: tuple[str, ...] = ()  # avoid_conflict only: the asked terms, in profile order

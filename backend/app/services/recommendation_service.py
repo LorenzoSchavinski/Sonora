@@ -175,6 +175,7 @@ async def generate_recommendations(
     outbox=None,
     preferred_catalog: str | None = None,
     language: str = "en",
+    request: str | None = None,
 ) -> dict:
     """The pipeline: propose, verify, seen filter, enrich, gate, rank, respond,
     persist. `message` is the listener's own text, persisted beside the reply."""
@@ -182,6 +183,9 @@ async def generate_recommendations(
     # built here regardless because the funnel lives on it.
     if record is None:
         record = RequestRecord()
+    # The responder answers `request`; only a replayed turn's differs from `message`.
+    if request is None:
+        request = message
     final_limit = _clamp_limit(limit)
     memory = MemoryService(db)
     funnel = record.funnel
@@ -242,6 +246,7 @@ async def generate_recommendations(
                 message, plan, constraints, [], final_limit,
                 source_counts, memory, profile_id, db, gate_batch=[], record=record,
                 conversation=conversation, outbox=outbox, language=language,
+                request=request,
             )
         proposals = batch.tracks
         proposer_counts = _proposer_drop_counts(batch)
@@ -274,6 +279,7 @@ async def generate_recommendations(
             message, plan, constraints, [], final_limit,
             source_counts, memory, profile_id, db, gate_batch=[], record=record,
             conversation=conversation, outbox=outbox, language=language,
+            request=request,
         )
 
     # The builder already read the blocklist this turn, so reuse it instead of
@@ -333,6 +339,7 @@ async def generate_recommendations(
         conversation=conversation,
         outbox=outbox,
         language=language,
+        request=request,
     )
 
 
@@ -404,9 +411,10 @@ async def _finish_v2(
     conversation: Conversation,
     outbox=None,
     language: str,
+    request: str,
 ) -> dict:
-    """Persistence tail shared by the zero paths and the normal path: respond,
-    fold in the counters, persist. `ranked` is the full pre-slice ranking."""
+    """Persistence tail shared by the zero paths and the normal path: respond to
+    `request`, fold in the counters, persist. `ranked` is the full pre-slice ranking."""
     funnel = record.funnel
     # References the constraint builder could not look up at all. Zero is the
     # normal case and stays out of the funnel.
@@ -423,7 +431,7 @@ async def _finish_v2(
     ):
         funnel["focus_not_indexed"] = 1
     response = await _respond_v2(
-        user_message, plan, constraints, pool, limit,
+        request, plan, constraints, pool, limit,
         gate_batch=gate_batch, record=record, language=language,
     )
     return await _deliver_v2(
@@ -538,10 +546,7 @@ async def _no_candidates_response(
     """The empty-handed reply: a real responder call in no-candidates mode fed the
     cause facts, with the fixed templates surviving only when that call fails."""
     funnel = record.funnel
-    # Whichever zero path arrived here delivers no track and stops its timings
-    # early. Marked once, at the frame all of them pass. A zero-delivery turn we
-    # caused is also an error row tagged with the stage that broke, so a run's
-    # outages are countable; a genuinely empty pool stays ok and degraded.
+    # Every zero path passes here once: a turn we broke is an error row, an empty pool stays ok and degraded.
     record.degraded = True
     facts = no_candidate_facts(constraints, funnel)
     cause = technical_cause(constraints, funnel)

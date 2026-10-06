@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../app/input_limits.dart';
 import '../../app/theme/tokens.dart';
 import '../../app/theme/typography.dart';
 
@@ -23,15 +24,17 @@ class DisplayTextField extends StatelessWidget {
       child: TextField(
         controller: controller,
         maxLines: null,
+        maxLength: displayTextMaxLength,
         cursorColor: colors.moss,
         style: SonoraText.body.copyWith(
           fontSize: 16,
           height: 1.35,
           color: colors.ink,
         ),
-        decoration: const InputDecoration(
+        decoration: InputDecoration(
           isCollapsed: true,
           border: InputBorder.none,
+          counterStyle: SonoraText.explanation.copyWith(color: colors.text3),
         ),
       ),
     );

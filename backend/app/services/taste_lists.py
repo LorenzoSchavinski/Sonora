@@ -1,10 +1,17 @@
-"""User-typed taste lists: the normalization and vocabulary check the edit route
-and an edited accept share before a list reaches the profile."""
+"""User-typed taste lists: the entry cap, normalization and vocabulary check the
+edit route and an edited accept share before a list reaches the profile."""
 from collections.abc import Iterable
+from typing import Annotated
 
-from app.llm.prompts.taste_vocab import ALL_GENRES, ALL_INSTRUMENTS, canonical_taste_term
+from pydantic import AfterValidator, StringConstraints
 
-_VOCABS = {"genres": frozenset(ALL_GENRES), "instruments": frozenset(ALL_INSTRUMENTS)}
+from app.llm.prompts.taste_vocab import TASTE_VOCABS, canonical_taste_term
+from app.text_limits import TASTE_TERM_MAX_LENGTH
+
+# Stripped before the cap, as normalize_list stores it.
+TasteTerm = Annotated[
+    str, StringConstraints(strip_whitespace=True, max_length=TASTE_TERM_MAX_LENGTH)
+]
 
 
 class UnknownTermsError(ValueError):
@@ -25,11 +32,14 @@ def normalize_list(values: Iterable[str]) -> list[str]:
     return list(kept.values())
 
 
+TasteList = Annotated[list[TasteTerm], AfterValidator(normalize_list)]
+
+
 def unknown_terms(genres: Iterable[str] = (), instruments: Iterable[str] = ()) -> list[str]:
     """The typed genres and instruments whose canonical spelling is off-vocabulary."""
     return [
         term
         for name, terms in (("genres", genres), ("instruments", instruments))
         for term in terms
-        if canonical_taste_term(term) not in _VOCABS[name]
+        if canonical_taste_term(term) not in TASTE_VOCABS[name]
     ]
