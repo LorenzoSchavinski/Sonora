@@ -1,7 +1,7 @@
 """Prompt-content contract: for each planner flag, an assertion that the flag
 changes the rendered proposer or responder prompt; plus the profile prompts'
 language rules, the reply prompts' language line, the full rewrite's history
-blocks, and the taste vocabulary's lowercase constraint.
+blocks, and the genre tag cleanup.
 
 Assertions are on content fragments rather than whole sentences, over the real
 builder on stubbed lookups.
@@ -26,20 +26,14 @@ from app.llm.prompts.responder_prompt import (
     build_no_candidates_prompt,
     build_responder_prompt,
 )
-from app.llm.prompts.taste_vocab import (
-    ALL_GENRES,
-    ALL_INSTRUMENTS,
-    GENRES_BY_CATEGORY,
-    GENRES_CSV,
-    INSTRUMENTS_BY_CATEGORY,
-    INSTRUMENTS_CSV,
-)
+from app.llm.prompts.taste_vocab import GENRES_CSV, INSTRUMENTS_CSV
 from app.models.profile import UserProfile
 from app.models.profile_proposal import ProfileProposal
 from app.services.candidate_roles import EXPLICIT_GENRE_MATCH
 from app.services.constraints import ConstraintSet, build_constraints
 from app.services.constraints import hints, seed_resolution
 from app.services.constraints.model import GroundingContext
+from app.services.genre_tags import clean_tags
 from app.services.memory_service import MemoryService
 from app.services.planner import PlanDecision, PlanFlags, ScopedValues
 from tests._profile_helpers import delivered_reply, ensure_user
@@ -56,7 +50,8 @@ USER_MESSAGE = "me recomenda algo"
 K_DELIVER = 5
 PROFILE_FEATURES = (
     '{"genres": ["J-Rock", "Symphonic Metal"], "artists_core": ["Ave Mujica"], '
-    '"instruments": ["guitar"], "avoid": ["pagode"]}'
+    '"instruments": ["guitar"], "avoid": ["pagode"], '
+    '"recommendation_brief": "90s dream pop."}'
 )
 
 # The MB index the tables resolve against. Anything absent from it answers
@@ -139,8 +134,9 @@ PROPOSER_INVARIANTS = (
 PROPOSER_CASES = (
     Case(
         id="similar_to_artists",
-        desc="the seed's genre/tag space grounds the proposal and the seed "
-             "itself is prohibited",
+        desc="the seed's genre/tag space grounds the proposal, the seed itself "
+             "is prohibited, and the taste stays as a tie-breaker under one "
+             "seed-led instruction, never a competing steer",
         flags={"similar_to_artists": ["Slowdive"]},
         profile=True,
         must=(
@@ -150,8 +146,18 @@ PROPOSER_CASES = (
             'genres: "shoegaze"',
             'Effective genre space: "shoegaze", "dream pop".',
             'Seed artists are also prohibited as recommendations: "Slowdive"',
+            "in brief: 90s dream pop.",
+            'genres they listen to: "j-rock", "symphonic metal"',
+            'instruments in the music they listen to: "guitar"',
+            'artists they already listen to: "Ave Mujica"',
+            "The seeds above lead",
+            "only breaks ties",
         ),
-        must_not=("Listener profile", "j-rock", "[unresolved]"),
+        must_not=(
+            "[unresolved]",
+            "Propose tracks that fit this taste",
+            "prefer their stylistic neighbors",
+        ),
     ),
     Case(
         id="similar_to_artists_unresolved",
@@ -268,10 +274,11 @@ PROPOSER_CASES = (
     ),
     Case(
         id="exclude_genres",
-        desc="an excluded genre is restated to the proposer as a hard restriction",
+        desc="an excluded genre and the profile avoid are restated to the proposer "
+             "as hard restrictions",
         flags={"exclude_genres": ["rap"]},
         profile=True,
-        must=('Excluded genres: "rap".',),
+        must=('Excluded genres: "rap".', 'Listener avoids (never propose): "pagode".'),
     ),
 )
 
@@ -282,7 +289,8 @@ PROPOSER_CASES = (
 # evidence it carries, the pick restriction, and the reply-language rule.
 RESPONDER_INVARIANTS = (
     USER_MESSAGE,
-    "CANDIDATES (ranked, best first):",
+    "CANDIDATES (ranked, best first",
+    "[artist genres] describe the artist",
     '1. "Song A" — Artist A (2020)',
     "[genres:rock, indie rock]",
     "[country:BR]",
@@ -675,26 +683,13 @@ def test_profile_rewrite_prompt_renders_accepted_changes_as_their_lines():
     assert _block(user, "accepted_changes") == ["+ jazz", "- rock", "ADDED:", '+ "blues"']
 
 
-# -- taste vocabulary: the lowercase constraint --------------------------------
+# -- genre tags: the noise rule ------------------------------------------------
 
-def test_taste_vocabulary_and_profile_prompt_terms_are_lowercase():
-    category_names = [
-        category
-        for vocabulary in (GENRES_BY_CATEGORY, INSTRUMENTS_BY_CATEGORY)
-        for category in vocabulary
-    ]
-    category_terms = [
-        term
-        for vocabulary in (GENRES_BY_CATEGORY, INSTRUMENTS_BY_CATEGORY)
-        for terms in vocabulary.values()
-        for term in terms
-    ]
-    assert all(
-        term == term.lower()
-        for term in [*category_names, *ALL_GENRES, *ALL_INSTRUMENTS, *category_terms]
-    )
-    assert GENRES_CSV == GENRES_CSV.lower()
-    assert INSTRUMENTS_CSV == INSTRUMENTS_CSV.lower()
+def test_clean_tags_drops_the_artist_self_tag_and_junk_but_keeps_off_vocabulary_tags():
+    """A band named like a genre must not tag itself into that genre; tags off
+    the vocabulary still pass, in source order without repeats."""
+    tags = ["Shoegaze", "hip-hop", "Radiohead", "synthpop", " ", "--", "shoegaze"]
+    assert clean_tags(tags, "radiohead") == ["shoegaze", "hip-hop", "synthpop"]
 
 
 # -- planner prompt: listener text cannot forge a context tag ------------------

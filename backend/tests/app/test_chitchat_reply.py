@@ -81,7 +81,7 @@ async def test_plain_text_reply_uses_the_chitchat_params_and_no_schema(primary_l
     assert await _reply(db, language="pt-BR") == "Oi! Como posso ajudar?"
 
     call = fake.calls[0]
-    assert (call["temperature"], call["max_tokens"]) == (0.7, 256)
+    assert (call["temperature"], call["max_tokens"]) == (0.7, 1024)
     assert call["response_format"] is None
     assert "Write the message in Brazilian Portuguese" in call["messages"][0].content
 

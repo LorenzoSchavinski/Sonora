@@ -4,7 +4,6 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Sequence
-from contextlib import nullcontext as _nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -19,7 +18,6 @@ from app.catalog.text_normalize import normalize_dedup_key
 from app.config import get_settings
 from app.llm.prompts.responder_prompt import ShortageFacts
 from app.models.conversation import Conversation
-from app.models.profile import UserProfile
 from app.services import conversation_service, ranker_v2, responder
 from app.services.artist_discography import more_by_artist_proposals
 from app.services.candidate_roles import (
@@ -34,6 +32,7 @@ from app.services.constraints import ConstraintSet
 from app.services.constraints.model import BUILDER_TIMEOUT, MemorySnapshot
 from app.services.fuzzy_genre import any_overlap
 from app.services.gates import apply_gates, genre_vector
+from app.services.genre_tags import clean_tags
 from app.services.memory_service import MemoryService
 from app.services.output_validation import (
     RepairedPick,
@@ -46,7 +45,6 @@ from app.services.planner import PlanDecision
 from app.services.proposer import (
     ProposalBatch,
     ProposerFailure,
-    propose_raw_tracks,
     propose_tracks,
 )
 from app.services.reply_text import text
@@ -62,13 +60,10 @@ from app.services.shortage_causes import (
     technical_cause,
 )
 from app.services.request_telemetry import (
-    RAW_LLM,
     DeliveredTrack,
     PoolTrack,
     ProfileGenreOverlap,
     RequestRecord,
-    apply_arm,
-    persisting,
 )
 
 
@@ -189,12 +184,6 @@ async def generate_recommendations(
         record = RequestRecord()
     final_limit = _clamp_limit(limit)
     memory = MemoryService(db)
-    if apply_arm(record, RAW_LLM):
-        return await _recommend_raw_llm(
-            message, constraints, final_limit, memory, profile_id, db,
-            record=record, conversation=conversation, outbox=outbox,
-            preferred_catalog=preferred_catalog,
-        )
     funnel = record.funnel
     proposer_counts: dict[str, int] = {}
     source_counts: dict[str, int] = {}
@@ -375,7 +364,7 @@ async def _finalize_delivery(
     profile_id: int,
     db: AsyncSession,
     conversation_id: int,
-    message_id: int | None,
+    message_id: int,
     items: list[dict],
     recommendations: list[dict],
     *,
@@ -384,7 +373,7 @@ async def _finalize_delivery(
     """Commit only the durable enqueue of what hangs off a reply already in the
     transcript, after response evidence is complete."""
     record.set_response_delivery(items)
-    with record.stage("persist") if persisting(record) else _nullcontext():
+    with record.stage("persist"):
         await record.finalize(
             profile_id=profile_id,
             db=db,
@@ -440,82 +429,6 @@ async def _finish_v2(
     return await _deliver_v2(
         user_message, constraints, response, source_counts, memory, profile_id, db,
         ranked=ranked, record=record, conversation=conversation, outbox=outbox,
-    )
-
-
-async def _recommend_raw_llm(
-    user_message: str,
-    constraints: ConstraintSet,
-    limit: int,
-    memory: MemoryService,
-    profile_id: int,
-    db: AsyncSession,
-    *,
-    record: RequestRecord,
-    conversation: Conversation,
-    outbox,
-    preferred_catalog: str | None,
-) -> dict:
-    """The raw_llm arm: the model's picks in its own order, verified and enriched
-    only to be measured. Gates are counted, never applied; no ranker or responder."""
-    funnel = record.funnel
-    profile = await db.get(UserProfile, profile_id)
-    try:
-        with record.stage("proposer"):
-            batch = await propose_raw_tracks(
-                user_message, profile.profile_text, k_deliver_for(limit), record
-            )
-    except ProposerFailure as exc:
-        logger.warning("[recommend-raw] proposer failed: %s", exc)
-        funnel.update(_proposer_failure_counts())
-        candidates: list[CandidateTrack] = []
-    else:
-        funnel.update(_proposer_drop_counts(batch))
-        if batch.tracks:
-            focus = constraints.gates.focus_artist
-            storefront_country = focus.country if focus is not None else None
-            with record.stage("verification"):
-                verification = await verify_proposals(
-                    batch.tracks,
-                    enabled_providers(),
-                    per_name_limit=5,
-                    record=record,
-                    storefront_country=storefront_country,
-                    preferred=preferred_catalog,
-                )
-            candidates = verification.candidates
-            funnel.update(_verification_counts(len(batch.tracks), verification))
-        else:
-            candidates = []
-            funnel.update(_empty_verification_counts())
-    if candidates:
-        record.defer_enrichment_cache = True
-        with record.stage("enrichment"):
-            await enrich_candidates(candidates, db, record)
-        _, would_gate = apply_gates(
-            candidates,
-            constraints.gates,
-            constraints.ranker,
-            constraints.ranker_context,
-        )
-        funnel["raw_would_gate"] = sum(would_gate.values())
-        for reason, count in would_gate.items():
-            funnel[f"raw_would_gate_{reason}"] = count
-    else:
-        cause = technical_cause(constraints, funnel)
-        if cause is not None:
-            record.degraded = True
-            record.outcome = "error"
-            record.error = cause
-    response = _V2Response(
-        picks=[RepairedPick(candidate, justification="") for candidate in candidates],
-        summary="",
-        counts={"delivered": len(candidates)},
-    )
-    return await _deliver_v2(
-        user_message, constraints, response, _source_counts(candidates), memory,
-        profile_id, db, ranked=(), record=record, conversation=conversation,
-        outbox=outbox,
     )
 
 
@@ -581,12 +494,8 @@ async def _deliver_v2(
     ]
     # Before the enqueue: the transcript must outlive a failure to enqueue what
     # hangs off it, and the reply's id is what those rows key on.
-    message_id = (
-        await conversation_service.record_turn(
-            db, conversation, user_message, response.summary
-        )
-        if persisting(record)
-        else None
+    message_id = await conversation_service.record_turn(
+        db, conversation, user_message, response.summary
     )
     try:
         await _finalize_delivery(
@@ -757,7 +666,9 @@ async def _respond_v2(
             core_context=constraints.ranker_context,
             novelty=constraints.ranker.novelty,
             genre_targets=constraints.ranker.target_genres,
-            resolved_seed_labels=_resolved_seed_labels(constraints),
+            resolved_seed_labels={
+                label for label, _ in _resolved_seed_evidence(constraints)
+            },
         )
     counts.update(repair.counts)
     if not repair.picks:
@@ -949,43 +860,15 @@ def _resolved_seed_evidence(
     for artist in constraints.grounding.seed_artists:
         if artist.resolved:
             evidence.append(
-                (
-                    artist.name,
-                    {
-                        value.strip().lower()
-                        for value in (*artist.genres, *artist.tags)
-                        if value.strip()
-                    },
-                )
+                (artist.name, set(clean_tags([*artist.genres, *artist.tags], artist.name)))
             )
     for song in constraints.grounding.seed_songs:
         if song.resolved:
             label = song.canonical_title or song.query_title
             if song.artist_name:
                 label += f" by {song.artist_name}"
-            evidence.append(
-                (
-                    label,
-                    {value.strip().lower() for value in song.tag_vector if value.strip()},
-                )
-            )
+            evidence.append((label, set(clean_tags(song.tag_vector, song.artist_name))))
     return evidence
-
-
-def _resolved_seed_labels(constraints: ConstraintSet) -> set[str]:
-    labels = {
-        artist.name
-        for artist in constraints.grounding.seed_artists
-        if artist.resolved
-    }
-    for song in constraints.grounding.seed_songs:
-        if not song.resolved:
-            continue
-        label = song.canonical_title or song.query_title
-        if song.artist_name:
-            label += f" by {song.artist_name}"
-        labels.add(label)
-    return labels
 
 
 def _stamp_responder_roles(
@@ -1076,7 +959,6 @@ def _candidate_to_recommendation(cand: CandidateTrack, reason: str) -> dict:
         # external_url is NOT NULL on the row; catalog searches may omit it.
         "external_url": cand.external_url or "",
         "explanation": reason,
-        # Plain genres plus the full vector, tags included, so a tag-driven
-        # exposure reaches the genre axis the ranker probes.
+        # Raw genres plus the full lowercased vector, so tag-driven exposure reaches the ranker.
         "genres": [*cand.genres, *genre_vector(cand)],
     }

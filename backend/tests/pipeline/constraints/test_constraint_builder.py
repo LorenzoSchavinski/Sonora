@@ -265,20 +265,27 @@ async def test_avoid_conflict_asks_before_any_lookup(db, catalog, memory):
 
 
 async def test_a_lifted_avoid_term_leaves_the_rest_gating(db, catalog, memory):
-    """The confirmed term alone leaves the gate for this turn; the profile keeps it."""
-    profile = UserProfile(user_id=SESSION, taste_features=AVOID_FEATURES)
-    db.add(profile)
-    await db.flush()
-    profile_id = profile.id
-
-    out = await _build(
-        _decision(genres_wanted=ScopedValues(values=["pagode"])),
-        profile_id, memory, lifted_avoid="pagode",
+    """The confirmed term alone leaves the gate for this turn, and no prompt line
+    states it as avoided; the profile keeps it."""
+    features = json.loads(AVOID_FEATURES) | {"genres": ["samba"]}
+    profile_id = await _store_profile(db, json.dumps(features))
+    await _proposal(
+        db, profile_id, "chat", "accepted", "+ avoid: pagode", datetime.now(timezone.utc),
+        {"added": [], "removed": [], "features": {"avoid": {"add": ["pagode"], "remove": []}}},
     )
+    decision = _decision(genres_wanted=ScopedValues(values=["pagode"]))
+
+    out = await _build(decision, profile_id, memory, lifted_avoid="pagode")
 
     assert isinstance(out, ConstraintSet)
     assert out.gates.avoid == ["sertanejo"]
     assert out.ranker.target_genres == ["pagode"]
+    assert "now avoids: pagode" not in out.proposer.recent_feedback
+    avoid_line = next(
+        line for line in build_proposer_prompt(decision, out).splitlines()
+        if line.startswith("Listener avoids")
+    )
+    assert "pagode" not in avoid_line
     db.expire_all()
     stored = await profile_service.get_profile(db, SESSION)
     assert json.loads(stored.taste_features)["avoid"] == ["pagode", "sertanejo"]
@@ -542,7 +549,7 @@ async def test_ranker_context_carries_profile_and_exposure(db, catalog, memory):
 
 async def test_song_tag_vector_folds_lastfm_track_tags(catalog, memory):
     """The tag vector is MB recording tags plus Last.fm track tags, deduped, and
-    the folded vector feeds target-genre precedence."""
+    the folded vector feeds target-genre precedence in that order."""
     catalog.recordings["karma police"] = _recording_row(
         "Karma Police", "Radiohead", 3, genres=["art rock"]
     )
@@ -809,8 +816,9 @@ async def test_accepted_changes_ride_with_the_profile_until_a_rewrite_folds_them
 ):
     """A chat proposal or a hand edit moves display_text and the taste lists, so
     its summary lines and its spelled-out list moves reach the proposer beside the
-    lagging profile. A rewrite anchors older ones off and a rejection changed
-    nothing. Novelty drops them with the rest of the profile grounding."""
+    lagging profile. A rewrite anchors older ones off, a rejection changed
+    nothing, and an avoid the profile holds is left to the hard avoid line.
+    Novelty drops them with the rest of the profile grounding."""
     profile_id = await _store_profile(db)
     assert (await _build(_decision(), profile_id, memory)).proposer.recent_feedback == []
 
@@ -825,6 +833,13 @@ async def test_accepted_changes_ride_with_the_profile_until_a_rewrite_folds_them
         },
     )
     await _proposal(
+        db, profile_id, "chat", "accepted", "+ Strong preference against pagode\n+ avoid: pagode", now,
+        {
+            "added": ["Strong preference against pagode"], "removed": [],
+            "features": {"avoid": {"add": ["pagode"], "remove": []}},
+        },
+    )
+    await _proposal(
         db, profile_id, "edit", "accepted", "+ blues\n+ genres: blues", now,
         {"added": ["blues"], "removed": [], "features": {"genres": {"add": ["blues"], "remove": []}}},
     )
@@ -832,18 +847,22 @@ async def test_accepted_changes_ride_with_the_profile_until_a_rewrite_folds_them
 
     out = await _build(_decision(), profile_id, memory)
     assert out.proposer.recent_feedback == [
-        "+ jazz", "- rock", "now likes genre: jazz", "now avoids: pagode",
+        "+ jazz", "- rock", "now likes genre: jazz",
+        "+ Strong preference against pagode",
         "+ blues", "now likes genre: blues",
     ]
+    # The accepted avoids are already the profile's, so only the hard line states them.
+    text = build_proposer_prompt(_decision(), out)
+    assert text.count("Listener avoids") == 1
+    assert "now avoids: pagode" not in text
 
     novelty_out = await _build(_decision(wants_novelty=True), profile_id, memory)
     assert novelty_out.proposer.recent_feedback == []
 
 
-async def test_seed_grounding_falls_back_to_or_replaces_the_profile(db, catalog, memory):
+async def test_unresolved_seeds_fall_back_to_the_profile(db, catalog, memory):
     """With every seed unresolved and nothing else grounding the turn, the
-    proposer proceeds profile-grounded rather than ungrounded; with a seed
-    resolved, the seed's own genres take over and the profile section drops."""
+    proposer proceeds profile-grounded rather than ungrounded."""
     profile_id = await _store_profile(db)
     decision = _decision(similar_to_artists=["Obscure Band"])
     out = await _build(decision, profile_id, memory)
@@ -853,16 +872,7 @@ async def test_seed_grounding_falls_back_to_or_replaces_the_profile(db, catalog,
     text = build_proposer_prompt(decision, out)
     assert "The named seed references were not resolved" in text
     assert 'genres they listen to: "j-rock", "symphonic metal"' in text
-
-    catalog.artists["slowdive"] = _artist_row("Slowdive", 4, genres=["shoegaze"])
-    resolved_decision = _decision(similar_to_artists=["Slowdive"])
-    resolved_out = await _build(resolved_decision, profile_id, memory)
-    assert resolved_out.ranker.target_genres == ["shoegaze"]
-    assert resolved_out.proposer.profile_genres == []
-
-    resolved_text = build_proposer_prompt(resolved_decision, resolved_out)
-    assert "Resolved artist seeds:" in resolved_text
-    assert "Listener profile" not in resolved_text
+    assert "The seeds above lead" not in text
 
 
 async def test_novelty_departure_and_exclusive_gate_both_keep_the_profile_subordinate(

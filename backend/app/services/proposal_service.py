@@ -27,7 +27,6 @@ from app.services.profile_service import (
     feature_lists,
     stored_features,
 )
-from app.services.request_telemetry import RequestRecord
 from app.services.taste_lists import UnknownTermsError, normalize_list, unknown_terms
 from app.utc_time import utc_now
 
@@ -234,7 +233,6 @@ class ProposalService:
         proposal_id: int,
         accept: bool,
         edited: EditedValues | None,
-        record: RequestRecord | None,
     ) -> ProfileProposal:
         """Resolve a pending proposal: reject, or apply its (edited) values
         through the profile CAS. Commit is the caller's."""
@@ -262,7 +260,7 @@ class ProposalService:
             values = await _merge_edited(values, edited, profile, stored_diff(proposal))
             # The stored diff is the LLM's; the edit may have dropped parts of it.
             proposal.diff = json.dumps(_applied_diff(profile, values).as_json())
-        await apply_update(self.db, profile, values, record, commit=False)
+        await apply_update(self.db, profile, values, commit=False)
         proposal.status = "accepted"
         proposal.resolved_at = utc_now()
         return proposal

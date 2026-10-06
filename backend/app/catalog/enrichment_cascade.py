@@ -107,7 +107,10 @@ async def enrich_track(track: dict[str, Any]) -> tuple[dict[str, Any], dict[str,
 def _merge_fields(track: dict[str, Any], result: dict[str, Any]) -> list[str]:
     extras: list[str] = []
     for field in _LIST_FIELDS:
-        values = result.get(field) or []
+        values = list(result.get(field) or [])
+        # A playlist profile reads taste, so MB's artist-level lists join the track's.
+        if field in mb_lookup.ARTIST_LEVEL:
+            values += result.get(mb_lookup.ARTIST_LEVEL[field]) or []
         if not values:
             continue
         if _extend_unique(track, field, values):

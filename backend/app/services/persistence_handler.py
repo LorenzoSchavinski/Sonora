@@ -14,18 +14,15 @@ from app.models.enrichment_cache import (
     CACHE_PROVENANCE_SOURCES,
     EnrichmentCache,
 )
-from app.models.persistence_job import PersistenceJob
+from app.models.persistence_job import PERSISTENCE_PAYLOAD_VERSION, PersistenceJob
 from app.services.memory_service import MemoryService
 from app.services.persistence_outbox import MalformedPayloadError
 from app.services.request_telemetry import validate_durable_telemetry_payload
 
 _V2_KINDS = frozenset({"assistant_response", "assistant_recommendation_response"})
-_CACHE_RECORD_FIELDS = frozenset(
-    {"genres", "tags", "country", "release_year", "instruments", "bpm"}
-)
-_CACHE_PROVENANCE_FIELDS = frozenset(
-    {"genres", "tags", "country", "release_year", "instruments"}
-)
+_CACHE_LIST_FIELDS = ("genres", "tags", "artist_genres", "artist_tags", "instruments")
+_CACHE_PROVENANCE_FIELDS = frozenset({*_CACHE_LIST_FIELDS, "country", "release_year"})
+_CACHE_RECORD_FIELDS = frozenset({*_CACHE_PROVENANCE_FIELDS, "bpm"})
 _RECOMMENDATION_FIELDS = frozenset(
     {
         "source",
@@ -95,7 +92,7 @@ def _cache_payload(value: Any, index: int) -> dict[str, Any]:
         raise MalformedPayloadError(
             f"enrichment_cache[{index}].record has an invalid shape"
         )
-    for name in ("genres", "tags", "instruments"):
+    for name in _CACHE_LIST_FIELDS:
         raw = record[name]
         if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
             raise MalformedPayloadError(
@@ -173,8 +170,9 @@ def _v2_payload(job: PersistenceJob) -> dict[str, Any]:
     }
     if set(payload) != required:
         raise MalformedPayloadError("persistence payload v2 has invalid fields")
-    if type(payload["schema_version"]) is not int or payload["schema_version"] != 2:
-        raise MalformedPayloadError("persistence payload schema version is not v2")
+    version = payload["schema_version"]
+    if type(version) is not int or version != PERSISTENCE_PAYLOAD_VERSION:
+        raise MalformedPayloadError("persistence payload schema version is unsupported")
     kind = _string(payload["kind"], "kind", allow_empty=False)
     if kind not in _V2_KINDS:
         raise MalformedPayloadError("persistence payload kind is invalid")
@@ -206,7 +204,7 @@ def _v2_payload(job: PersistenceJob) -> dict[str, Any]:
 
 
 def _validated_payload(job: PersistenceJob) -> dict[str, Any]:
-    if job.payload_schema_version == 2:
+    if job.payload_schema_version == PERSISTENCE_PAYLOAD_VERSION:
         return _v2_payload(job)
     raise MalformedPayloadError(
         f"unsupported persistence payload schema {job.payload_schema_version}"

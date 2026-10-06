@@ -181,6 +181,9 @@ class CandidateTrack:
     genres: list[str] = field(default_factory=list)
     styles: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
+    # MusicBrainz artist-level evidence, apart from the track's own genres and tags.
+    artist_genres: list[str] = field(default_factory=list)
+    artist_tags: list[str] = field(default_factory=list)
     instruments: list[str] = field(default_factory=list)
     rank_score: float = 0.0
     primary_artist: str | None = None

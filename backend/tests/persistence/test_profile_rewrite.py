@@ -15,7 +15,6 @@ from app.services.profile_diff import ProfileDiff
 from app.services.profile_rewrite import ProfileRewriter
 from app.services.profile_service import ProfileUpdate
 from app.services.proposal_service import ProposalService
-from app.services.request_telemetry import NO_PERSIST, RequestRecord, requested
 from tests._profile_helpers import ScriptedLLM, delivered_reply, rock_profile
 
 SESSION = "rewrite-trigger"
@@ -318,22 +317,4 @@ async def test_a_profile_edited_mid_rewrite_leaves_the_rewrite_unapplied(db, mon
         .where(UserProfile.user_id == SESSION)
     )
     assert stored.one() == ("likes rock", "edited elsewhere")
-    assert await db.scalar(select(func.count()).select_from(ProfileProposal)) == 0
-
-
-async def test_a_no_persist_run_spends_no_profile_call(db, monkeypatch):
-    """A run that may not write must not pay for a rewrite it would throw away."""
-    llm = ScriptedLLM([])
-    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    profile_id = await _profile(db)
-    await _rate(db, profile_id, 1)
-
-    outcome = await ProfileRewriter(db).run(
-        profile_id, RequestRecord(arms=requested(NO_PERSIST))
-    )
-
-    assert outcome.applied is False
-    assert llm.prompts == []
-    stored = await profile_service.get_profile(db, SESSION)
-    assert (stored.profile_text, stored.profile_version) == ("likes rock", 1)
     assert await db.scalar(select(func.count()).select_from(ProfileProposal)) == 0

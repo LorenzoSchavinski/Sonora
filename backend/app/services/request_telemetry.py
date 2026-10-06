@@ -1,6 +1,6 @@
 """Per-request measurement record, threaded explicitly rather than via a ContextVar
 that `asyncio.create_task` would copy into detached tasks. One emitted JSON row
-per request; payload keys are only added, never renamed, so rows aggregate.
+per request.
 """
 from __future__ import annotations
 
@@ -20,12 +20,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.llm.fallback_telemetry import drain_counts, reset_fallback_counts
 from app.llm.roles import fallback_assignment, role_assignment
 from app.logging_config import TELEMETRY_LOGGER
+from app.models.persistence_job import PERSISTENCE_PAYLOAD_VERSION
 
 logger = logging.getLogger(__name__)
 _telemetry = logging.getLogger(TELEMETRY_LOGGER)
 
-TELEMETRY_SCHEMA_VERSION = 3
-PERSISTENCE_PAYLOAD_VERSION = 2
+TELEMETRY_SCHEMA_VERSION = 4
 _TELEMETRY_PAYLOAD_FIELDS = frozenset(
     {
         "schema_version",
@@ -43,7 +43,6 @@ _TELEMETRY_PAYLOAD_FIELDS = frozenset(
         "planner_action",
         "conflict_override",
         "planner_flags",
-        "arms",
         "delivered_sources",
         "profile_genre_overlap",
         "candidate_pool",
@@ -68,26 +67,6 @@ def _remember_emitted(request_id: str) -> None:
     _emitted_request_id_order.append(request_id)
     while len(_emitted_request_id_order) > _EMITTED_IDS_MAX:
         _emitted_request_ids.discard(_emitted_request_id_order.popleft())
-
-
-# Comparator arms and the no-persist switch, named here because the record is
-# the only thing their sites share.
-# Reduces the proposer prompt to request, profile, restrictions and contract.
-PROPOSER_MINIMAL = "proposer_minimal"
-# External related-artist hints are not gathered.
-HINTS_OFF = "hints_off"
-# The naive baseline: the proposer's own picks from request and profile alone,
-# delivered as verified, with gates counted but never applied.
-RAW_LLM = "raw_llm"
-# Not a comparator arm: suppresses every write on the request path so a run does
-# not mutate the state it measures. Reads are untouched — see `persisting`.
-NO_PERSIST = "no_persist"
-
-
-def requested(*names: str) -> dict[str, bool]:
-    """The `arms` field for a request asking for `names`; see RequestRecord.arms
-    for what the False means."""
-    return dict.fromkeys(names, False)
 
 
 @dataclass(frozen=True)
@@ -257,9 +236,6 @@ class RequestRecord:
     # question, telling it apart from one the planner itself emitted.
     conflict_override: str | None = None
     planner_flags: list[str] = field(default_factory=list)
-    # Three states: absent when the arm was not asked for, False when it was and
-    # the site it switches never ran, True when it applied — see `apply_arm`.
-    arms: dict[str, bool] = field(default_factory=dict)
     tracks: list[DeliveredTrack] = field(default_factory=list)
     candidate_pool: list[PoolTrack] = field(default_factory=list)
     # The v2 response path opts into outbox deferral; direct enrichment callers
@@ -276,7 +252,6 @@ class RequestRecord:
     )
     database_persistence: dict[str, Any] = field(
         default_factory=lambda: {
-            "mode": "persist",
             "status": "not_started",
             "error": None,
         }
@@ -293,8 +268,6 @@ class RequestRecord:
         """Start a fresh task-local telemetry scope for every request record."""
         if self.started is None:
             self.started = self.clock()
-        if NO_PERSIST in self.arms:
-            self.arms[NO_PERSIST] = True
         reset_fallback_counts()
 
     @property
@@ -335,14 +308,6 @@ class RequestRecord:
         finally:
             section = self.substages.setdefault(stage, {})
             section.setdefault(name, SubTiming()).add(self.clock() - start)
-
-    def apply_arm(self, name: str) -> bool:
-        """Whether `name` is switched on here, marking it as having applied.
-        Call at the site the arm changes, past whatever makes it reachable."""
-        if name not in self.arms:
-            return False
-        self.arms[name] = True
-        return True
 
     def llm_stage(self, role: str) -> LLMStage:
         """The role's retry accounting, created on first use and mutated in
@@ -393,7 +358,6 @@ class RequestRecord:
         """Record a durable enqueue failure without exposing its cause. Emits
         immediately, so the route's later ``failed(exc)`` never reaches the row."""
         self.database_persistence = {
-            "mode": "persist",
             "status": "enqueue_failed",
             "error": "durable persistence enqueue failed",
         }
@@ -467,7 +431,6 @@ class RequestRecord:
             "planner_action": self.planner_action,
             "conflict_override": self.conflict_override,
             "planner_flags": self.planner_flags,
-            "arms": self.arms,
             "delivered_sources": self.delivered_sources,
             "profile_genre_overlap": (
                 asdict(self.profile_genre_overlap) if self.profile_genre_overlap else None
@@ -513,9 +476,9 @@ class RequestRecord:
     async def finalize(
         self,
         *,
-        profile_id: int | None = None,
-        db: AsyncSession | None = None,
-        persistence_payload: Mapping[str, Any] | None = None,
+        profile_id: int,
+        db: AsyncSession,
+        persistence_payload: Mapping[str, Any],
         outbox=None,
     ):
         """Finalize response evidence and enqueue its durable persistence job.
@@ -529,26 +492,7 @@ class RequestRecord:
         if self._finalized:
             return None
 
-        if NO_PERSIST in self.arms:
-            self.arms[NO_PERSIST] = True
-            self.database_persistence = {
-                "mode": "no_persist",
-                "status": "skipped",
-                "error": None,
-            }
-            self.persistence_state = "skipped"
-            self.telemetry_state = "pending"
-            self.freeze()
-            self._update_frozen_lifecycle()
-            self._finalized = True
-            self.emit(strict=True)
-            return None
-
-        if profile_id is None or persistence_payload is None:
-            raise ValueError("persist finalization needs a profile and payload")
-
         self.database_persistence = {
-            "mode": "persist",
             "status": "pending",
             "error": None,
         }
@@ -571,8 +515,6 @@ class RequestRecord:
             "telemetry": frozen,
         }
         try:
-            if db is None:
-                raise PersistenceEnqueueError("durable persistence enqueue needs a session")
             if outbox is None:
                 outbox = get_bound_outbox(db) or get_configured_outbox()
             # The outbox must already be running: lifespan starts it before any
@@ -587,14 +529,13 @@ class RequestRecord:
         except BaseException as enqueue_error:
             # BaseException, not Exception: emit() short-circuits on a "pending"
             # persistence_state, so a cancelled request would emit no row at all.
-            if db is not None:
-                try:
-                    await db.rollback()
-                except Exception as rollback_error:
-                    logger.warning(
-                        "persistence enqueue rollback failed: %s",
-                        type(rollback_error).__name__,
-                    )
+            try:
+                await db.rollback()
+            except Exception as rollback_error:
+                logger.warning(
+                    "persistence enqueue rollback failed: %s",
+                    type(rollback_error).__name__,
+                )
             cancelled = isinstance(enqueue_error, asyncio.CancelledError)
             # Ambiguous commit: a cancellation or driver timeout can fire after
             # the INSERT committed, so read back before declaring failure.
@@ -640,15 +581,15 @@ class RequestRecord:
         """The batch harness's row for this request."""
         return self._frozen_payload or self._payload_dict()
 
-    def emit(self, *, strict: bool = False) -> bool:
+    def emit(self) -> bool:
         """One JSON line per request; data, not a log message. Guarded because
-        callers emit from a `finally`, unless `strict` asks it to raise."""
+        callers emit from a `finally`."""
         try:
             if self.persistence_state == "pending":
                 return False
             self.telemetry_state = "emitted"
             self._update_frozen_lifecycle()
-            emitted = _emit_payload_once(self.payload(), strict=strict)
+            emitted = _emit_payload_once(self.payload(), strict=False)
             if not emitted:
                 self.telemetry_state = "failed"
                 self._update_frozen_lifecycle()
@@ -656,8 +597,6 @@ class RequestRecord:
         except Exception:
             self.telemetry_state = "failed"
             self._update_frozen_lifecycle()
-            if strict:
-                raise
             logger.exception("telemetry row lost for request %s", self.request_id)
             return False
         finally:
@@ -693,7 +632,6 @@ async def emit_persistence_job(job) -> None:
             "persistence_state": job.state,
             "telemetry_state": "emitted",
             "database_persistence": {
-                "mode": "persist",
                 "status": persistence_status,
                 "error": None if persistence_succeeded else "durable persistence failed",
             },
@@ -720,15 +658,3 @@ def served(record: RequestRecord | None, role: str, *, by_fallback: bool = False
     reachable without a record."""
     if record is not None:
         record.served(role, by_fallback=by_fallback)
-
-
-def apply_arm(record: RequestRecord | None, name: str) -> bool:
-    """`RequestRecord.apply_arm`, same tolerance: no record is no arm, so every
-    direct caller stays on the default path."""
-    return record is not None and record.apply_arm(name)
-
-
-def persisting(record: RequestRecord | None) -> bool:
-    """Whether this request may write, i.e. NO_PERSIST is not switched on.
-    Guards every write on the request path; reads are untouched."""
-    return not apply_arm(record, NO_PERSIST)

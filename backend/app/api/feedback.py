@@ -15,7 +15,6 @@ from app.services.profile_rewrite import (
     rewrite_if_due,
     rewrite_response_fields,
 )
-from app.services.request_telemetry import RequestRecord, persisting
 from app.services.track_feedback import apply_track_feedback, apply_verdict_by_id
 
 logger = logging.getLogger(__name__)
@@ -48,7 +47,6 @@ async def _settle(
 ) -> dict:
     """Run the verdict write, any profile rewrite it triggers, and one commit.
     With announce_next, also whether the following verdict will rewrite."""
-    record = RequestRecord()
     try:
         feedback = await write
         # A row that is not this caller's to judge is 404, whatever the reason.
@@ -56,10 +54,9 @@ async def _settle(
             raise HTTPException(status_code=404, detail="No such recommendation for this session.")
 
         # Inline, so a rewrite this verdict triggers shares the single commit below.
-        outcome = await rewrite_if_due(db, profile_id, record)
+        outcome = await rewrite_if_due(db, profile_id)
         next_verdict = await next_verdict_fields(db, profile_id) if announce_next else {}
-        if persisting(record):
-            await db.commit()
+        await db.commit()
     except SQLAlchemyError as exc:
         logger.warning("feedback database unavailable: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail=_DATABASE_UNAVAILABLE) from exc

@@ -9,11 +9,10 @@ from app.services.constraints.model import (
     ResolvedArtist,
     ResolvedSong,
 )
+from app.services.genre_tags import clean_tags
 from app.services.planner import PlanDecision
 
 
-# The full active blocklist goes to the model even when a playlist import makes
-# it thousands of pairs; sorting only keeps the rendering deterministic.
 _HINT_SOURCE_ORDER = (
     "mb_tag_neighbors",
     "mb_relationships",
@@ -54,10 +53,12 @@ def _artist_context(artist: ResolvedArtist) -> str:
     if artist.resolved and artist.query != grounding_name:
         label += f" (request name {json.dumps(artist.query, ensure_ascii=False)})"
     details = [f"{label} [{'resolved' if artist.resolved else 'unresolved'}]"]
-    if artist.genres:
-        details.append(f"genres: {_quoted(artist.genres)}")
-    if artist.tags:
-        details.append(f"tags: {_quoted(artist.tags)}")
+    genres = clean_tags(artist.genres, artist.name)
+    tags = [t for t in clean_tags(artist.tags, artist.name) if t not in genres]
+    if genres:
+        details.append(f"genres: {_quoted(genres)}")
+    if tags:
+        details.append(f"tags: {_quoted(tags)}")
     if artist.country:
         details.append(f"country: {artist.country}")
     # A Discogs members list and a Last.fm bio can both be present; render both,
@@ -98,33 +99,32 @@ def _song_context(song: ResolvedSong) -> str:
     details = [
         f"{rendered_label} [{'; '.join(state_parts)}; request {json.dumps(request, ensure_ascii=False)}]"
     ]
-    if song.tag_vector:
-        details.append(f"tags: {_quoted(song.tag_vector)}")
+    tags = clean_tags(song.tag_vector, song.artist_name)
+    if tags:
+        details.append(f"tags: {_quoted(tags)}")
     if song.interpretation_note:
         details.append(f"interpretation: {song.interpretation_note}")
     return " ; ".join(details)
 
 
-def build_proposer_prompt(
-    plan: PlanDecision, constraints: ConstraintSet, *, minimal: bool = False
-) -> str:
+def build_proposer_prompt(plan: PlanDecision, constraints: ConstraintSet) -> str:
     """Proposer instructions and constraint context as one string; more_by_artist
-    skips the proposer. `minimal` keeps only request, profile, restrictions and contract."""
+    skips the proposer."""
     flags = plan.flags
     gates = constraints.gates
     ranker = constraints.ranker
     directives = constraints.proposer
     desired_count = min(max(directives.desired_count, 0), 30)
     profile_context = bool(
-        directives.profile_genres
+        directives.profile_brief
+        or directives.profile_genres
         or directives.profile_core_artists
         or directives.profile_instruments
         or directives.recent_feedback
     )
-    grounding = "the listener profile" if minimal else "the grounding"
     lines = [
         "You are the proposer in a music recommendation workflow.",
-        f"Name tracks for deterministic catalog verification using the request intent and {grounding} below.",
+        "Name tracks for deterministic catalog verification using the request intent and the grounding below.",
         "",
         "OUTPUT CONTRACT",
         'Your entire response must be exactly one JSON object with a single key "tracks" holding an array.',
@@ -132,14 +132,11 @@ def build_proposer_prompt(
         f"Return up to {desired_count} objects in the array.",
         'Each array object must have exactly these two keys: "artist" and "title".',
         'Both values must be non empty strings. Never add any other key inside an array object, explanation, or markdown.',
-    ]
-    if not minimal:
-        lines.append("Every item must be released, canonical, catalog-findable.")
-    lines.extend([
+        "Every item must be released, canonical, catalog-findable.",
         "Fewer items are allowed when fewer tracks satisfy all rules. Never pad the array.",
         "",
         "EFFECTIVE INTENT",
-    ])
+    ]
 
     if flags.similar_to_artists:
         lines.append(
@@ -197,28 +194,31 @@ def build_proposer_prompt(
     if directives.profile_grounded_only:
         lines.append("The named seed references were not resolved; keep them as explicit context.")
 
-    if minimal:
-        lines.append("")
-    else:
-        lines.extend(["", "GROUNDING CONTEXT"])
-        if constraints.grounding.seed_artists:
-            lines.append("Resolved artist seeds:")
-            lines.extend(
-                f"  {_artist_context(artist)}" for artist in constraints.grounding.seed_artists
-            )
-        if constraints.grounding.seed_songs:
-            lines.append("Resolved song seeds:")
-            lines.extend(
-                f"  {_song_context(song)}" for song in constraints.grounding.seed_songs
-            )
-        if not constraints.grounding.seed_artists and not constraints.grounding.seed_songs:
-            lines.append("No resolved seed context is available.")
+    lines.extend(["", "GROUNDING CONTEXT"])
+    if constraints.grounding.seed_artists:
+        lines.append("Resolved artist seeds:")
+        lines.extend(
+            f"  {_artist_context(artist)}" for artist in constraints.grounding.seed_artists
+        )
+    if constraints.grounding.seed_songs:
+        lines.append("Resolved song seeds:")
+        lines.extend(
+            f"  {_song_context(song)}" for song in constraints.grounding.seed_songs
+        )
+    if not constraints.grounding.seed_artists and not constraints.grounding.seed_songs:
+        lines.append("No resolved seed context is available.")
 
     if profile_context:
+        # One steer per turn: a resolved seed leads and the taste only breaks ties.
+        seeded = any(artist.resolved for artist in constraints.grounding.seed_artists) or any(
+            song.resolved for song in constraints.grounding.seed_songs
+        )
         lines.append(
             "Listener profile — the taste this listener has established. Context for "
             "judging fit, not a request and not a restriction:"
         )
+        if directives.profile_brief:
+            lines.append(f"  in brief: {directives.profile_brief}")
         if directives.profile_genres:
             lines.append(f"  genres they listen to: {_quoted(directives.profile_genres)}")
         if directives.profile_instruments:
@@ -227,27 +227,31 @@ def build_proposer_prompt(
                 f"{_quoted(directives.profile_instruments)}"
             )
         if directives.profile_core_artists:
-            core_artists = (
-                f"  artists they already listen to: {_quoted(directives.profile_core_artists)}"
+            # Most of what they already play is blocklisted, so these steer rather than target.
+            steer = (
+                "." if seeded
+                else ": prefer their stylistic neighbors and other artists in the same space."
             )
-            if not minimal:
-                # A reference point on purpose: most of what the listener already
-                # plays is on the blocklist, so targeting these wastes the proposal.
-                core_artists += (
-                    " — a reference point, not a target: prefer their stylistic neighbors"
-                    " and other artists in the same space."
-                )
-            lines.append(core_artists)
+            lines.append(
+                f"  artists they already listen to: {_quoted(directives.profile_core_artists)}"
+                f" — a reference point, not a target{steer}"
+            )
         if directives.recent_feedback:
             lines.append(
                 "  Recent confirmed changes (+ added line, - removed line), newer than the "
                 "profile they summarize; where they conflict, these win:"
             )
             lines.extend(f"    {line}" for line in directives.recent_feedback)
-        lines.append(
-            "  Propose tracks that fit this taste unless the intent above asks for "
-            "something else."
-        )
+        if seeded:
+            lines.append(
+                "  The seeds above lead: propose tracks in their stylistic space. This "
+                "taste only breaks ties between tracks that already fit the seeds."
+            )
+        else:
+            lines.append(
+                "  Propose tracks that fit this taste unless the intent above asks for "
+                "something else."
+            )
         if gates.genre_gate is not None or gates.country_gate is not None:
             # The profile reaches the proposer even under an exclusive gate, so the
             # gate is restated as the harder rule: drift costs the request its pool.
@@ -257,37 +261,38 @@ def build_proposer_prompt(
                 "already do. Never leave the gate to stay closer to the taste."
             )
 
-    if not minimal:
-        if constraints.grounding.hints:
-            lines.extend(
-                [
-                    "Related artist hints are low trust context only.",
-                    "They are unverified, may be wrong, and are optional stylistic context. They are never candidates or proof of catalog existence.",
-                ]
-            )
-            for hint in _ordered_hints(constraints.grounding.hints):
-                lines.append(f"  {hint.source} [{hint.trust} trust]: {_quoted(hint.names)}")
-        else:
-            lines.append("No related artist hints are available.")
+    if constraints.grounding.hints:
+        lines.extend(
+            [
+                "Related artist hints are low trust context only.",
+                "They are unverified, may be wrong, and are optional stylistic context. They are never candidates or proof of catalog existence.",
+            ]
+        )
+        for hint in _ordered_hints(constraints.grounding.hints):
+            lines.append(f"  {hint.source} [{hint.trust} trust]: {_quoted(hint.names)}")
+    else:
+        lines.append("No related artist hints are available.")
 
-        if constraints.degraded:
-            lines.extend([
-                "DEGRADED GROUNDING",
-                "The following lookup or enrichment limitations are binding context. "
-                "Do not treat missing grounding as verified evidence:",
-            ])
-            lines.extend(f"  {tag}" for tag in sorted(constraints.degraded))
-        else:
-            lines.append("No grounding degradation was recorded.")
+    if constraints.degraded:
+        lines.extend([
+            "DEGRADED GROUNDING",
+            "The following lookup or enrichment limitations are binding context. "
+            "Do not treat missing grounding as verified evidence:",
+        ])
+        lines.extend(f"  {tag}" for tag in sorted(constraints.degraded))
+    else:
+        lines.append("No grounding degradation was recorded.")
 
     excluded_artists = _merge_values(flags.exclude_artists)
-    lines.extend(["", "HARD RESTRICTIONS"])
-    if not minimal:
-        lines.append(
+    lines.extend(
+        [
+            "",
+            "HARD RESTRICTIONS",
             "Artist background context (marked \"background (unverified)\") may help you "
             "recognize an artist but is never a verified fact. Never assert it and never let "
-            "it appear in the output tracks."
-        )
+            "it appear in the output tracks.",
+        ]
+    )
     lines.append(f"Excluded artist names: {_quoted(excluded_artists)}.")
     lines.append(
         "An excluded artist means the track's primary credit. Do not reject a track "
@@ -321,6 +326,11 @@ def build_proposer_prompt(
 
     excluded_genres = _merge_values(flags.exclude_genres, gates.exclude_genres)
     lines.append(f"Excluded genres: {_quoted(excluded_genres)}. Do not propose a track that violates them.")
+    # Stated so the proposer doesn't spend slots on rejected terms.
+    lines.append(
+        f"Listener avoids (never propose): {_quoted(gates.avoid)}. "
+        "Each is a genre or an artist this listener rejected for good."
+    )
     if gates.genre_gate is not None:
         lines.append(
             "Exclusive genre gate: keep proposals within "
@@ -339,13 +349,16 @@ def build_proposer_prompt(
     else:
         lines.append("Country exclusions: none.")
 
-    blocklist_rule = "Every pair below is prohibited."
-    if not minimal:
-        blocklist_rule += (
-            " Compare proposals against the normalized artist key and canonical title key"
-            " before emitting them."
-        )
-    lines.extend(["", "ACTIVE BLOCKLIST", blocklist_rule, "artist_key | canonical_title_key"])
+    lines.extend(
+        [
+            "",
+            "ACTIVE BLOCKLIST",
+            "Every pair below is prohibited. Compare proposals against the normalized"
+            " artist key and canonical title key before emitting them.",
+            "artist_key | canonical_title_key",
+        ]
+    )
+    # Sorted only for deterministic rendering.
     if directives.active_blocklist:
         lines.extend(
             f"{json.dumps(artist, ensure_ascii=False)} | {json.dumps(title, ensure_ascii=False)}"
@@ -357,8 +370,8 @@ def build_proposer_prompt(
     lines.extend(
         [
             "",
-            f"Use the explicit intent, {'listener profile' if minimal else 'resolved grounding'},"
-            " and hard restrictions above. Return the JSON object now.",
+            "Use the explicit intent, resolved grounding, and hard restrictions above."
+            " Return the JSON object now.",
             '{"tracks":[{"artist":"Artist Name","title":"Track Title"}]}',
         ]
     )

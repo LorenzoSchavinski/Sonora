@@ -5,7 +5,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
 
-CACHE_PAYLOAD_VERSION = 3
+CACHE_PAYLOAD_VERSION = 4
 CACHE_PROVENANCE_SOURCES = frozenset({"musicbrainz", "lastfm", "deezer", "discogs"})
 
 

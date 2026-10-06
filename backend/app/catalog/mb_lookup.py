@@ -85,6 +85,8 @@ WITH picked AS (
         an.mbid::text AS artist_id,
         tags.genres,
         tags.tags,
+        tags.artist_genres,
+        tags.artist_tags,
         ac.country_name AS country,
         array_agg(DISTINCT ri.instrument_name) FILTER (
             WHERE ri.instrument_name IS NOT NULL
@@ -95,19 +97,26 @@ WITH picked AS (
     -- Recording tags and artist tags each fetched by an index lookup on their
     -- own PK column (recording_tag.recording, artist_tag.artist), correlated
     -- to this row — not a single join over the whole tag union, which forced
-    -- a nested loop across every recording/artist pair.
+    -- a nested loop across every recording/artist pair. Each list keeps its own
+    -- level and comes most-voted first, since every reader caps its head.
     LEFT JOIN LATERAL (
         SELECT
-            array_agg(DISTINCT n) FILTER (WHERE g.name IS NOT NULL) AS genres,
-            array_agg(DISTINCT n) FILTER (WHERE g.name IS NULL) AS tags,
+            array_agg(n ORDER BY votes DESC, n)
+                FILTER (WHERE NOT on_artist AND g.name IS NOT NULL) AS genres,
+            array_agg(n ORDER BY votes DESC, n)
+                FILTER (WHERE NOT on_artist AND g.name IS NULL) AS tags,
+            array_agg(n ORDER BY votes DESC, n)
+                FILTER (WHERE on_artist AND g.name IS NOT NULL) AS artist_genres,
+            array_agg(n ORDER BY votes DESC, n)
+                FILTER (WHERE on_artist AND g.name IS NULL) AS artist_tags,
             count(DISTINCT n) FILTER (WHERE g.name IS NOT NULL) + count(DISTINCT n) AS annotation_count
         FROM (
-            SELECT t.name AS n
+            SELECT t.name AS n, rt.count AS votes, false AS on_artist
             FROM musicbrainz.recording_tag rt
             JOIN musicbrainz.tag t ON t.id = rt.tag
             WHERE rt.recording = rn.recording_id AND rt.count > 0
             UNION ALL
-            SELECT t.name AS n
+            SELECT t.name AS n, at.count AS votes, true AS on_artist
             FROM musicbrainz.artist_tag at
             JOIN musicbrainz.tag t ON t.id = at.tag
             WHERE at.artist = rn.artist_id AND at.count > 0
@@ -129,7 +138,8 @@ WITH picked AS (
         )
       )
     GROUP BY rn.recording_id, rn.mbid, rn.name, an.name, an.mbid, ac.country_name,
-             tags.genres, tags.tags, tags.annotation_count
+             tags.genres, tags.tags, tags.artist_genres, tags.artist_tags,
+             tags.annotation_count
     ORDER BY annotation_count DESC, rn.recording_id
     LIMIT 1
 )
@@ -267,6 +277,9 @@ async def _fetch_rows(pool: asyncpg.Pool, query: str, *params: Any) -> list[asyn
         raise MusicBrainzUnavailable(f"musicbrainz query failed: {type(exc).__name__}: {exc}") from exc
 
 
+ARTIST_LEVEL = {"genres": "artist_genres", "tags": "artist_tags"}
+
+
 def _row_to_dict(row: asyncpg.Record) -> dict[str, Any]:
     result = {
         "title": row["title"],
@@ -274,6 +287,8 @@ def _row_to_dict(row: asyncpg.Record) -> dict[str, Any]:
         "mbid": row["mbid"],
         "genres": list(row["genres"] or []),
         "tags": list(row["tags"] or []),
+        "artist_genres": list(row["artist_genres"] or []),
+        "artist_tags": list(row["artist_tags"] or []),
         "country": row["country"],
         "instruments": list(row["instruments"] or []),
         "release_year": row["release_year"],
@@ -311,14 +326,15 @@ async def lookup_track(title: str, artist: str) -> dict[str, Any] | None:
         )
         if row:
             result = _row_to_dict(row)
-            n_genres = len(result.get("genres") or [])
-            n_tags = len(result.get("tags") or [])
-            if n_genres == 0 and n_tags == 0:
+            n_genres = len(result["genres"])
+            n_tags = len(result["tags"])
+            n_artist = len(result["artist_genres"]) + len(result["artist_tags"])
+            if n_genres == 0 and n_tags == 0 and n_artist == 0:
                 logger.debug("miss: %s — %s", label_artist, label_title)
             else:
                 logger.debug(
-                    "hit: %s — %s (genres=%d, tags=%d)",
-                    label_artist, label_title, n_genres, n_tags,
+                    "hit: %s — %s (genres=%d, tags=%d, artist=%d)",
+                    label_artist, label_title, n_genres, n_tags, n_artist,
                 )
             return result
     logger.debug("miss: %s — %s", label_artist, label_title)
@@ -420,10 +436,14 @@ async def _artist_identity_key(
         if isinstance(value := _row_value(row, "name"), str) and value.strip()
     }
     if not names:
+        logger.debug("MB artist unresolved: %s", name)
         return None
     index = ArtistAliasIndex(names, probes=[name])
     key = index.canonical(name)
-    return key if key in index else None
+    if key not in index:
+        logger.debug("MB artist identity contested: %s", name)
+        return None
+    return key
 
 
 def _pick_artist_row(name: str, rows: list[Any]) -> Any | None:
@@ -448,7 +468,6 @@ async def resolve_artist(name: str) -> dict[str, Any] | None:
     if alias_identity_enabled():
         identity_key = await _artist_identity_key(pool, name, loose)
         if identity_key is None:
-            logger.debug("MB artist identity contested: %s", name)
             return None
     rows = await _fetch_rows(pool, _ARTIST_QUERY, loose, alias_identity_enabled())
     row = _pick_artist_row(name, rows)
@@ -669,11 +688,15 @@ def _recording_identity_key(
             and row["title"].strip()
         }
         if not candidates:
+            logger.debug("MB recording unresolved: %s — %s", artist, title)
             return None
         requested = track_key(_primary_artist(artist), title)
         index = TrackAliasIndex(candidates, probes=[requested])
         key = index.canonical(requested)
-        return key if key in index else None
+        if key not in index:
+            logger.debug("MB recording identity contested: %s — %s", artist, title)
+            return None
+        return key
 
     titles = {
         normalize_dedup_key(canonical_title(row["title"]))
@@ -681,10 +704,14 @@ def _recording_identity_key(
         if isinstance(row["title"], str) and row["title"].strip()
     }
     if not titles:
+        logger.debug("MB recording unresolved: ? — %s", title)
         return None
     index = ArtistAliasIndex(titles, probes=[normalize_dedup_key(canonical_title(title))])
     key = index.canonical(normalize_dedup_key(canonical_title(title)))
-    return key if key in index else None
+    if key not in index:
+        logger.debug("MB recording identity contested: ? — %s", title)
+        return None
+    return key
 
 
 async def resolve_recording(title: str, artist: str | None = None) -> dict[str, Any] | None:
@@ -713,7 +740,6 @@ async def resolve_recording(title: str, artist: str | None = None) -> dict[str, 
         )
         identity_key = _recording_identity_key(title, artist, identity_rows)
         if identity_key is None:
-            logger.debug("MB recording identity contested: %s — %s", artist or "?", title)
             return None
     row = await _fetch_row(
         pool, _RECORDING_QUERY, title_loose, artist_loose, alias_identity_enabled()

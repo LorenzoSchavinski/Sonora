@@ -314,7 +314,7 @@ def test_stamp_responder_roles():
     assert unresolved_candidate.roles == []
 
 
-# --- zero-verified early exits and storefront wiring (was test_recommendation_verification.py)
+# --- zero-verified early exits and storefront wiring ---
 
 
 def _proposal_batch(*tracks: ProposedTrack) -> ProposalBatch:
@@ -324,7 +324,7 @@ def _proposal_batch(*tracks: ProposedTrack) -> ProposalBatch:
     )
 
 
-async def test_v2_empty_verification_propagates_search_error_without_network(
+async def test_v2_empty_verification_propagates_a_total_lookup_failure_without_network(
     db, monkeypatch
 ):
     await ensure_user(db, "v2-outage")
@@ -340,7 +340,7 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
         storefront_country=None, preferred=None,
     ):
         return VerificationBatch(
-            candidates=[], counts=VerificationCounts(search_error=1)
+            candidates=[], counts=VerificationCounts(search_error=1, total_failure=1)
         )
 
     pools_seen: list[list] = []
@@ -383,6 +383,7 @@ async def test_v2_empty_verification_propagates_search_error_without_network(
         "dropped_no_preview": 0,
         "dropped_invalid_source_id": 0,
         "search_error": 1,
+        "total_failure": 1,
         "post_seen_filter": 0,
         "post_gates": 0,
         "ranked": 0,

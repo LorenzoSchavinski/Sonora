@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 
 import httpx
@@ -14,7 +14,6 @@ from app.api.profile import _version_conflict
 from app.api.identity import get_profile_id
 from app.catalog.mb_lookup import MusicBrainzUnavailable
 from app.database import get_db
-from app.llm.fallback_telemetry import drain_counts
 from app.models.conversation import Conversation
 from app.models.profile import UserProfile
 from app.services import (
@@ -40,7 +39,7 @@ from app.services.profile_rewrite import (
 from app.services.profile_service import ProfileConflictError
 from app.services.proposal_service import ProposalService, pending_fields, proposal_fields
 from app.services.reply_text import text
-from app.services.request_telemetry import RequestRecord, persisting
+from app.services.request_telemetry import RequestRecord
 from app.services.persistence_outbox import (
     PersistenceEnqueueError,
     get_bound_outbox,
@@ -77,7 +76,7 @@ class RecommendationsRequest(BaseModel):
         return value
 
 
-def _envelope(summary: str, conversation_id: int, message_id: int | None) -> dict:
+def _envelope(summary: str, conversation_id: int, message_id: int) -> dict:
     """The recommend response shape with no items, for every other action."""
     return {
         "items": [],
@@ -86,42 +85,6 @@ def _envelope(summary: str, conversation_id: int, message_id: int | None) -> dic
         "conversation_id": conversation_id,
         "message_id": message_id,
     }
-
-
-def _record_response_status(record: RequestRecord) -> str:
-    delivery = getattr(record, "response_delivery", None)
-    if isinstance(delivery, dict):
-        status = delivery.get("status")
-        if isinstance(status, str):
-            return status
-    return "not_delivered"
-
-
-def _record_persistence_state(record: RequestRecord) -> str:
-    state = getattr(record, "persistence_state", "not_started")
-    return state if isinstance(state, str) else "not_started"
-
-
-def _fold_request_counters(record: RequestRecord) -> None:
-    drain = getattr(record, "drain_llm_counts", None)
-    if callable(drain):
-        drain()
-        return
-    counts = drain_counts()
-    funnel = getattr(record, "funnel", None)
-    if isinstance(funnel, dict):
-        funnel.update(counts)
-
-
-async def _run_persistence_enqueue(
-    record: RequestRecord,
-    operation: Callable[[], Awaitable[object]],
-) -> None:
-    if not persisting(record):
-        await operation()
-        return
-    with record.stage("persist"):
-        await operation()
 
 
 async def _reply(
@@ -135,23 +98,15 @@ async def _reply(
     proposal_id: int | None = None,
     outbox=None,
 ) -> dict:
-    """Write the turn into the transcript and wrap the reply.
-
-    no_persist suppresses the write only; the listener still gets the reply.
-    """
-    _fold_request_counters(record)
+    """Write the turn into the transcript and wrap the reply."""
+    record.drain_llm_counts()
     record.set_response_delivery([])
-    message_id = (
-        await conversation_service.record_turn(
-            db, conversation, user_message, summary, proposal_id=proposal_id
-        )
-        if persisting(record)
-        else None
+    message_id = await conversation_service.record_turn(
+        db, conversation, user_message, summary, proposal_id=proposal_id
     )
     try:
-        await _run_persistence_enqueue(
-            record,
-            lambda: record.finalize(
+        with record.stage("persist"):
+            await record.finalize(
                 profile_id=profile_id,
                 db=db,
                 persistence_payload={
@@ -161,8 +116,7 @@ async def _reply(
                     "recommendations": [],
                 },
                 outbox=outbox,
-            ),
-        )
+            )
     except PersistenceEnqueueError:
         # The reply was already computed; only its durable save failed, so the
         # listener still gets the answer. Never 503 for a save failure.
@@ -214,9 +168,8 @@ async def _save_failed_user_message(
     """Keep a failed turn's user message in the transcript without inventing a
     reply. Nothing to write once the turn already recorded itself."""
     if (
-        not persisting(record)
-        or _record_response_status(record) != "not_delivered"
-        or _record_persistence_state(record) != "not_started"
+        record.response_delivery["status"] != "not_delivered"
+        or record.persistence_state != "not_started"
     ):
         return
     try:
@@ -309,7 +262,7 @@ async def recommend(
             turn_progress.end(profile_id, payload.conversation_id)
             # Per-request LLM tallies live in request-scoped ContextVars; folded
             # here, where every exit passes once. Absolute counts cannot double.
-            _fold_request_counters(record)
+            record.drain_llm_counts()
             record.emit()
     except HTTPException:
         raise
@@ -427,10 +380,9 @@ async def _apply_track_verdicts(
         await memory.record_feedback(profile_id, recommendation.id, sentiment)
     with record.stage("profile_rewrite"):
         outcome = await rewrite_if_due(db, profile_id, record)
-    if persisting(record):
-        # Committed before the reply is generated: the reply's own enqueue rolls
-        # back on failure, and the verdict must survive that.
-        await db.commit()
+    # Committed before the reply is generated: the reply's own enqueue rolls
+    # back on failure, and the verdict must survive that.
+    await db.commit()
     return outcome
 
 

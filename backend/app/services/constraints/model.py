@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from app.catalog.alias_index import ArtistAliasIndex, TrackAliasIndex
 from app.catalog.search.candidate import CandidateTrack
+from app.catalog.text_normalize import normalize_dedup_key
 
 # One tag for every builder fan-out phase (resolution, hints, gap-fill), appended
 # once per stalled phase and never deduped, so its count is how many stalled.
@@ -82,13 +83,13 @@ class Gates:
     exclude_genres: list[str]      # raw names; matching via stem_jaccard downstream
     genre_gate: list[str] | None   # genres_wanted.values iff exclusive, else None
     country_gate: list[str] | None  # ISO codes iff exclusive, else None
-    # Profile taste_features["avoid"]: durable rejections, enforced against the
-    # candidate genre vector exactly like a per-turn exclusion.
+    # Durable rejections: genres or artists.
     avoid: list[str] = field(default_factory=list)
     # Cross-script companions to the block sets, since MB canonicalizes to native
     # script while the catalog credits the romanization. Bind with `for_batch`.
     _artist_aliases: ArtistAliasIndex = field(init=False, repr=False, compare=False)
     _track_aliases: TrackAliasIndex = field(init=False, repr=False, compare=False)
+    _avoid_aliases: ArtistAliasIndex = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self._bind(())
@@ -101,18 +102,24 @@ class Gates:
         return bound
 
     def _bind(self, candidates: Sequence[CandidateTrack]) -> None:
-        self._artist_aliases = ArtistAliasIndex(
-            self.artist_blocks, probes=(candidate.artist for candidate in candidates)
-        )
+        artists = [candidate.artist for candidate in candidates]
+        self._artist_aliases = ArtistAliasIndex(self.artist_blocks, probes=artists)
         self._track_aliases = TrackAliasIndex(
             self.track_blocks,
             probes=((candidate.artist, candidate.title) for candidate in candidates),
+        )
+        self._avoid_aliases = ArtistAliasIndex(
+            {key for term in self.avoid if (key := normalize_dedup_key(term))},
+            probes=artists,
         )
 
     def blocks_artist(self, artist: str) -> bool:
         """Membership test, cross-script tolerant within the bound batch. An alias
         blocks only when it names a single candidate."""
         return artist in self._artist_aliases
+
+    def avoids_artist(self, artist: str) -> bool:
+        return artist in self._avoid_aliases
 
     def blocks_track(self, artist: str, title: str) -> bool:
         """Seed-song membership test, same widening. Takes the raw credit: the
@@ -193,9 +200,10 @@ class ProposerDirectives:
     novelty_profile_genres: list[str] = field(default_factory=list)
     avoid_core_artists: list[str] = field(default_factory=list)
     # Background taste the proposal grounds in; empty under novelty, which routes
-    # the profile through the departure lists above. Display names, not ranker keys.
+    # the profile through the departure lists above.
+    profile_brief: str = ""
     profile_genres: list[str] = field(default_factory=list)
-    profile_core_artists: list[str] = field(default_factory=list)
+    profile_core_artists: list[str] = field(default_factory=list)  # display names, not ranker keys
     profile_instruments: list[str] = field(default_factory=list)
     # "+ / -" lines of chat proposals and hand edits accepted since the last
     # rewrite: confirmed taste newer than the profile, so they win on conflict.
@@ -206,8 +214,10 @@ class ProposerDirectives:
 class ResponderDirectives:
     """The listener's taste, so the reply writer justifies against this listener.
     Steers no retrieval, only phrasing, and is never evidence about a candidate."""
+    profile_brief: str = ""
     profile_genres: list[str] = field(default_factory=list)
     profile_core_artists: list[str] = field(default_factory=list)
+    profile_avoid: list[str] = field(default_factory=list)
 
 
 @dataclass
