@@ -1,6 +1,6 @@
 """Profile-service write paths: save, edit, the artist-list guard on LLM-written
 summary lines, the addition an applied edit records, the version conflict between
-concurrent editors, the pending-proposal block, and NO_PERSIST.
+concurrent editors, and the pending-proposal block.
 """
 import json
 import logging
@@ -18,7 +18,7 @@ from app.models.profile_proposal import ProfileProposal
 from app.services import profile_display, profile_service
 from app.services.profile_service import ProfileUpdate
 from app.services.proposal_service import ProposalService
-from app.services.request_telemetry import NO_PERSIST, RequestRecord, requested
+from app.services.request_telemetry import RequestRecord
 from tests._profile_helpers import (
     NO_MOVES,
     ScriptedLLM,
@@ -456,7 +456,7 @@ async def test_an_edit_goes_through_once_the_proposal_is_resolved(db, monkeypatc
     profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
     pending = await _hold_proposal(db, profile_id)
     await db.commit()
-    await ProposalService(db).confirm(profile_id, pending.id, accept, None, None)
+    await ProposalService(db).confirm(profile_id, pending.id, accept, None)
     await db.commit()
 
     result = await profile_api.edit_profile(
@@ -695,12 +695,12 @@ async def test_concurrent_profile_updates_do_not_lose_version(db):
         await second_db.commit()
 
         await profile_service.apply_update(
-            first_db, first, {"display_text": "first edit"}, None
+            first_db, first, {"display_text": "first edit"}
         )
 
         with pytest.raises(profile_service.ProfileConflictError):
             await profile_service.apply_update(
-                second_db, second, {"display_text": "second edit"}, None
+                second_db, second, {"display_text": "second edit"}
             )
         await second_db.rollback()
 
@@ -747,39 +747,3 @@ async def test_full_rewrite_proposes_the_new_profile_against_the_read_version(
     stored = await profile_service.get_profile(db, SESSION)
     assert stored.profile_text == "likes rock"
     assert stored.profile_version == 3
-
-
-async def test_no_persist_leaves_an_edit_unapplied(db, session_factory, monkeypatch):
-    """NO_PERSIST must not rely on rollback to undo an in-memory edit."""
-    monkeypatch.setattr(
-        profile_service, "get_llm_for_role", lambda _role: ScriptedLLM([_EDIT_ANSWER])
-    )
-    db.add(
-        await rock_profile(
-            db, SESSION, taste_features='{"genres": ["rock"]}', preferred_catalog="spotify"
-        )
-    )
-    await db.commit()
-    profile_id = await db.scalar(select(UserProfile.id).where(UserProfile.user_id == SESSION))
-    record = RequestRecord(arms=requested(NO_PERSIST))
-    outcome = profile_service.ProfileEditOutcome()
-
-    profile = await profile_service.update_from_edit(
-        db, profile_id, "now jazz only", record, outcome=outcome
-    )
-
-    # Nothing was written, so there is no applied edit for the caller to record.
-    assert outcome.applied is None
-    assert await _proposal_count(db) == 0
-    assert profile.profile_text == "likes rock"
-    assert profile.display_text == "rock"
-    assert profile.taste_features == '{"genres": ["rock"]}'
-    assert profile.preferred_catalog == "spotify"
-    async with session_factory() as session:
-        stored = await session.scalar(
-            select(UserProfile).where(UserProfile.user_id == SESSION)
-        )
-    assert stored.profile_text == "likes rock"
-    assert stored.display_text == "rock"
-    assert stored.taste_features == '{"genres": ["rock"]}'
-    assert stored.preferred_catalog == "spotify"

@@ -20,14 +20,18 @@ _PROFILE_MAX_CHARS = 400
 # a bare-id form ("[a123456]"), link wrappers ("[url=...]text[/url]"), style tags.
 _MARKUP_URL_RE = re.compile(r"\[url=[^\]]*\](.*?)\[/url\]", re.IGNORECASE | re.DOTALL)
 _MARKUP_REF_RE = re.compile(r"\[[a-z]=([^\]]*)\]", re.IGNORECASE)
-_MARKUP_BARE_ID_RE = re.compile(r"\[[a-z]\d+\]", re.IGNORECASE)
 _MARKUP_TAG_RE = re.compile(r"\[/?[a-z]+\]", re.IGNORECASE)
+# A ref with no name leaves nothing to show, so its quotes go with it.
+_ID_ONLY_REF = r"\[[a-z](?:=[\s\d:]*|\d+)\]"
+_ID_ONLY_REF_RE = re.compile(
+    rf"\s*(?:\"{_ID_ONLY_REF}\"|“{_ID_ONLY_REF}”|'{_ID_ONLY_REF}'"
+    rf"|\({_ID_ONLY_REF}\)|{_ID_ONLY_REF})",
+    re.IGNORECASE,
+)
 
 
 def _clean_ref(match: re.Match[str]) -> str:
-    # "[a=Name:id]" -> "Name"; a bare "[r=767600]" has nothing to keep -> "".
-    name = match.group(1).split(":", 1)[0].strip()
-    return "" if not name or name.isdigit() else name
+    return match.group(1).split(":", 1)[0].strip()
 
 _client: httpx.AsyncClient | None = None
 _throttle_lock = asyncio.Lock()
@@ -254,10 +258,10 @@ def _first_artist_id(data: dict[str, Any] | None) -> int | None:
 
 def _strip_markup(text: str) -> str:
     """Bbcode-ish cleanup of Discogs `profile` text: links and entity refs keep their
-    display text, bare ids and style tags are dropped."""
+    display text, id-only refs and style tags are dropped."""
     text = _MARKUP_URL_RE.sub(r"\1", text)
+    text = _ID_ONLY_REF_RE.sub("", text)
     text = _MARKUP_REF_RE.sub(_clean_ref, text)
-    text = _MARKUP_BARE_ID_RE.sub("", text)
     text = _MARKUP_TAG_RE.sub("", text)
     return re.sub(r"\s+", " ", text).strip()
 

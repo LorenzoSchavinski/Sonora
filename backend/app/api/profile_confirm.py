@@ -14,7 +14,6 @@ from app.services.profile_display import shown_display_text
 from app.services.profile_rewrite import rewrite_if_due, rewrite_response_fields
 from app.services.profile_service import ProfileConflictError
 from app.services.proposal_service import EditedValues, ProposalNotFound, ProposalService
-from app.services.request_telemetry import RequestRecord, persisting
 from app.services.taste_lists import UnknownTermsError
 
 logger = logging.getLogger(__name__)
@@ -41,20 +40,17 @@ async def confirm_proposal(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Accept (optionally edited) or reject the caller's pending proposal."""
-    # No telemetry row here; the record only carries the no_persist switch.
-    record = RequestRecord()
     try:
         proposal = await ProposalService(db).confirm(
-            profile_id, payload.proposal_id, payload.accept, payload.edited, record
+            profile_id, payload.proposal_id, payload.accept, payload.edited
         )
         # Inline, so a rewrite this accept triggers shares the single commit below.
         outcome = (
-            await rewrite_if_due(db, profile_id, record)
+            await rewrite_if_due(db, profile_id)
             if proposal.status == "accepted"
             else None
         )
-        if persisting(record):
-            await db.commit()
+        await db.commit()
         fields = rewrite_response_fields(outcome)
         # An applied rewrite already reported the version and text it landed on.
         if proposal.status == "accepted" and not fields["profile_rewritten"]:

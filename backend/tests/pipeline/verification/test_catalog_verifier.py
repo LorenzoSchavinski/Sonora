@@ -124,7 +124,6 @@ async def test_provider_parse_error_mixed_with_match_keeps_strict_success(monkey
 
     assert batch.counts == catalog_verifier.VerificationCounts(
         strict_resolved=1,
-        mixed_failure=1,
         provider_parse_error=1,
     )
     assert [candidate.source for candidate in batch.candidates] == ["deezer"]
@@ -215,8 +214,15 @@ async def test_provider_outcome_matrix_distinguishes_empty_mixed_and_total_failu
         _adapter_for([_candidate("deezer", "123", "Idioteque")]),
     )
     assert mixed_success.counts == catalog_verifier.VerificationCounts(
-        strict_resolved=1, mixed_failure=1
+        strict_resolved=1
     )
+
+    # The healthy provider's rows decide: a provider down does not hide the miss.
+    mixed_ambiguous = await run(
+        _raising_adapter,
+        _adapter_for([_candidate("deezer", "123", "Everything In Its Right Place")]),
+    )
+    assert mixed_ambiguous.counts == catalog_verifier.VerificationCounts(ambiguous=1)
 
     total_failure = await run(_raising_adapter, _raising_adapter)
     assert total_failure.counts == catalog_verifier.VerificationCounts(

@@ -29,7 +29,11 @@ class LibraryTile extends StatelessWidget {
     final shown = verdict;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () => context.push('/library/track?id=${item.recommendationId}'),
+      onTap: () {
+        // Otherwise the search field regains focus, and the keyboard, on return.
+        FocusManager.instance.primaryFocus?.unfocus();
+        unawaited(context.push('/library/track?id=${item.recommendationId}'));
+      },
       onLongPress: url == null
           ? null
           : () {

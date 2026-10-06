@@ -111,7 +111,7 @@ def _proposal_batch(*tracks: ProposedTrack) -> ProposalBatch:
 
 
 def _funnel(ranked: int, proposed: int = 30, verified: int | None = None,
-            post_seen: int | None = None, search_error: int = 0,
+            post_seen: int | None = None, total_failure: int = 0,
             no_preview: int = 0, invalid_id: int = 0,
             unique: int | None = None, provider_parse_error: int = 0,
             mixed_failure: int = 0) -> dict[str, int]:
@@ -131,8 +131,9 @@ def _funnel(ranked: int, proposed: int = 30, verified: int | None = None,
         "post_seen_filter": post_seen,
         "post_gates": ranked,
         "ranked": ranked,
-        "search_error": search_error,
     }
+    if total_failure:
+        funnel["total_failure"] = total_failure
     if provider_parse_error:
         funnel["provider_parse_error"] = provider_parse_error
     if mixed_failure:
@@ -343,7 +344,7 @@ def test_no_shortage_sentence_names_an_internal_system():
             _constraints(), recommendation_service._proposer_failure_counts()
         ),
         Cause.PARTLY_SEARCHED: shortage_causes.pipeline_cause(
-            _constraints(), _funnel(0, proposed=8, verified=0, search_error=3)
+            _constraints(), _funnel(0, proposed=8, verified=0, total_failure=3)
         ),
         Cause.NOTHING_FOUND: shortage_causes.focus_cause(
             focus, _funnel(0, proposed=30, verified=0)
@@ -359,7 +360,7 @@ def test_no_shortage_sentence_names_an_internal_system():
         sentences += [cause.sentence(language) for cause in Cause]
         sentences += shortage_causes.no_candidate_facts(
             _constraints(focus=focus),
-            _funnel(0, proposed=30, verified=0, search_error=30),
+            _funnel(0, proposed=30, verified=0, total_failure=30),
             language,
         )
         sentences += shortage_causes.no_candidate_facts(
@@ -379,16 +380,16 @@ def test_no_shortage_sentence_names_an_internal_system():
 
 
 @pytest.mark.parametrize(
-    "funnel_kwargs,expected_cause,expected_technical",
+    "funnel_kwargs,expected_cause,expected_tag",
     [
         pytest.param(
-            dict(proposed=8, verified=0, search_error=8),
-            Cause.NOT_SEARCHED, None, id="total_catalog_outage",
+            dict(proposed=8, verified=0, total_failure=8),
+            Cause.NOT_SEARCHED, "catalog_lookups_failed", id="total_catalog_outage",
         ),
         pytest.param(
             # 3 of 8 lookups errored and the rest found nothing, which must
             # not collapse into a healthy-empty explanation.
-            dict(proposed=8, verified=0, search_error=3),
+            dict(proposed=8, verified=0, total_failure=3),
             Cause.PARTLY_SEARCHED, None, id="partial_catalog_outage_is_mixed",
         ),
         pytest.param(
@@ -401,7 +402,7 @@ def test_no_shortage_sentence_names_an_internal_system():
         ),
         pytest.param(
             dict(proposed=0, verified=0, extra={"proposer_raw": 3, "proposer_malformed": 3}),
-            Cause.NOT_SEARCHED, True,
+            Cause.NOT_SEARCHED, "proposer_output_unusable",
             id="malformed_only_cleaning_is_a_technical_failure_not_a_removal",
         ),
         pytest.param(
@@ -409,19 +410,18 @@ def test_no_shortage_sentence_names_an_internal_system():
                 proposed=0, verified=0,
                 extra={"proposer_raw": 5, "proposer_blocklisted": 5},
             ),
-            Cause.ALL_REMOVED, False,
+            Cause.ALL_REMOVED, None,
             id="blocklisted_cleaning_stays_a_removal_without_malformed",
         ),
     ],
 )
-def test_pipeline_cause_table(funnel_kwargs, expected_cause, expected_technical):
+def test_pipeline_cause_table(funnel_kwargs, expected_cause, expected_tag: str | None):
     extra = funnel_kwargs.pop("extra", None)
     funnel = _funnel(0, **funnel_kwargs)
     if extra:
         funnel.update(extra)
     assert shortage_causes.pipeline_cause(_constraints(), funnel) is expected_cause
-    if expected_technical is not None:
-        assert shortage_causes.technical_failure(_constraints(), funnel) is expected_technical
+    assert shortage_causes.technical_cause(_constraints(), funnel) == expected_tag
 
 
 def test_proposer_failure_counts_pipeline_cause_is_not_searched(caplog):
@@ -435,22 +435,20 @@ def test_proposer_failure_counts_pipeline_cause_is_not_searched(caplog):
 
 
 async def test_no_candidates_technical_mode_tracks_the_catalog_outage(monkeypatch):
-    search_error, expected_technical = 8, True
     fake = _FakeResponder(monkeypatch, {"message": "deu ruim aqui", "picks": []})
     result = await _run(
-        _constraints(), [], _funnel(0, proposed=8, verified=0, search_error=search_error)
+        _constraints(), [], _funnel(0, proposed=8, verified=0, total_failure=8)
     )
     call = fake.no_candidates_calls[0]
-    assert call["technical_failure"] is expected_technical
-    if expected_technical:
-        assert str(Cause.NOT_SEARCHED) in call["facts"]
-        assert result.summary == "deu ruim aqui"
+    assert call["technical_failure"] is True
+    assert str(Cause.NOT_SEARCHED) in call["facts"]
+    assert result.summary == "deu ruim aqui"
 
 
 async def test_technical_failure_fallback_asks_for_a_retry_not_a_broader_request(monkeypatch):
     _FakeResponder(monkeypatch, ResponderFailure("provider_error"))
     result = await _run(
-        _constraints(), [], _funnel(0, proposed=8, verified=0, search_error=8)
+        _constraints(), [], _funnel(0, proposed=8, verified=0, total_failure=8)
     )
     assert result.counts == {"delivered": 0, "responder_fallback": 1}
     assert "technical problem" in result.summary
@@ -517,7 +515,7 @@ def _unresolved(query: str, *, lookup_failed: bool) -> ResolvedArtist:
 
 
 @pytest.mark.parametrize(
-    "focus,funnel_kwargs,expected_cause,expected_technical",
+    "focus,funnel_kwargs,expected_cause,expected_tag",
     [
         pytest.param(
             ResolvedArtist(query="Björk", resolved=True, canonical_name="Björk"),
@@ -527,14 +525,14 @@ def _unresolved(query: str, *, lookup_failed: bool) -> ResolvedArtist:
         ),
         pytest.param(
             ResolvedArtist(query="Björk", resolved=True, canonical_name="Björk"),
-            dict(proposed=30, verified=0, search_error=30),
-            Cause.NOT_SEARCHED, None,
+            dict(proposed=30, verified=0, total_failure=30),
+            Cause.NOT_SEARCHED, "catalog_lookups_failed",
             id="focus_total_catalog_outage",
         ),
         pytest.param(
             _unresolved("Björk", lookup_failed=True),
             dict(proposed=0, verified=0),
-            Cause.NOT_SEARCHED, None,
+            Cause.NOT_SEARCHED, "mb_unavailable",
             id="focus_mb_outage_replaces_the_artist_not_found_cause",
         ),
         pytest.param(
@@ -548,18 +546,15 @@ def _unresolved(query: str, *, lookup_failed: bool) -> ResolvedArtist:
             # discography from: nothing failed and nothing was searched.
             ResolvedArtist(query="Sobs", resolved=True, canonical_name="Sobs", mb_absent=True),
             dict(proposed=0, verified=0),
-            Cause.NOT_SEARCHED, False,
+            Cause.NOT_SEARCHED, None,
             id="focus_grounded_outside_mb_gets_its_own_cause",
         ),
     ],
 )
-def test_focus_cause_table(focus, funnel_kwargs, expected_cause, expected_technical):
+def test_focus_cause_table(focus, funnel_kwargs, expected_cause, expected_tag: str | None):
     funnel = _funnel(0, **funnel_kwargs)
     assert shortage_causes.focus_cause(focus, funnel) is expected_cause
-    if expected_technical is not None:
-        assert shortage_causes.technical_failure(_constraints(focus=focus), funnel) is (
-            expected_technical
-        )
+    assert shortage_causes.technical_cause(_constraints(focus=focus), funnel) == expected_tag
 
 
 async def test_verifier_drop_cause_is_not_a_technical_failure(monkeypatch):
@@ -659,9 +654,9 @@ def test_a_resolved_seed_keeps_a_failed_lookup_out_of_the_technical_mode():
         ResolvedArtist(query="Portishead", resolved=True, canonical_name="Portishead"),
         _unresolved("Björk", lookup_failed=True),
     ])
-    assert shortage_causes.technical_failure(
+    assert shortage_causes.technical_cause(
         constraints, _funnel(0, proposed=30, verified=0)
-    ) is False
+    ) is None
 
 
 async def test_discography_outage_is_not_an_artist_without_recordings(db, monkeypatch):

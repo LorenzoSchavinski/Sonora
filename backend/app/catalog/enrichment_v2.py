@@ -29,7 +29,7 @@ from app.models.enrichment_cache import (
     EnrichmentCache,
 )
 from app.services.constraints.countries import to_alpha2
-from app.services.request_telemetry import RequestRecord, persisting, substage
+from app.services.request_telemetry import RequestRecord, substage
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +40,15 @@ Lookup = Callable[[str, str], Awaitable[dict[str, Any] | None]]
 _Outcome = Literal["ok", "timeout", "error", "unavailable", "absent"]
 _FAILED_OUTCOMES = frozenset({"timeout", "error", "unavailable"})
 
-_LIST_FIELDS = ("genres", "tags", "instruments")
+_LIST_FIELDS = ("genres", "tags", "artist_genres", "artist_tags", "instruments")
 _IDENTITY_FIELD = "artist_id"
 # The record contract — provenance is reported for exactly these.
-_RECORD_FIELDS = ("genres", "tags", "country", "release_year", "instruments")
+_RECORD_FIELDS = (
+    "genres", "tags", "artist_genres", "artist_tags", "country", "release_year", "instruments",
+)
 # Carried in the record and first-wins the same way, but outside that contract.
 _EXTRA_FIELDS = ("bpm",)
 
-# Candidates enriched at once; mirrors the legacy path's fan-out width.
 _CONCURRENCY = 10
 # Discogs lookups one batch may spend: up to three calls each at 1 req/s, so an
 # unbounded fan-out queues past ENRICH_TIMEOUT_DISCOGS.
@@ -85,7 +86,7 @@ async def _lookup_musicbrainz(title: str, artist: str) -> dict[str, Any] | None:
 _SOURCES: tuple[_Source, ...] = (
     _Source(
         "musicbrainz",
-        ("genres", "tags", "country", "release_year", "instruments"),
+        _RECORD_FIELDS,
         "ENRICH_TIMEOUT_MB",
         _lookup_musicbrainz,
     ),
@@ -125,6 +126,12 @@ def _empty_record() -> dict[str, Any]:
         field: [] if field in _LIST_FIELDS else None
         for field in (*_RECORD_FIELDS, *_EXTRA_FIELDS)
     }
+
+
+def _filled(record: dict[str, Any], field: str) -> bool:
+    # Artist-level lists back the track field, so gap fillers skip what MB knew at either level.
+    backing = mb_lookup.ARTIST_LEVEL.get(field)
+    return bool(record[field]) or (backing is not None and bool(record[backing]))
 
 
 def _record_fields_empty(record: dict[str, Any]) -> bool:
@@ -372,9 +379,11 @@ def _merge(
     artist_id: str | None = None,
 ) -> str | None:
     # Declared fields only: a field a provider happens to carry is not a field it
-    # may claim. Ownership is decided once, in the table above.
+    # may claim. Ownership is decided once, in the table above. Fill state is read
+    # before merging, so this source's own artist lists never block its track ones.
+    filled = {field for field in source.fields if _filled(record, field)}
     for field in source.fields:
-        if values[field] and not record[field]:
+        if values[field] and field not in filled:
             record[field] = values[field]
             provenance[field] = source.name
     # The extras sit outside that declaration: bpm has one producer.
@@ -440,7 +449,7 @@ async def _cascade(
     outcomes: dict[str, _Outcome] = {}
     artist_id: str | None = None
     for source in _SOURCES:
-        if all(record[field] for field in source.gate or source.fields):
+        if all(_filled(record, field) for field in source.gate or source.fields):
             outcomes[source.name] = "absent"
             continue
         # Claimed before the await, so concurrent tracks cannot overspend it.
@@ -478,6 +487,8 @@ def _apply(candidate: CandidateTrack, entry: _Entry) -> None:
     record = entry.record
     candidate.genres = list(record["genres"])
     candidate.tags = list(record["tags"])
+    candidate.artist_genres = list(record["artist_genres"])
+    candidate.artist_tags = list(record["artist_tags"])
     candidate.instruments = list(record["instruments"])
     candidate.country = record["country"]
     candidate.release_year = record["release_year"]
@@ -485,7 +496,7 @@ def _apply(candidate: CandidateTrack, entry: _Entry) -> None:
     candidate.artist_id = entry.artist_id
     candidate.provenance = dict(entry.provenance)
 
-    if not candidate.genres and (genres := _itunes_genres(candidate)):
+    if not _filled(record, "genres") and (genres := _itunes_genres(candidate)):
         candidate.genres = genres
         candidate.provenance["genres"] = "itunes"
     if candidate.release_year is None and (year := _year(candidate.release_date)):
@@ -807,23 +818,21 @@ async def enrich_candidates(
         else:
             hits.add(key)
     # Direct callers write immediately. The v2 response path defers so its
-    # outbox carries the cache write with the response; no_persist disables both.
-    cache_write_allowed = persisting(record)
+    # outbox carries the cache write with the response.
     cache_deferred = record is not None and record.defer_enrichment_cache
-    if cache_write_allowed and not cache_deferred:
+    if not cache_deferred:
         for _requested_key, (cache_key, artist, title) in stale.items():
             _spawn_refresh(cache_key, artist, title)
     _count_cache_outcomes(record, len(hits), len(stale), len(pending))
 
     fetched, uncacheable = await _cascade_all(pending, record)
-    # Under no_persist, caching would make the next repetition a hit and the timings
-    # would measure warm-up. Failed cascades are skipped for the same reason.
+    # A failed cascade is not a fact about the track, so it is never cached.
     cacheable = {
         key: entry for key, entry in fetched.items() if key not in uncacheable
     }
-    if not cache_deferred and cache_write_allowed:
+    if not cache_deferred:
         await _store(db, cacheable)
-    elif cache_write_allowed and record is not None:
+    else:
         for key, entry in cacheable.items():
             record.collect_enrichment_cache(
                 key[0],
@@ -841,6 +850,6 @@ async def enrich_candidates(
         len(entries),
         len(entries) - len(fetched),
         len(fetched),
-        sum(1 for entry in entries.values() if entry.record["genres"]),
+        sum(1 for entry in entries.values() if _filled(entry.record, "genres")),
         sum(1 for entry in entries.values() if _is_empty(entry.record, entry.artist_id)),
     )

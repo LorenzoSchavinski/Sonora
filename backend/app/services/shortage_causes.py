@@ -51,33 +51,24 @@ class _EvidenceKind(str, Enum):
 class _CatalogEvidence:
     kind: _EvidenceKind
     proposed: int = 0
+    # Lookups no provider answered.
     failed: int = 0
-
-
-def _failed_proposal_count(funnel: dict[str, int]) -> int:
-    if "total_failure" in funnel:
-        return funnel["total_failure"]
-    return max(funnel.get("search_error", 0), funnel.get("provider_parse_error", 0))
+    # Lookups the answering providers found nothing for while another was down.
+    partial: int = 0
 
 
 def _catalog_evidence(funnel: dict[str, int]) -> _CatalogEvidence | None:
     proposed = funnel.get("proposed", 0)
-    mixed = funnel.get("mixed_failure", 0)
-    failed = _failed_proposal_count(funnel) + mixed
-    usable = funnel.get("verified_unique", 0)
-    if proposed > 0 and usable == 0:
-        if mixed:
-            return _CatalogEvidence(
-                _EvidenceKind.MIXED_OUTAGE,
-                proposed,
-                min(proposed, failed),
-            )
-        if failed >= proposed:
-            return _CatalogEvidence(_EvidenceKind.FAILED, proposed, proposed)
-        if failed:
-            return _CatalogEvidence(_EvidenceKind.MIXED_OUTAGE, proposed, failed)
-        return _CatalogEvidence(_EvidenceKind.HEALTHY_EMPTY, proposed, failed)
-    return None
+    if proposed == 0 or funnel.get("verified_unique", 0):
+        return None
+    # provider_parse_error stays out: it also counts proposals a healthy provider answered.
+    failed = min(proposed, funnel.get("total_failure", 0))
+    partial = funnel.get("mixed_failure", 0)
+    if failed == proposed:
+        return _CatalogEvidence(_EvidenceKind.FAILED, proposed, failed)
+    if failed or partial:
+        return _CatalogEvidence(_EvidenceKind.MIXED_OUTAGE, proposed, failed, partial)
+    return _CatalogEvidence(_EvidenceKind.HEALTHY_EMPTY, proposed)
 
 
 def request_descriptor(constraints: ConstraintSet, language: str = "en") -> str:
@@ -136,14 +127,9 @@ def _constraint_facts(constraints: ConstraintSet, language: str) -> list[str]:
 
 
 def _all_catalog_lookups_failed(funnel: dict[str, int]) -> bool:
-    """True when EVERY proposal's catalog lookup errored out. `mixed_failure`
-    marks a partial outage, which stays below this bar."""
-    proposed = funnel.get("proposed", 0)
-    return (
-        proposed > 0
-        and not funnel.get("mixed_failure", 0)
-        and _failed_proposal_count(funnel) >= proposed
-    )
+    """True when EVERY proposal's catalog lookup errored out."""
+    evidence = _catalog_evidence(funnel)
+    return evidence is not None and evidence.kind is _EvidenceKind.FAILED
 
 
 @dataclass(frozen=True)
@@ -242,12 +228,6 @@ def technical_cause(constraints: ConstraintSet, funnel: dict[str, int]) -> str |
     if _all_catalog_lookups_failed(funnel):
         return "catalog_lookups_failed"
     return None
-
-
-def technical_failure(constraints: ConstraintSet, funnel: dict[str, int]) -> bool:
-    """Whether the empty pool is our fault rather than a genuine absence of
-    matching music. The predicate side of `technical_cause`."""
-    return technical_cause(constraints, funnel) is not None
 
 
 def focus_unlistable(focus: ResolvedArtist) -> bool:
@@ -376,9 +356,9 @@ def focus_cause(focus: ResolvedArtist, funnel: dict[str, int]) -> ShortageCause:
         return ShortageCause.NOT_SEARCHED
     if evidence is not None and evidence.kind is _EvidenceKind.MIXED_OUTAGE:
         logger.warning(
-            "shortage: %d of %d catalog lookups for %s's recordings failed and the "
-            "rest produced no playable track",
-            evidence.failed, evidence.proposed, name,
+            "shortage: of %d catalog lookups for %s's recordings, %d failed and %d "
+            "found nothing while a provider was down; none produced a playable track",
+            evidence.proposed, name, evidence.failed, evidence.partial,
         )
         return ShortageCause.PARTLY_SEARCHED
     usable = _usable_matches(funnel)
@@ -461,8 +441,9 @@ def pipeline_cause(constraints: ConstraintSet, funnel: dict[str, int]) -> Shorta
         return ShortageCause.NOT_SEARCHED
     if evidence is not None and evidence.kind is _EvidenceKind.MIXED_OUTAGE:
         logger.warning(
-            "shortage: %d of %d catalog lookups failed and the rest produced no "
-            "playable track", evidence.failed, evidence.proposed,
+            "shortage: of %d catalog lookups, %d failed and %d found nothing while "
+            "a provider was down; none produced a playable track",
+            evidence.proposed, evidence.failed, evidence.partial,
         )
         return ShortageCause.PARTLY_SEARCHED
     if proposed == 0:

@@ -280,21 +280,6 @@ def parse_plan(raw: str) -> PlanDecision:
     )
 
 
-def _profile_summary(profile) -> str:
-    """recommendation_brief when present, else profile_text, as the query prompt
-    prefers them."""
-    if profile is None:
-        return ""
-    try:
-        features = json.loads(profile.taste_features) if profile.taste_features else {}
-    except ValueError:
-        features = {}
-    brief = features.get("recommendation_brief") if isinstance(features, dict) else None
-    if isinstance(brief, str) and brief.strip():
-        return brief.strip()
-    return (profile.profile_text or "").strip()
-
-
 def _active_flag_names(flags: PlanFlags) -> list[str]:
     """Names of the non-empty flags for a terse log — never their values."""
     names = []
@@ -385,7 +370,8 @@ async def plan(
     messages = build_planner_prompt(
         user_message,
         [(m.role, m.content) for m in recent],
-        _profile_summary(profile),
+        # Avoids are enforced downstream, never steer the plan.
+        "" if profile is None else profile.display_text or "",
         recent_recommendations,
         language,
     )

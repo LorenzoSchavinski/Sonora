@@ -42,7 +42,6 @@ from app.services.request_telemetry import (
     LLMStage,
     RequestRecord,
     llm_stage,
-    persisting,
     served,
 )
 
@@ -54,8 +53,8 @@ _RETRY_BACKOFF_SECONDS = 0.2
 # The empty diff: every changed line was blank/whitespace-only.
 _NO_CHANGES = "No changes detected."
 
-# A chat proposal is a few summary lines plus four short move lists.
-_FEEDBACK_MAX_TOKENS = 768
+# Thinking models spend part of the budget on reasoning before the short proposal.
+_FEEDBACK_MAX_TOKENS = 2048
 # Heads the rendered line edit the update prompt reads as the stated change.
 _EDIT_CHANGE_HEADING = "The user edited their summary by hand (+ added line, - removed line):"
 # A full rewrite emits every field from scratch, so it needs more room.
@@ -83,7 +82,7 @@ class AppliedEdit:
 class ProfileEditOutcome:
     status: ProfileEditStatus | None = None
     # Set only when a display_text edit was actually written; None for unchanged
-    # edits, preference-only flips, and no-persist requests.
+    # edits and preference-only flips.
     applied: AppliedEdit | None = None
 
     @property
@@ -196,13 +195,10 @@ async def apply_update(
     db: AsyncSession,
     profile: UserProfile,
     values: Mapping[str, object],
-    record: RequestRecord | None,
     *,
     commit: bool = True,
 ) -> UserProfile:
     if not values:
-        return profile
-    if not persisting(record):
         return profile
     values = {**values, **await translation_values(profile, values)}
     profile = await _compare_and_swap(db, profile, values)
@@ -296,7 +292,7 @@ async def save_profile(
         db.add(profile)
         await db.flush()
         return profile
-    return await apply_update(db, profile, values, None, commit=False)
+    return await apply_update(db, profile, values, commit=False)
 
 
 def _preference_changes(
@@ -314,7 +310,6 @@ def _preference_changes(
 async def update_preferences(
     db: AsyncSession,
     profile_id: int,
-    record: RequestRecord | None = None,
     outcome: ProfileEditOutcome | None = None,
     *,
     preferred_catalog: str | None = None,
@@ -333,7 +328,7 @@ async def update_preferences(
     if outcome is not None:
         # A preference flip is not a taste addition, so it leaves no applied edit.
         outcome.status = "updated"
-    return await apply_update(db, profile, preferences, record, commit=False)
+    return await apply_update(db, profile, preferences, commit=False)
 
 
 def diff_lines(raw: object) -> list[str]:
@@ -577,11 +572,11 @@ async def update_from_edit(
         return profile
 
     read_version = profile.profile_version
-    result = await apply_update(db, profile, values, record, commit=False)
+    result = await apply_update(db, profile, values, commit=False)
     if outcome is not None:
         outcome.status = edit.status
         # A preference flip or a recased line adds no taste, so it leaves no applied edit.
-        if persisting(record) and diff.lines():
+        if diff.lines():
             outcome.applied = AppliedEdit(values=values, expected_version=read_version, diff=diff)
     return result
 
@@ -635,8 +630,7 @@ async def update_from_feedback(
     taste_features = _features_after(features, diff)
     if taste_features is not None:
         values.append(("taste_features", taste_features))
-    # Building this proposal stays pure for normal and no_persist requests alike;
-    # the caller decides whether and when to apply it.
+    # Building this proposal stays pure; the caller decides whether and when to apply it.
     return ProfileUpdate(expected_version=expected_version, values=tuple(values), diff=diff)
 
 

@@ -38,6 +38,7 @@ from app.services.constraints.seed_resolution import (
     resolve_one_song,
 )
 from app.services.fuzzy_genre import genres_overlap
+from app.services.genre_tags import clean_tags
 from app.services.memory_service import MemoryService
 from app.services.planner import PlanDecision
 from app.services.proposal_history import recent_chat_feedback
@@ -200,9 +201,8 @@ async def build_constraints(
     # Local read before any external call: a wanted genre the profile avoids ends
     # the turn with a question, and the confirming turn lifts that one term.
     profile_features = _taste_features(await memory.db.get(UserProfile, profile_id))
-    profile_avoid = [
-        term for term in _clean_list(profile_features.get("avoid")) if term != lifted_avoid
-    ]
+    stored_avoid = _clean_list(profile_features.get("avoid"))
+    profile_avoid = [term for term in stored_avoid if term != lifted_avoid]
     avoided = _avoided_genre(flags.genres_wanted.values, profile_avoid)
     if avoided is not None:
         remember(profile_id, conversation_id, avoided)
@@ -348,7 +348,7 @@ async def build_constraints(
             hints, _ = await asyncio.gather(
                 gather_hints(
                     kept_seeds, profile_id, artist_blocks, hint_degraded,
-                    hang_guard_s=_HANG_GUARD_S, record=record,
+                    hang_guard_s=_HANG_GUARD_S,
                 ),
                 _timed_bio(kept_seeds, seed_songs, bio_degraded, record),
             )
@@ -363,16 +363,20 @@ async def build_constraints(
     # Target precedence: genres_wanted > song tags > artist genres.
     if flags.genres_wanted.values:
         target_genres = list(flags.genres_wanted.values)
-    elif any(song.tag_vector for song in seed_songs):
-        target_genres = _uniq(tag for song in seed_songs for tag in song.tag_vector)
     else:
         target_genres = _uniq(
-            g for seed in kept_seeds for g in [*seed.genres, *seed.tags]
+            g for song in seed_songs for g in clean_tags(song.tag_vector, song.artist_name)
+        ) or _uniq(
+            g
+            for seed in kept_seeds
+            for g in clean_tags([*seed.genres, *seed.tags], seed.name)
         )
 
     profile_genres = _clean_vocab_list(profile_features.get("genres"))
     profile_core_artists = _clean_list(profile_features.get("artists_core"))
     profile_instruments = _clean_vocab_list(profile_features.get("instruments"))
+    raw_brief = profile_features.get("recommendation_brief")
+    profile_brief = raw_brief.strip() if isinstance(raw_brief, str) else ""
     core_keys = _uniq(
         key
         for artist in profile_core_artists
@@ -434,16 +438,17 @@ async def build_constraints(
         s.resolved for s in [*seed_artists, *seed_songs]
     )
 
-    # The proposer sees the profile whenever the request leaves room for taste. An
-    # exclusive gate keeps it; novelty inverts it into the departure lists.
+    # Taste is a secondary steer on every turn; novelty inverts it into departure lists.
     profile_background = (
-        (not empty_profile or bool(profile_instruments))
+        (not empty_profile or bool(profile_instruments) or bool(profile_brief))
         and not novelty
         and focus is None
-        and (not target_genres or bool(flags.genres_wanted.values))
     )
+    # The hard avoid line already states held avoids, so feedback skips their list moves.
     recent_feedback = (
-        await recent_chat_feedback(memory.db, profile_id) if profile_background else []
+        await recent_chat_feedback(memory.db, profile_id, stored_avoid)
+        if profile_background
+        else []
     )
     proposer = ProposerDirectives(
         active_blocklist=await memory.active_blocklist(profile_id),
@@ -455,6 +460,7 @@ async def build_constraints(
         # Display names, rendered verbatim in the prompt; hard enforcement stays
         # with the normalized core_artist_keys.
         avoid_core_artists=_uniq(profile_core_artists) if novelty else [],
+        profile_brief=profile_brief if profile_background else "",
         profile_genres=_uniq(profile_genres) if profile_background else [],
         profile_core_artists=(
             _uniq(profile_core_artists) if profile_background else []
@@ -466,8 +472,10 @@ async def build_constraints(
     # The reply writer gets the taste whenever there is one, unlike the proposer's
     # copy above — novelty included, where it is what the picks depart from.
     responder = ResponderDirectives(
+        profile_brief=profile_brief,
         profile_genres=_uniq(profile_genres),
         profile_core_artists=_uniq(profile_core_artists),
+        profile_avoid=profile_avoid,
     )
 
     return ConstraintSet(

@@ -20,7 +20,6 @@ from app.services.profile_service import (
     serialize_profile,
 )
 from app.services.proposal_service import ProposalService, pending_fields
-from app.services.request_telemetry import RequestRecord, persisting
 from app.services.taste_lists import normalize_list, unknown_terms
 
 logger = logging.getLogger(__name__)
@@ -237,7 +236,6 @@ async def edit_profile(
     if terms:
         raise _unknown_terms(terms)
 
-    record = RequestRecord()
     outcome = ProfileEditOutcome()
     rewrite = None
     try:
@@ -246,7 +244,6 @@ async def edit_profile(
                 db,
                 profile_id,
                 payload.display_text,
-                record,
                 preferred_catalog=payload.preferred_catalog,
                 language=payload.language,
                 lists=lists,
@@ -257,7 +254,6 @@ async def edit_profile(
             profile = await profile_service.update_preferences(
                 db,
                 profile_id,
-                record,
                 outcome,
                 preferred_catalog=payload.preferred_catalog,
                 language=payload.language,
@@ -276,10 +272,9 @@ async def edit_profile(
                 summary="\n".join(outcome.applied.diff.lines()),
                 diff=outcome.applied.diff,
             )
-            rewrite = await rewrite_if_due(db, profile_id, record)
+            rewrite = await rewrite_if_due(db, profile_id)
         # Profile row, recorded addition and any rewrite land together or not at all.
-        if persisting(record):
-            await db.commit()
+        await db.commit()
     except HTTPException:
         raise
     except ProfileConflictError as exc:

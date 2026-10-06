@@ -16,7 +16,7 @@ from app.services.profile_service import (
 )
 from app.services.proposal_history import accepted_changes_since, rewrite_anchor
 from app.services.proposal_service import ProposalService
-from app.services.request_telemetry import RequestRecord, persisting
+from app.services.request_telemetry import RequestRecord
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +61,6 @@ class ProfileRewriter:
     ) -> RewriteOutcome:
         """Rewrite the profile from the window and record the applied row that
         anchors the next one. Commit is the caller's."""
-        # A run that may not write would spend a profile call for nothing.
-        if not persisting(record):
-            return _NOT_APPLIED
-
         anchor = await rewrite_anchor(self.db, profile_id)
         changes = await accepted_changes_since(self.db, profile_id, anchor)
         liked, disliked = await MemoryService(self.db).feedback_tracks_since(
@@ -97,7 +93,7 @@ class ProfileRewriter:
         old_display = profile.display_text or ""
         values = dict(update.values)
         try:
-            await apply_update(self.db, profile, values, record, commit=False)
+            await apply_update(self.db, profile, values, commit=False)
         except ProfileConflictError:
             logger.warning("Profile rewrite for profile %s lost the version race", profile_id)
             return _NOT_APPLIED

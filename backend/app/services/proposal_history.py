@@ -1,15 +1,15 @@
 """Reads over the proposals log: the last rewrite anchor and the changes
 accepted since it, as the proposer and the rewrite prompts render them."""
 import json
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.profile_proposal import ProfileProposal, ProposalKind
-from app.services.profile_diff import ProfileDiff
+from app.services.profile_diff import FeatureMoves, ProfileDiff
 
 # What the rewrite window counts as an addition.
 ADDITION_KINDS: tuple[ProposalKind, ...] = ("chat", "edit")
@@ -26,9 +26,16 @@ class AcceptedChange:
     diff: ProfileDiff
     summary: str
 
-    def lines(self) -> list[str]:
-        """Its diff as a prompt reads it, or its summary when the diff is empty."""
-        return (self.diff.sentences() or self.summary.splitlines())[:MAX_CHANGE_LINES]
+    def lines(self, held_avoid: Collection[str] = ()) -> list[str]:
+        """Its diff as a prompt reads it, minus avoid adds already held; its summary when the diff is empty."""
+        if self.diff == ProfileDiff():
+            return self.summary.splitlines()[:MAX_CHANGE_LINES]
+        held = {term.casefold() for term in held_avoid}
+        avoid = FeatureMoves(
+            add=tuple(term for term in self.diff.avoid.add if term.casefold() not in held),
+            remove=self.diff.avoid.remove,
+        )
+        return replace(self.diff, avoid=avoid).sentences()[:MAX_CHANGE_LINES]
 
 
 def _change(diff: str | None, summary: str) -> AcceptedChange:
@@ -72,9 +79,15 @@ async def accepted_changes_since(
     return [_change(diff, summary) for diff, summary in result.all()]
 
 
-async def recent_chat_feedback(db: AsyncSession, profile_id: int) -> list[str]:
+async def recent_chat_feedback(
+    db: AsyncSession, profile_id: int, held_avoid: Collection[str]
+) -> list[str]:
     """The newest chat proposals and hand edits accepted since the last rewrite, as
     a prompt reads them: they moved display_text and the taste lists, so profile_text lags them."""
     anchor = await rewrite_anchor(db, profile_id)
     changes = await accepted_changes_since(db, profile_id, anchor)
-    return [line for change in changes[-MAX_ACCEPTED_CHANGES:] for line in change.lines()]
+    return [
+        line
+        for change in changes[-MAX_ACCEPTED_CHANGES:]
+        for line in change.lines(held_avoid)
+    ]
