@@ -254,6 +254,8 @@ class ProposalService:
             values = await _merge_edited(values, edited, profile, stored_diff(proposal))
             # The stored diff is the LLM's; the edit may have dropped parts of it.
             proposal.diff = json.dumps(_applied_diff(profile, values).as_json())
+            # An edited accept counts as the user's choice, so the rewrite keeps it like a hand edit.
+            proposal.kind = "edit"
         await apply_update(self.db, profile, values, commit=False)
         proposal.status = "accepted"
         proposal.resolved_at = utc_now()

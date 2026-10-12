@@ -252,7 +252,7 @@ async def test_run_applies_the_rewrite_and_records_the_new_anchor(db, monkeypatc
 
 async def test_run_keeps_the_lines_and_list_moves_of_the_hand_edits(db, monkeypatch):
     """The LLM may drop what a chat proposal moved, but a hand edit is the user's
-    explicit choice: older edits' lines and every edit's moves are re-applied."""
+    explicit choice: every edit's lines and moves are re-applied."""
     llm = ScriptedLLM([{
         "profile_text": "now leans jazz",
         "display_text": "jazz",

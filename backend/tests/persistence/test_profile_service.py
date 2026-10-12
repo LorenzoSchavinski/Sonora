@@ -489,7 +489,7 @@ async def test_an_edit_that_fills_the_window_rewrites_the_profile(db, monkeypatc
     )
 
     assert result["profile_rewritten"] is True
-    assert result["display_text"] == "jazz and blues"
+    assert result["display_text"] == "jazz and blues\nnow jazz only"
     # The edit bumped the version to 2, the rewrite that followed it to 3.
     assert result["profile_version"] == 3
     # The edit's own lines and moves are part of what the rewrite reconciled.

@@ -3,7 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api/api_error.dart';
-import 'api_provider.dart';
+import 'profile_controller.dart';
 import 'shared_preferences_provider.dart';
 
 /// The language sonora speaks in, independent of the device locale.
@@ -75,7 +75,7 @@ class SettingsController extends Notifier<Settings> {
     state = state.copyWith(language: language);
     await _prefs.setString(_languageKey, language.name);
     try {
-      await ref.read(apiProvider).editProfile(language: language.wireCode);
+      await ref.read(profileProvider.notifier).setLanguage(language.wireCode);
     } on ApiError catch (e) {
       // 404 means no profile yet; the language pref still applies once one exists.
       if (e.status == 404) return;

@@ -711,18 +711,19 @@ async def rewrite_profile(
 
     served(record, "profile", by_fallback=from_fallback)
 
-    # A hand edit is the user's explicit choice; the rewrite may not undo it. Window
-    # edits reach the LLM within the prompt caps, so only older edits' lines are re-added.
+    # A hand edit is the user's explicit choice; the rewrite may not undo it, so every
+    # edit's lines and list moves still in effect are re-applied to the answer.
     values: dict[str, object] = {"profile_text": new_profile_text}
+    edits = [*earlier_edits, *window_edits]
     if new_display_text:
         lines = drop_artist_list_lines(
             display_lines(strip_emphasis(new_display_text)), _artists_core(new_features)
         )
-        for edit in earlier_edits:
+        for edit in edits:
             lines = apply_moves(lines, FeatureMoves(add=edit.added, remove=edit.removed))
         values["display_text"] = "\n".join(lines)
     if isinstance(new_features, dict):
-        for edit in [*earlier_edits, *window_edits]:
+        for edit in edits:
             new_features = {**new_features, **_moved_lists(new_features, edit)}
         # Avoid holds only stated rejections, and every stated move already landed in it.
         new_features = {**new_features, "avoid": held_lists["avoid"]}

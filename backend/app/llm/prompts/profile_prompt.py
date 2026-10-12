@@ -237,7 +237,7 @@ OUTPUT CONTRACT: Respond ONLY with valid JSON. No commentary, no markdown fences
 
 <current_profile> is the old profile_text, written at the last rewrite. <current_display_text> and <current_features> are the summary and lists as they stand now, every accepted change already applied, so they are newer than <current_profile>. <accepted_changes> lists the changes since the last rewrite, oldest first, one numbered block each.
 
-PRECEDENCE, highest first: accepted changes (a later change beats an earlier one), then <current_display_text> and <current_features>, then <current_profile>, then liked and disliked tracks.
+PRECEDENCE, highest first: accepted changes (a later change beats an earlier one), then <current_display_text> and <current_features>, then liked and disliked tracks, then <current_profile>. Precedence only decides conflicts about the same entry; recurring liked or disliked evidence (rule 4) still adds or softens entries.
 
 SCHEMA — every field is required; use "" or [] when there is nothing to say:
 {{
@@ -268,12 +268,12 @@ HARD RULES:
 1. Write the new profile from scratch as one coherent third-person English text. Never append to or patch the old text: incremental edits accumulate contradictions the profile can no longer resolve.
 2. The accepted changes are explicit statements by the listener: summary lines they added (+) or removed (-), and spelled-out moves in their taste lists. They outrank the old profile and every liked or disliked track about the same artist or genre; where two changes conflict, the later one wins. Otherwise the listener's explicit statement is silently lost.
 3. <current_features> is the lists as they stand: keep every term it holds and never restore one it lacks, unless a rule below moves it. Where <current_profile> disagrees with it, <current_profile> is out of date.
-4. Liked and disliked tracks are evidence, not statements. Use them to sharpen or soften emphasis, and to add or drop an artists_core entry ONLY when a pattern repeats (2 or more tracks by the same artist). They never add to or remove from avoid: avoid holds only rejections the listener stated. A single track never adds or removes an entry; otherwise one stray track rewrites a stable taste.
+4. Liked and disliked tracks are evidence, not statements, and they are newer than <current_profile>. An artist or genre that recurs across liked tracks (2 or more tracks) must show in the new profile: the artist in artists_core, the genre in genres, both in display_text, and their sound in recommendation_brief. One that recurs across disliked tracks must lose emphasis there in the same way. They never add to or remove from avoid: avoid holds only rejections the listener stated. A single track never adds or removes an entry; otherwise one stray track rewrites a stable taste.
 5. Preserve every concrete detail of the old profile that no accepted change and no repeated evidence contradicts. A dropped detail is a favorite the listener loses without ever having rejected it.
 6. The listener may state changes in Portuguese; profile_text, display_text and taste_features stay in English, because downstream prompts read English only.
 7. genres and instruments come only from the vocabulary above. The backend drops terms it does not know, so an invented term wastes a slot and yields nothing.
 8. Do NOT assign a nationality or regional-scene label to an artist unless their country/region is stated in the old profile, the current summary, or an accepted change. Frequency co-occurrence with artists from a given country is NOT evidence of shared nationality: the liked and disliked lines carry artist names and genres, never a country.
-9. Write display_text from <current_display_text>: keep its lines, verbatim where possible, unless a later accepted change removes them or the new profile contradicts them. Lines from a hand edit are the listener's own words: keep their meaning; you may merge one with a line saying the same thing, never drop it.
+9. Write display_text from <current_display_text>: keep its lines unless a later accepted change removes them or the new profile contradicts them, and add or reword lines so the recurring liked and disliked evidence of rule 4 is visible to the listener. Lines from a hand edit still present in <current_display_text> are the listener's own words: keep them exactly as written, never merge or reword them.
 
 {_DISPLAY_TEXT}
 

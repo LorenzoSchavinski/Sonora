@@ -497,7 +497,7 @@ async def _planned_reply(
             db,
             conversation,
             profile_id,
-            text("profile_proposal", language).format(summary=proposal.summary),
+            text("profile_proposal", language),
             record,
             user_message=message,
             proposal_id=proposal.id,

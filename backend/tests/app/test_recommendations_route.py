@@ -466,7 +466,7 @@ async def test_update_profile_holds_a_proposal_and_leaves_the_profile(
             "genres": [], "artists_core": [], "instruments": [], "avoid": [],
         },
     }
-    assert result["summary"] == text("profile_proposal", "en").format(summary="+ jazz\n- rock")
+    assert result["summary"] == text("profile_proposal", "en")
     assert json.loads(pending.values) == {"display_text": "jazz"}
     assert json.loads(pending.diff) == {
         "added": ["jazz"],
@@ -519,12 +519,11 @@ async def test_feature_moves_ride_in_the_proposal_summary_and_its_fields(db, mon
         **NO_MOVES,
         "avoid": {"add": ["pagode", "sertanejo"], "remove": []},
     }
-    assert result["summary"] == text("profile_proposal", "en").format(summary=summary)
+    assert result["summary"] == text("profile_proposal", "en")
 
 
 async def test_the_proposal_reply_speaks_the_profiles_language(db, monkeypatch):
-    """A pt-BR profile gets the fixed proposal wording in Portuguese; the
-    summary lines inside it are whatever the profile service produced."""
+    """A pt-BR profile gets the fixed proposal sentence in Portuguese."""
     conversation = await _chat_in(db, "pt-turn", language="pt-BR")
     await db.commit()
     monkeypatch.setattr(
@@ -546,8 +545,7 @@ async def test_the_proposal_reply_speaks_the_profiles_language(db, monkeypatch):
 
     result = await _chat(db, conversation, "agora curto jazz")
 
-    assert result["summary"] == text("profile_proposal", "pt-BR").format(summary="+ jazz")
-    assert result["summary"].startswith("Essa é a mudança")
+    assert result["summary"] == text("profile_proposal", "pt-BR")
 
 
 @pytest.mark.parametrize(
