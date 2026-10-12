@@ -39,7 +39,9 @@ NO_MOVES = {name: {"add": [], "remove": []} for name in TASTE_LISTS}
 class _RewriteLLM:
     """Profile-role stand-in serving the rewrite the trigger asks for."""
 
-    async def generate_json(self, messages, temperature, max_tokens=None) -> dict:
+    async def generate_json(
+        self, messages, temperature, max_tokens=None, *, response_format=None
+    ) -> dict:
         return {"profile_text": "now leans jazz", "display_text": "jazz"}
 
 
