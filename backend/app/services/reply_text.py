@@ -3,14 +3,8 @@ paths that never reach an LLM still answer in the listener's language."""
 
 _REPLIES = {
     "profile_proposal": {
-        "en": (
-            "Here's the profile change I'd make:\n{summary}\n"
-            "Accept it to apply, or reject it to keep your profile as it is."
-        ),
-        "pt-BR": (
-            "Essa é a mudança que eu faria no seu perfil:\n{summary}\n"
-            "Aceite para aplicar, ou rejeite para manter seu perfil como está."
-        ),
+        "en": "I'd suggest a profile change. Accept, edit, or reject it below.",
+        "pt-BR": "Sugiro uma mudança no seu perfil. Aceite, edite ou rejeite abaixo.",
     },
     "profile_apology": {
         "en": "I couldn't update your profile right now. Could you try again in a moment?",

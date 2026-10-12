@@ -198,6 +198,15 @@ class ProfileController extends AsyncNotifier<ProfileState> {
     }
   }
 
+  /// Installs the profile the language save answers with, so the card text and version stay current.
+  Future<void> setLanguage(String wireCode) async {
+    final session = _session;
+    final saved = (await _api.editProfile(language: wireCode)).profile;
+    if (session != _session) return;
+    final current = _current.profile;
+    if (current == null || saved.version > current.version) _setProfile(saved);
+  }
+
   void setPendingProposal(Proposal? proposal) {
     final current = _current;
     // Rebuilt rather than copied: a null proposal has to clear it.
