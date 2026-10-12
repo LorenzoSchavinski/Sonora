@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
 from app.llm.prompts.profile_prompt import (
+    PROFILE_DIFF_RESPONSE_FORMAT,
+    PROFILE_RESPONSE_FORMAT,
     build_profile_rewrite_prompt,
     build_profile_update_prompt_feedback,
 )
@@ -418,8 +420,8 @@ def _require_json_object(data: object) -> dict:
     return data
 
 
-async def _fallback_rewrite(
-    messages: list[LLMMessage], stage: LLMStage, max_tokens: int
+async def _fallback_answer(
+    messages: list[LLMMessage], stage: LLMStage, max_tokens: int, response_format: dict
 ) -> dict | None:
     """One attempt on the profile role's configured fallback provider, after the
     primary has spent both of its own."""
@@ -430,15 +432,20 @@ async def _fallback_rewrite(
         record_fallback("profile")
         stage.attempts += 1
         stage.fallback = True
-        logger.warning("Profile rewrite falling back to its secondary provider")
-        return await llm.generate_json(messages, temperature=0.4, max_tokens=max_tokens)
+        logger.warning("Profile LLM falling back to its secondary provider")
+        return await llm.generate_json(
+            messages, temperature=0.4, max_tokens=max_tokens, response_format=response_format
+        )
     except Exception as e:
         logger.warning(f"Profile fallback provider failed: {e}")
         return None
 
 
 async def _profile_answer(
-    messages: list[LLMMessage], record: RequestRecord | None, max_tokens: int
+    messages: list[LLMMessage],
+    record: RequestRecord | None,
+    max_tokens: int,
+    response_format: dict,
 ) -> tuple[dict | None, bool]:
     """The profile role's JSON object answer and whether the fallback wrote it:
     two attempts on the primary, then one on the fallback. None means no
@@ -450,7 +457,7 @@ async def _profile_answer(
             stage.attempts += 1
             llm = get_llm_for_role("profile")
             data = _require_json_object(await llm.generate_json(
-                messages, temperature=0.4, max_tokens=max_tokens
+                messages, temperature=0.4, max_tokens=max_tokens, response_format=response_format
             ))
             break
         except Exception as e:
@@ -467,7 +474,7 @@ async def _profile_answer(
             break
     if data is not None:
         return data, False
-    data = await _fallback_rewrite(messages, stage, max_tokens)
+    data = await _fallback_answer(messages, stage, max_tokens, response_format)
     return (data, True) if isinstance(data, dict) else (None, False)
 
 
@@ -506,7 +513,9 @@ async def _text_edit(
     edit = ProfileDiff(added=lines.add, removed=lines.remove)
     change = "\n".join([_EDIT_CHANGE_HEADING, *edit.lines()])
     messages = build_profile_update_prompt_feedback("\n".join(current), lists, change)
-    data, from_fallback = await _profile_answer(messages, record, _FEEDBACK_MAX_TOKENS)
+    data, from_fallback = await _profile_answer(
+        messages, record, _FEEDBACK_MAX_TOKENS, PROFILE_DIFF_RESPONSE_FORMAT
+    )
     if data is None:
         # The lines are the user's own words; only the list moves needed a provider.
         logger.warning(
@@ -596,7 +605,9 @@ async def update_from_feedback(
     features = stored_features(taste_features)
     lists = feature_lists(features)
     messages = build_profile_update_prompt_feedback(display_text, lists, raw_message)
-    data, from_fallback = await _profile_answer(messages, record, _FEEDBACK_MAX_TOKENS)
+    data, from_fallback = await _profile_answer(
+        messages, record, _FEEDBACK_MAX_TOKENS, PROFILE_DIFF_RESPONSE_FORMAT
+    )
     if data is None:
         return None
     served(record, "profile", by_fallback=from_fallback)
@@ -695,7 +706,9 @@ async def rewrite_profile(
         disliked,
         display_text=display_text,
     )
-    data, from_fallback = await _profile_answer(messages, record, _REWRITE_MAX_TOKENS)
+    data, from_fallback = await _profile_answer(
+        messages, record, _REWRITE_MAX_TOKENS, PROFILE_RESPONSE_FORMAT
+    )
     if data is None:
         return None
 

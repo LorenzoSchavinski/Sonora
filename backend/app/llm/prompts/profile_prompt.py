@@ -1,6 +1,7 @@
 from app.llm.base import LLMMessage
 from app.llm.prompts.listener_text import defuse
 from app.llm.prompts.taste_vocab import GENRES_CSV, INSTRUMENTS_CSV
+from app.services.profile_diff import TASTE_LISTS
 from app.services.proposal_history import MAX_ACCEPTED_CHANGES, AcceptedChange
 
 _RECOMMENDATION_BRIEF = "<2-3 plain English sentences, no artist names: the center of this taste and what ties it together in concrete sound (energy, mood, tempo, production, vocals, era); which side styles matter and how much against that center; a dominant sung language or regional scene when the profile clearly shows one, as a share ('mostly Japanese-language rock'), never a requirement. only what the profile supports. never avoids or rejections (those live only in avoid), counts, markdown or citation marks>"
@@ -16,6 +17,53 @@ _GENRES = "<0-12 terms from the GENRES vocabulary the music clearly belongs to; 
 _INSTRUMENTS = "<0-10 terms from the INSTRUMENTS vocabulary clearly prominent in the music; [] when unsure>"
 _ARTISTS_CORE = "<artists central to this taste: bare names in original capitalization, never counts>"
 _AVOID = "<genres or artists the listener stated they reject; never inferred from tracks>"
+
+
+def _strict_object(properties: dict) -> dict:
+    """Strict json_schema mode requires every key and no extras, at every level."""
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+_STRING_LIST = {"type": "array", "items": {"type": "string"}}
+_LIST_MOVES = _strict_object({"add": _STRING_LIST, "remove": _STRING_LIST})
+
+# Generation and rewrite answer the same profile shape.
+PROFILE_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "profile",
+        "strict": True,
+        "schema": _strict_object({
+            "profile_text": {"type": "string"},
+            "display_text": {"type": "string"},
+            "taste_features": _strict_object({
+                "recommendation_brief": {"type": "string"},
+                "genres": _STRING_LIST,
+                "instruments": _STRING_LIST,
+                "artists_core": _STRING_LIST,
+                "avoid": _STRING_LIST,
+            }),
+        }),
+    },
+}
+
+PROFILE_DIFF_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "profile_diff",
+        "strict": True,
+        "schema": _strict_object({
+            "added": _STRING_LIST,
+            "removed": _STRING_LIST,
+            "features": _strict_object({name: _LIST_MOVES for name in TASTE_LISTS}),
+        }),
+    },
+}
 
 # The profile is English end to end; the summary shown to a pt-BR user is a
 # stored translation, never the LLM's own Portuguese.

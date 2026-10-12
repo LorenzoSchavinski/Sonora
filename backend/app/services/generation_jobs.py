@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.llm.base import LLMMessage
 from app.llm.fallback_telemetry import record_fallback
 from app.llm.prompts.profile_prompt import (
+    PROFILE_RESPONSE_FORMAT,
     build_playlist_profile_prompt,
     build_profile_generation_prompt,
 )
@@ -70,7 +71,10 @@ async def generate_profile(
     try:
         llm = get_llm_for_role("profile")
         return await llm.generate_json(
-            messages, temperature=_PROFILE_TEMPERATURE, max_tokens=_PROFILE_MAX_TOKENS
+            messages,
+            temperature=_PROFILE_TEMPERATURE,
+            max_tokens=_PROFILE_MAX_TOKENS,
+            response_format=PROFILE_RESPONSE_FORMAT,
         )
     except Exception as exc:
         logger.exception("profile generation from %s failed", source)
@@ -84,7 +88,10 @@ async def generate_profile(
             record_fallback("profile")
             logger.warning("profile generation falling back to its secondary provider")
             return await llm.generate_json(
-                messages, temperature=_PROFILE_TEMPERATURE, max_tokens=_PROFILE_MAX_TOKENS
+                messages,
+                temperature=_PROFILE_TEMPERATURE,
+                max_tokens=_PROFILE_MAX_TOKENS,
+                response_format=PROFILE_RESPONSE_FORMAT,
             )
     except Exception as exc:
         logger.warning("profile fallback provider failed: %s: %s", type(exc).__name__, exc)

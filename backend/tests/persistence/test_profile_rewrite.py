@@ -24,7 +24,7 @@ class _VersionBumpingLLM:
     def __init__(self, db):
         self._db = db
 
-    async def generate_json(self, messages, temperature, max_tokens=None):
+    async def generate_json(self, messages, temperature, max_tokens=None, *, response_format=None):
         await self._db.execute(
             update(UserProfile)
             .where(UserProfile.user_id == SESSION)
