@@ -2,10 +2,11 @@ import logging
 from functools import lru_cache
 from typing import Callable, Literal
 
-from app.config import Settings, get_settings
+from app.config import ReasoningEffort, Settings, get_settings
 from app.llm.base import LLMProvider
 from app.llm.gemini import GeminiProvider
 from app.llm.groq import GroqProvider
+from app.llm.openai_compatible import OpenAICompatibleProvider
 from app.llm.vercel import VercelProvider
 
 logger = logging.getLogger(__name__)
@@ -14,7 +15,7 @@ logger = logging.getLogger(__name__)
 # configure a fallback provider+model.
 Role = Literal["planner", "proposer", "profile", "responder"]
 
-_PROVIDERS: dict[str, Callable[[str], LLMProvider]] = {
+_PROVIDERS: dict[str, type[OpenAICompatibleProvider]] = {
     "gemini": GeminiProvider,
     "groq": GroqProvider,
     "vercel": VercelProvider,
@@ -49,6 +50,22 @@ def _assignment(settings: Settings, role: Role) -> tuple[str, str]:
             return settings.PROFILE_PROVIDER, settings.PROFILE_MODEL
         case "responder":
             return settings.RESPONDER_PROVIDER, settings.RESPONDER_MODEL
+        case _:
+            raise ValueError(
+                f"Unknown role {role!r}; expected one of {sorted(Role.__args__)}"
+            )
+
+
+def _reasoning_effort(settings: Settings, role: Role) -> ReasoningEffort | None:
+    match role:
+        case "planner":
+            return settings.PLANNER_REASONING_EFFORT
+        case "proposer":
+            return settings.PROPOSER_REASONING_EFFORT
+        case "profile":
+            return settings.PROFILE_REASONING_EFFORT
+        case "responder":
+            return settings.RESPONDER_REASONING_EFFORT
         case _:
             raise ValueError(
                 f"Unknown role {role!r}; expected one of {sorted(Role.__args__)}"
@@ -105,7 +122,9 @@ def get_llm_for_role(role: Role) -> LLMProvider:
     """Provider+model bound to a pipeline role. Failover to <ROLE>_FALLBACK_* is a
     separate opt-in call the caller makes only once this one has failed."""
     provider_name, model = validate_primary_assignment(role)
-    return _PROVIDERS[provider_name](model)
+    return _PROVIDERS[provider_name](
+        model, reasoning_effort=_reasoning_effort(get_settings(), role)
+    )
 
 
 def fallback_assignment(role: Role) -> tuple[str, str] | None:
