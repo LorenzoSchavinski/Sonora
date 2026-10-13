@@ -1,5 +1,9 @@
 from pydantic_settings import BaseSettings
 from functools import lru_cache
+from typing import Literal
+
+# The OpenAI-compatible `reasoning_effort` vocabulary.
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high"]
 
 
 class Settings(BaseSettings):
@@ -45,6 +49,12 @@ class Settings(BaseSettings):
     PROFILE_MODEL: str = "gemini-flash-latest"
     RESPONDER_PROVIDER: str = "gemini"
     RESPONDER_MODEL: str = "gemini-flash-latest"
+
+    # Optional per-role reasoning effort for the primary model; unset keeps the provider default.
+    PLANNER_REASONING_EFFORT: ReasoningEffort | None = None
+    PROPOSER_REASONING_EFFORT: ReasoningEffort | None = None
+    PROFILE_REASONING_EFFORT: ReasoningEffort | None = None
+    RESPONDER_REASONING_EFFORT: ReasoningEffort | None = None
 
     # Optional per-role fallback, off by default; both halves required when set.
     # Tried once after the primary exhausts its retry on a provider outage.
