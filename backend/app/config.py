@@ -67,6 +67,12 @@ class Settings(BaseSettings):
     RESPONDER_FALLBACK_PROVIDER: str = ""
     RESPONDER_FALLBACK_MODEL: str = ""
 
+    # Optional per-role reasoning effort for the fallback model; unset keeps the provider default.
+    PLANNER_FALLBACK_REASONING_EFFORT: ReasoningEffort | None = None
+    PROPOSER_FALLBACK_REASONING_EFFORT: ReasoningEffort | None = None
+    PROFILE_FALLBACK_REASONING_EFFORT: ReasoningEffort | None = None
+    RESPONDER_FALLBACK_REASONING_EFFORT: ReasoningEffort | None = None
+
     # Catalog
     # comma-separated subset of: deezer, itunes, youtube, spotify (case/space tolerant)
     CATALOG_PROVIDERS: str = "deezer,itunes,youtube,spotify"
