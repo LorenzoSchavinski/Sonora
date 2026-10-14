@@ -1,0 +1,22 @@
+[
+  {"id": "r01", "kind": "genre", "lang": "en", "message": "recommend me some japanese rock with heavy guitars"},
+  {"id": "r02", "kind": "genre", "lang": "pt", "message": "me indica umas músicas de j-pop animadas"},
+  {"id": "r03", "kind": "genre", "lang": "en", "message": "I want symphonic metal with female vocals"},
+  {"id": "r04", "kind": "genre", "lang": "pt", "message": "quero ouvir gothic metal, coisa bem sombria"},
+  {"id": "r05", "kind": "genre", "lang": "en", "message": "give me some melodic death metal"},
+  {"id": "r06", "kind": "genre", "lang": "pt", "message": "me recomenda música doujin, tipo arranjos de touhou"},
+  {"id": "r07", "kind": "similar_artist", "lang": "en", "message": "songs similar to Ling tosite sigure"},
+  {"id": "r08", "kind": "similar_artist", "lang": "pt", "message": "algo parecido com Band-Maid"},
+  {"id": "r09", "kind": "similar_artist", "lang": "en", "message": "artists like Nightwish but less known"},
+  {"id": "r10", "kind": "similar_artist", "lang": "pt", "message": "bandas parecidas com Imperial Circus Dead Decadence"},
+  {"id": "r11", "kind": "similar_artist", "lang": "en", "message": "more stuff in the vein of BABYMETAL"},
+  {"id": "r12", "kind": "mood", "lang": "en", "message": "something intense and cathartic for a late night drive"},
+  {"id": "r13", "kind": "mood", "lang": "pt", "message": "músicas melancólicas com piano e vocal feminino"},
+  {"id": "r14", "kind": "mood", "lang": "en", "message": "upbeat energetic songs to work out to"},
+  {"id": "r15", "kind": "mood", "lang": "pt", "message": "quero algo épico e orquestral pra estudar"},
+  {"id": "r16", "kind": "discovery", "lang": "en", "message": "surprise me with something outside my usual taste"},
+  {"id": "r17", "kind": "discovery", "lang": "pt", "message": "me mostra bandas novas que eu provavelmente não conheço"},
+  {"id": "r18", "kind": "country", "lang": "en", "message": "metal bands from Finland"},
+  {"id": "r19", "kind": "country", "lang": "pt", "message": "rock brasileiro pesado"},
+  {"id": "r20", "kind": "country", "lang": "en", "message": "japanese girl bands with a rock sound"}
+]

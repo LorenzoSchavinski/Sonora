@@ -20,5 +20,6 @@ backend/sonora.db
 backend/sonora.db-shm
 backend/sonora.db-wal
 _tmp/
+backend/scripts/measurement/*/out/
 server.pid
 start_server.ps1

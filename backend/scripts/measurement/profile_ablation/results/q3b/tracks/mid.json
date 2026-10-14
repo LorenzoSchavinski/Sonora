@@ -1,0 +1,533 @@
+[
+  {
+    "title": "ghost",
+    "artist": "SPOOL",
+    "genres": [
+      "alternative rock",
+      "dream pop",
+      "indie rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "スーサイド・ガール",
+    "artist": "SPOOL",
+    "genres": [
+      "alternative rock",
+      "dream pop",
+      "indie rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "ダブル・プラトニツク・スウイサイド",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "天使",
+    "artist": "Ako",
+    "genres": [
+      "indie pop",
+      "j-pop",
+      "singer-songwriter"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Virgin Suicide",
+    "artist": "宇宙ネコ子",
+    "country": "Japan"
+  },
+  {
+    "title": "STARRY STAIRWAY",
+    "artist": "Plastic Girl In Closet",
+    "genres": [
+      "shoegaze",
+      "pop rock"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "In My Blood",
+    "artist": "SPOOL",
+    "genres": [
+      "alternative rock",
+      "dream pop",
+      "indie rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "まほろばのリアクタンス",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Like A Raspberry",
+    "artist": "宇宙ネコ子",
+    "country": "Japan"
+  },
+  {
+    "title": "√2匹",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "不良マネキン",
+    "artist": "フレネシ",
+    "genres": [
+      "Pop",
+      "Singer & Songwriter"
+    ],
+    "release_date": "2020-07-07",
+    "preview_url": "https://cdnt-preview.dzcdn.net/api/1/1/0/1/0/0/0101f468f654e62de7aa1ed4cbace7d6.mp3?hdnea=exp=1791927069~acl=/api/1/1/0/1/0/0/0101f468f654e62de7aa1ed4cbace7d6.mp3*~data=user_id=0,application_id=42~hmac=317e078f7ecd9f8c86efaeea4410c0439ca56b8e0dda290048da531149c2e6da"
+  },
+  {
+    "title": "感じる計算機、二十一歳",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "睡眠抄",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "ハミング・バード",
+    "artist": "SPOOL",
+    "genres": [
+      "alternative rock",
+      "dream pop",
+      "indie rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "somewhere",
+    "artist": "SPOOL",
+    "genres": [
+      "alternative rock",
+      "dream pop",
+      "indie rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Sucide Girl",
+    "artist": "SPOOL"
+  },
+  {
+    "title": "Be My Valentine",
+    "artist": "SPOOL",
+    "genres": [
+      "alternative rock",
+      "dream pop",
+      "indie rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "She's like a bluemoon",
+    "artist": "SPOOL"
+  },
+  {
+    "title": "び、ね、つ",
+    "artist": "宇宙ネコ子, YOU IRIE",
+    "instruments": [
+      "bass guitar",
+      "drums (drum set)",
+      "guitar"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "刺したい",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Blurred Lights",
+    "artist": "Oeil",
+    "genres": [
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "幽霊少女は八月を殺す",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "ガラスの虹",
+    "artist": "宇宙ネコ子, reddam",
+    "instruments": [
+      "bass guitar",
+      "drums (drum set)",
+      "guitar"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "少女の官能基",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "剥がれてく",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "springpool",
+    "artist": "SPOOL",
+    "genres": [
+      "alternative rock",
+      "dream pop",
+      "indie rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Perfect",
+    "artist": "Oeil",
+    "genres": [
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "White",
+    "artist": "Oeil",
+    "genres": [
+      "rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "nightescape",
+    "artist": "SPOOL",
+    "genres": [
+      "alternative rock",
+      "dream pop",
+      "indie rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "恍惚教室",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Myrtle",
+    "artist": "Oeil",
+    "genres": [
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Urban Twilight",
+    "artist": "Oeil",
+    "genres": [
+      "rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Owl Moon (Shadow)",
+    "artist": "Oeil",
+    "genres": [
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "blooming in the morning",
+    "artist": "SPOOL",
+    "genres": [
+      "alternative rock",
+      "dream pop",
+      "indie rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Memories of the Past",
+    "artist": "Oeil",
+    "genres": [
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Dracaena Sanderiana",
+    "artist": "Oeil",
+    "genres": [
+      "rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Monstersfilm",
+    "artist": "Oeil"
+  },
+  {
+    "title": "ぼくらの倒錯ごっこ",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "nevv song",
+    "artist": "SPOOL",
+    "genres": [
+      "alternative rock",
+      "dream pop",
+      "indie rock",
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Shoreline",
+    "artist": "Oeil",
+    "genres": [
+      "shoegaze"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "もぎたてのディスコミュニケーション",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "瞳憬日より",
+    "artist": "溶けない名前",
+    "genres": [
+      "alternative rock",
+      "j-pop",
+      "j-rock",
+      "shoegaze"
+    ],
+    "tags": [
+      "indie"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "tombi",
+    "artist": "macaroom",
+    "country": "Japan",
+    "genres": [
+      "Electro"
+    ],
+    "release_date": "2018-03-07",
+    "preview_url": "https://cdnt-preview.dzcdn.net/api/1/1/b/f/a/0/bfa6891e945b075b9b88df1f5098f694.mp3?hdnea=exp=1791927078~acl=/api/1/1/b/f/a/0/bfa6891e945b075b9b88df1f5098f694.mp3*~data=user_id=0,application_id=42~hmac=615084b3aa9d41fbc27d565bd5e5d25dc0d6f219a5f385620779fa4e4b08eb76"
+  },
+  {
+    "title": "grayscale",
+    "artist": "Aiobahn, phritz, やぎぬまかな",
+    "genres": [
+      "future bounce"
+    ],
+    "country": "South Korea"
+  },
+  {
+    "title": "春と修羅",
+    "artist": "HARU NEMURI",
+    "genres": [
+      "art pop",
+      "indie pop",
+      "j-pop",
+      "post-hardcore",
+      "punk",
+      "rock"
+    ],
+    "instruments": [
+      "bass guitar",
+      "guitar"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "somewhere",
+    "artist": "Ako",
+    "genres": [
+      "indie pop",
+      "j-pop",
+      "singer-songwriter"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "鳴らして",
+    "artist": "HARU NEMURI",
+    "genres": [
+      "art pop",
+      "indie pop",
+      "j-pop",
+      "post-hardcore",
+      "punk",
+      "rock"
+    ],
+    "instruments": [
+      "bass guitar",
+      "guitar"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "残暑です",
+    "artist": "Ai Higuchi",
+    "genres": [
+      "ballad",
+      "folk",
+      "j-pop",
+      "singer-songwriter"
+    ],
+    "tags": [
+      "2010s",
+      "acoustic",
+      "world"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Timeless",
+    "artist": "宇宙ネコ子",
+    "country": "Japan"
+  },
+  {
+    "title": "サマースクール",
+    "artist": "SEAPOOL",
+    "country": "Japan",
+    "genres": [
+      "Rock"
+    ],
+    "release_date": "2018-10-18",
+    "preview_url": "https://cdnt-preview.dzcdn.net/api/1/1/0/d/3/0/0d3bda6a98ae17e8f3d3b7518f5cb987.mp3?hdnea=exp=1791927078~acl=/api/1/1/0/d/3/0/0d3bda6a98ae17e8f3d3b7518f5cb987.mp3*~data=user_id=0,application_id=42~hmac=7a33f36029255f702101710db8c9155ffb035dd13ec8e86c929adc2075b6c0a1"
+  }
+]

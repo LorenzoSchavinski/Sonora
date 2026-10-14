@@ -1,0 +1,451 @@
+[
+  {
+    "title": "Army of the Night",
+    "artist": "Powerwolf",
+    "genres": [
+      "heavy metal",
+      "power metal",
+      "rock",
+      "metal"
+    ],
+    "tags": [
+      "german"
+    ],
+    "instruments": [
+      "bass guitar",
+      "drums (drum set)",
+      "electric guitar",
+      "keyboard",
+      "organ",
+      "percussion"
+    ],
+    "country": "Germany"
+  },
+  {
+    "title": "Divine Attack - Shingeki -",
+    "artist": "BABYMETAL",
+    "genres": [
+      "kawaii metal",
+      "metal",
+      "alternative metal",
+      "j-pop",
+      "j-rock",
+      "metalcore",
+      "pop",
+      "pop metal",
+      "trance metal"
+    ],
+    "tags": [
+      "j-metal",
+      "idol"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Sunset Kiss (feat. Polyphia)",
+    "artist": "BABYMETAL, Polyphia",
+    "genres": [
+      "alternative metal",
+      "kawaii metal",
+      "metal",
+      "j-pop",
+      "j-rock",
+      "metalcore",
+      "pop",
+      "pop metal",
+      "trance metal"
+    ],
+    "tags": [
+      "j-metal",
+      "idol"
+    ],
+    "instruments": [
+      "bass guitar",
+      "guitar"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Road of Resistance",
+    "artist": "BABYMETAL",
+    "genres": [
+      "heavy metal",
+      "j-pop",
+      "metal",
+      "pop",
+      "power metal",
+      "progressive metal",
+      "rock",
+      "kawaii metal",
+      "alternative metal",
+      "j-rock",
+      "metalcore",
+      "pop metal",
+      "trance metal"
+    ],
+    "tags": [
+      "j-metal",
+      "idol"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "We Are",
+    "artist": "ONE OK ROCK",
+    "genres": [
+      "j-rock",
+      "alternative rock",
+      "rock",
+      "post-hardcore"
+    ],
+    "instruments": [
+      "bass guitar",
+      "drums (drum set)",
+      "guitar",
+      "piano"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "光の道標",
+    "artist": "Kano",
+    "genres": [
+      "j-pop"
+    ],
+    "tags": [
+      "virtual youtuber",
+      "utaite",
+      "vtuber"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "CAFUNE",
+    "artist": "Kano",
+    "genres": [
+      "j-pop"
+    ],
+    "tags": [
+      "virtual youtuber",
+      "utaite",
+      "vtuber"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "white silence (album version)",
+    "artist": "TK from Ling tosite sigure",
+    "instruments": [
+      "bass guitar",
+      "drums (drum set)",
+      "guitar",
+      "piano"
+    ],
+    "country": "Japan",
+    "genres": [
+      "Rock"
+    ],
+    "bpm": 170.14,
+    "release_date": "2012-11-07",
+    "preview_url": "https://cdnt-preview.dzcdn.net/api/1/1/e/1/d/0/e1d2f87a0f49f51dec594e8274195da5.mp3?hdnea=exp=1791921004~acl=/api/1/1/e/1/d/0/e1d2f87a0f49f51dec594e8274195da5.mp3*~data=user_id=0,application_id=42~hmac=2cc9d086a7c7145f4511681b355dabe7ab1b1e6ad436db21d23d85977f0de7a6"
+  },
+  {
+    "title": "鶴の仕返し",
+    "artist": "TK from Ling tosite sigure",
+    "instruments": [
+      "bass guitar",
+      "cello",
+      "drums (drum set)",
+      "guitar",
+      "piano",
+      "viola",
+      "violin"
+    ],
+    "country": "Japan",
+    "tags": [
+      "japanese",
+      "j-rock",
+      "alternative",
+      "indie",
+      "post-hardcore"
+    ]
+  },
+  {
+    "title": "copy light - From THE FIRST TAKE",
+    "artist": "TK from Ling tosite sigure",
+    "instruments": [
+      "cello",
+      "guitar",
+      "piano",
+      "violin"
+    ],
+    "country": "Japan",
+    "genres": [
+      "Rock"
+    ],
+    "release_date": "2021-04-14",
+    "preview_url": "https://cdnt-preview.dzcdn.net/api/1/1/c/3/0/0/c30ba486d56418fea1f92806e6b07e8b.mp3?hdnea=exp=1791921024~acl=/api/1/1/c/3/0/0/c30ba486d56418fea1f92806e6b07e8b.mp3*~data=user_id=0,application_id=42~hmac=f3d45ee37c9b1bcf37377a8bcbad603eea1d4532dc4a3a087d05de9f37f31b31"
+  },
+  {
+    "title": "Abnormal trick",
+    "artist": "TK from Ling tosite sigure",
+    "instruments": [
+      "bass guitar",
+      "cello",
+      "drums (drum set)",
+      "flute",
+      "guitar",
+      "piano",
+      "strings",
+      "viola",
+      "violin"
+    ],
+    "country": "Japan",
+    "genres": [
+      "Rock"
+    ],
+    "bpm": 164.72,
+    "release_date": "2012-11-07",
+    "preview_url": "https://cdnt-preview.dzcdn.net/api/1/1/0/b/e/0/0bef77a45a13ae9d829fda8ce3764673.mp3?hdnea=exp=1791921024~acl=/api/1/1/0/b/e/0/0bef77a45a13ae9d829fda8ce3764673.mp3*~data=user_id=0,application_id=42~hmac=870ae159fc65111a41248a3f26ac472c47c1226206b91745246ef05b45c7ed60"
+  },
+  {
+    "title": "unravel",
+    "artist": "TK from Ling tosite sigure",
+    "instruments": [
+      "bass guitar",
+      "drums (drum set)",
+      "guitar",
+      "piano",
+      "violin"
+    ],
+    "country": "Japan",
+    "genres": [
+      "Rock"
+    ],
+    "bpm": 135.11,
+    "release_date": "2014-07-23",
+    "preview_url": "https://cdnt-preview.dzcdn.net/api/1/1/a/9/7/0/a97dfb5909dac71eb634dc1d29972f84.mp3?hdnea=exp=1791921024~acl=/api/1/1/a/9/7/0/a97dfb5909dac71eb634dc1d29972f84.mp3*~data=user_id=0,application_id=42~hmac=fc7ad2ebe3663e44dd43e5952a8adb62f3e53b926c87c0b6581cf358e5a8ead9"
+  },
+  {
+    "title": "katharsis",
+    "artist": "TK from Ling tosite sigure",
+    "instruments": [
+      "bass guitar",
+      "cello",
+      "drums (drum set)",
+      "guitar",
+      "piano",
+      "violin"
+    ],
+    "country": "Japan",
+    "genres": [
+      "Rock"
+    ],
+    "release_date": "2018-11-21",
+    "preview_url": "https://cdnt-preview.dzcdn.net/api/1/1/d/2/f/0/d2fd216c7703aaa044e82527a61febdd.mp3?hdnea=exp=1791921025~acl=/api/1/1/d/2/f/0/d2fd216c7703aaa044e82527a61febdd.mp3*~data=user_id=0,application_id=42~hmac=93b8c197148008f74fda8e97f740e7d8b8bdc7ff490e6666c169a0f6fd98ab87"
+  },
+  {
+    "title": "unravel - From THE FIRST TAKE",
+    "artist": "TK from Ling tosite sigure",
+    "instruments": [
+      "cello",
+      "piano",
+      "violin"
+    ],
+    "country": "Japan",
+    "genres": [
+      "Rock"
+    ],
+    "release_date": "2020-07-24",
+    "preview_url": "https://cdnt-preview.dzcdn.net/api/1/1/4/e/4/0/4e43071f8369043fbc5f8e1ddfe060c0.mp3?hdnea=exp=1791921025~acl=/api/1/1/4/e/4/0/4e43071f8369043fbc5f8e1ddfe060c0.mp3*~data=user_id=0,application_id=42~hmac=5f815a33c91f12ed47078a7e16922dd03aa375183fbe716e7f0069a19047c548"
+  },
+  {
+    "title": "22 ft. HATSUNE MIKU",
+    "artist": "THAT THAT THAT THAT THAT, Hatsune Miku",
+    "genres": [
+      "Pop"
+    ],
+    "release_date": "2025-10-17",
+    "preview_url": "https://cdnt-preview.dzcdn.net/api/1/1/1/a/4/0/1a418306313530b143b40fc8cdd36dca.mp3?hdnea=exp=1791921009~acl=/api/1/1/1/a/4/0/1a418306313530b143b40fc8cdd36dca.mp3*~data=user_id=0,application_id=42~hmac=2bb2b430ef9685a37eaae3d67523d7dfe54fa8085a08481d5f19454315423316"
+  },
+  {
+    "title": "ラビットホール",
+    "artist": "DECO*27",
+    "genres": [
+      "alternative metal",
+      "alternative rock",
+      "ballad",
+      "dance-pop",
+      "electronic",
+      "funk",
+      "hardstyle",
+      "jazz",
+      "pop",
+      "pop rock",
+      "power pop",
+      "rock",
+      "soul",
+      "j-pop",
+      "j-rock",
+      "singer-songwriter"
+    ],
+    "tags": [
+      "vocaloid"
+    ],
+    "instruments": [
+      "electric bass guitar"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "マシュマロ",
+    "artist": "DECO*27",
+    "genres": [
+      "j-pop",
+      "j-rock",
+      "singer-songwriter"
+    ],
+    "tags": [
+      "vocaloid"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "プロポーズ",
+    "artist": "9Lana",
+    "genres": [
+      "j-pop",
+      "pop",
+      "yakousei"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "GHOST",
+    "artist": "Hoshimachi Suisei",
+    "genres": [
+      "j-pop"
+    ],
+    "tags": [
+      "hololive",
+      "vtuber",
+      "virtual youtuber"
+    ],
+    "instruments": [
+      "acoustic guitar",
+      "drums (drum set)",
+      "electric bass guitar",
+      "electric guitar"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "ビビデバ",
+    "artist": "Hoshimachi Suisei",
+    "genres": [
+      "j-pop"
+    ],
+    "tags": [
+      "hololive",
+      "vtuber",
+      "virtual youtuber"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Stellar Stellar",
+    "artist": "Hoshimachi Suisei",
+    "genres": [
+      "j-pop"
+    ],
+    "tags": [
+      "hololive",
+      "vtuber",
+      "virtual youtuber"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "Pray",
+    "artist": "Tommy heavenly6",
+    "genres": [
+      "hard rock",
+      "pop",
+      "pop punk",
+      "pop rock",
+      "rock",
+      "j-pop",
+      "j-rock"
+    ],
+    "tags": [
+      "n"
+    ],
+    "instruments": [
+      "drums (drum set)"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "悲痛なる跫音は哀しき邂逅 mode:α feat. Yuto Iizuka",
+    "artist": "Imperial Circus Dead Decadence, Yuto Iizuka",
+    "tags": [
+      "symphonic black metal",
+      "melodic death metal",
+      "black metal",
+      "metal",
+      "doujin ongaku"
+    ]
+  },
+  {
+    "title": "黄泉より聴こゆ、皇国の燈と焔の少女。",
+    "artist": "Imperial Circus Dead Decadence",
+    "genres": [
+      "progressive metal",
+      "avant-garde metal",
+      "death metal",
+      "deathcore",
+      "melodic black metal",
+      "melodic death metal",
+      "neoclassical metal",
+      "power metal",
+      "symphonic black metal",
+      "black metal",
+      "metal"
+    ],
+    "tags": [
+      "symphonic death metal",
+      "symphonic power metal",
+      "blackened melodic death metal",
+      "blackened power metal",
+      "neoclassical power metal",
+      "doujin ongaku"
+    ],
+    "country": "Japan"
+  },
+  {
+    "title": "謳",
+    "artist": "Imperial Circus Dead Decadence",
+    "genres": [
+      "progressive metal",
+      "avant-garde metal",
+      "death metal",
+      "deathcore",
+      "melodic black metal",
+      "melodic death metal",
+      "neoclassical metal",
+      "power metal",
+      "symphonic black metal",
+      "black metal",
+      "metal"
+    ],
+    "tags": [
+      "symphonic death metal",
+      "symphonic power metal",
+      "blackened melodic death metal",
+      "blackened power metal",
+      "neoclassical power metal",
+      "doujin ongaku"
+    ],
+    "country": "Japan"
+  }
+]
