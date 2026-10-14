@@ -1,4 +1,4 @@
-"""Last.fm listener counts for the reference sample and every Q4 artist, cached
+"""Last.fm listener counts for the reference sample and every Q5 artist, cached
 in one json so reruns only fetch what is missing."""
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ async def _listeners(client: httpx.AsyncClient, params: dict) -> dict:
     raise RuntimeError(f"last.fm kept failing for {params}")
 
 
-def q4_artists(root: Path, runs: Path) -> set[str]:
+def q5_artists(root: Path, runs: Path) -> set[str]:
     names = {d["artist"] for row in read_rows(runs) for d in row["delivered"]}
     names |= {t["artist"] for row in read_rows(root / "llm_only.jsonl") for t in row["tracks"] if t["artist"]}
     return names
@@ -57,7 +57,7 @@ async def run(root: Path, runs: Path) -> int:
     cache_path = root / "listeners.json"
     cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
     jobs = [("mbid:" + a["id"], {"mbid": a["id"]}, a["name"]) for a in reference_artists()]
-    jobs += [(name_key(n), {"artist": primary_credit(n)}, None) for n in sorted(q4_artists(root, runs))]
+    jobs += [(name_key(n), {"artist": primary_credit(n)}, None) for n in sorted(q5_artists(root, runs))]
     pending = [job for job in jobs if job[0] not in cache]
     print(f"{len(jobs) - len(pending)} cached, {len(pending)} to fetch")
     async with httpx.AsyncClient(timeout=20) as client:
