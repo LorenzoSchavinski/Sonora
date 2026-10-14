@@ -117,6 +117,23 @@ def _fallback_setting(settings: Settings, role: Role) -> tuple[str, str]:
             )
 
 
+def _fallback_reasoning_effort(settings: Settings, role: Role) -> ReasoningEffort | None:
+    match role:
+        case "planner":
+            return settings.PLANNER_FALLBACK_REASONING_EFFORT
+        case "proposer":
+            return settings.PROPOSER_FALLBACK_REASONING_EFFORT
+        case "profile":
+            return settings.PROFILE_FALLBACK_REASONING_EFFORT
+        case "responder":
+            return settings.RESPONDER_FALLBACK_REASONING_EFFORT
+        case _:
+            raise ValueError(
+                f"Unknown fallback role {role!r}; "
+                f"expected one of {sorted(Role.__args__)}"
+            )
+
+
 @lru_cache(maxsize=4)
 def get_llm_for_role(role: Role) -> LLMProvider:
     """Provider+model bound to a pipeline role. Failover to <ROLE>_FALLBACK_* is a
@@ -156,4 +173,6 @@ def get_fallback_llm_for_role(role: Role) -> LLMProvider | None:
         logger.info("No fallback LLM configured for role %r", role)
         return None
     provider_name, model = assignment
-    return _PROVIDERS[provider_name](model)
+    return _PROVIDERS[provider_name](
+        model, reasoning_effort=_fallback_reasoning_effort(get_settings(), role)
+    )
