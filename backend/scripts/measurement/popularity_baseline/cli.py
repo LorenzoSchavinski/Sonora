@@ -17,7 +17,7 @@ def _parser() -> argparse.ArgumentParser:
     common.add_argument("--dir", type=Path, default=DEFAULT_DIR, help=f"output directory (default {DEFAULT_DIR})")
     common.add_argument("--runs", type=Path, default=DEFAULT_RUNS, help=f"Q2 runs.jsonl to compare against (default {DEFAULT_RUNS})")
 
-    parser = argparse.ArgumentParser(description="Q4 popularity of Sonora's delivery against the LLM alone")
+    parser = argparse.ArgumentParser(description="Q5 popularity of Sonora's delivery against the LLM alone")
     commands = parser.add_subparsers(dest="command", required=True)
     llm_only = commands.add_parser(
         "llm_only", parents=[common], help="ask the proposer model alone for as many tracks as each run delivered"

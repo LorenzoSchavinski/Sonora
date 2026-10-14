@@ -1,4 +1,4 @@
-"""Q4 baseline: the proposer model alone, given the profile lines the proposer saw
+"""Q5 baseline: the proposer model alone, given the profile lines the proposer saw
 on the matching Sonora run, asked for as many tracks as Sonora delivered."""
 from __future__ import annotations
 

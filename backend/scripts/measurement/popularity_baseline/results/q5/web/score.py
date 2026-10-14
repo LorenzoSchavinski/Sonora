@@ -1,4 +1,4 @@
-"""Q4 web side: parse gemini web answers, fetch listeners and track existence, write web_report.md."""
+"""Q5 web side: parse gemini web answers, fetch listeners and track existence, write web_report.md."""
 import asyncio, json, re, sys
 from collections import Counter
 from pathlib import Path
@@ -12,7 +12,7 @@ from scripts.measurement.popularity_baseline.report import midpoint_percentile, 
 from scripts.measurement.shared.jsonl_log import read_rows
 from app.catalog.text_normalize import primary_credit
 
-Q4 = Path(__file__).resolve().parents[1]
+Q5 = Path(__file__).resolve().parents[1]
 Q2 = Path(__file__).resolve().parents[4] / "catalog_resolution" / "results" / "q2"
 OUT = Path(__file__).resolve().parent / "out"
 API = "https://ws.audioscrobbler.com/2.0/"
@@ -52,8 +52,8 @@ async def track_exists(client, artist, title):
 
 
 async def fetch(tracks):
-    cache = load_cache("listeners.json", Q4 / "listeners.json")
-    exist = load_cache("track_exists.json", Q4 / "web" / "track_exists.json")
+    cache = load_cache("listeners.json", Q5 / "listeners.json")
+    exist = load_cache("track_exists.json", Q5 / "web" / "track_exists.json")
     async with httpx.AsyncClient(timeout=20) as client:
         for t in tracks:
             k = name_key(t["artist"])
@@ -78,12 +78,12 @@ def stats(artists, cache, ref):
 
 
 def main():
-    model, web = parse((Q4 / "web_prompts.md").read_text(encoding="utf-8"))
+    model, web = parse((Q5 / "web_prompts.md").read_text(encoding="utf-8"))
     web_tracks = [t for v in web.values() if v["tracks"] for t in v["tracks"]]
     cache, exist = asyncio.run(fetch(web_tracks))
     ref = sorted(n for a in reference_artists() if (n := cache.get("mbid:" + a["id"], {}).get("listeners")) is not None)
     counted = {(r["request_id"], r["rep"]): r for r in read_rows(Q2 / "runs.jsonl") if not degraded(r)}
-    llm = {(r["request_id"], r["rep"]): r for r in read_rows(Q4 / "llm_only.jsonl") if (r["request_id"], r["rep"]) in counted}
+    llm = {(r["request_id"], r["rep"]): r for r in read_rows(Q5 / "llm_only.jsonl") if (r["request_id"], r["rep"]) in counted}
     rids = sorted(web)
     sides = {
         "sonora": {rid: [d["artist"] for d in counted[(rid, 1)]["delivered"]] for rid in rids if (rid, 1) in counted},
@@ -93,7 +93,7 @@ def main():
     problems = [f"{rid}: " + ("no answer block" if not v["has_answer"] else "unparseable or empty" if v["tracks"] is None else f"{len(v['tracks'])} tracks")
                 for rid, v in sorted(web.items()) if v["tracks"] is None or len(v["tracks"]) != 5]
     missing_rep1 = [rid for rid in rids if (rid, 1) not in counted]
-    L = [f"# Q4 web side: gemini via Antigravity vs Sonora vs LLM API", "",
+    L = [f"# Q5 web side: gemini via Antigravity vs Sonora vs LLM API", "",
          f"model shown line: '{model}'. source: Google Antigravity agent IDE, may have used web/tools; one fresh chat per prompt, 1 run.",
          f"requests in file: {len(web)}; answer problems: {problems or 'none'}",
          f"sonora and llm_only use rep 1 only (web has 1 run); degraded sonora rows excluded as in report.md; rep1 rows missing for: {missing_rep1 or 'none'}",

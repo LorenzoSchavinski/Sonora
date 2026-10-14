@@ -1,4 +1,4 @@
-"""Q4 report.md: popularity of Sonora's delivered artists against the LLM alone."""
+"""Q5 report.md: popularity of Sonora's delivered artists against the LLM alone."""
 from __future__ import annotations
 
 import json
@@ -35,7 +35,7 @@ def _side(tracks_by_rep: dict[int, list[str]], cache: dict, reference: list[int]
     return lines, summary
 
 
-def q4(sonora: list[dict], llm: list[dict], cache: dict) -> str:
+def q5(sonora: list[dict], llm: list[dict], cache: dict) -> str:
     reference = sorted(
         n for a in reference_artists()
         if (n := cache.get("mbid:" + a["id"], {}).get("listeners")) is not None
@@ -47,7 +47,7 @@ def q4(sonora: list[dict], llm: list[dict], cache: dict) -> str:
     for row in llm:
         llm_by_rep.setdefault(row["rep"], []).extend(t["artist"] for t in row["tracks"] if t["artist"])
     lines = [
-        "# Q4 popularity: Sonora vs LLM alone",
+        "# Q5 popularity: Sonora vs LLM alone",
         "",
         f"reference: {len(reference)} of {len(reference_artists())} reference artists have Last.fm listeners; "
         "percentile = midpoint rank of the track's artist listeners in that distribution. Per track, repeats count.",
@@ -76,6 +76,6 @@ def run(root: Path, runs: Path) -> int:
     cache_path = root / "listeners.json"
     if llm_path.exists() and cache_path.exists():
         cache = json.loads(cache_path.read_text(encoding="utf-8"))
-        (root / "report.md").write_text(q4(counted, [r for r in read_rows(llm_path) if (r["request_id"], r["rep"]) in keys], cache), encoding="utf-8")
+        (root / "report.md").write_text(q5(counted, [r for r in read_rows(llm_path) if (r["request_id"], r["rep"]) in keys], cache), encoding="utf-8")
     print(f"report written under {root}")
     return 0
