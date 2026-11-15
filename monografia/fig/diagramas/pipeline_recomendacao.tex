@@ -1,0 +1,77 @@
+% Pipeline de uma requisição de recomendação do Sonora, da mensagem à resposta.
+\begin{tikzpicture}[
+  node distance=3mm,
+  every node/.style={font=\small, text width=6.5cm,
+    execute at begin node={\hyphenpenalty=10000 \exhyphenpenalty=10000 \spaceskip=0.25em \xspaceskip=0.25em }},
+  lado/.style={text width=3.1cm},
+  nota/.style={draw=none, fill=none, align=center, font=\scriptsize, text width=},
+  marca/.style={circle, fill=orange, draw=orange!45!black, semithick, inner sep=0pt,
+    minimum size=3mm, text width=}
+]
+  \node[es] (msg) {\textbf{Mensagem do usuário}\\
+    {\scriptsize \texttt{POST /api/recommendations}; a rota carrega o perfil e a conversa\par}};
+  \node[llm, below=of msg] (plan) {\textbf{Planejador}\\
+    {\scriptsize lê mensagem, histórico, resumo do perfil e recomendações recentes; devolve ação e marcações\par}};
+  \node[etapa, below=of plan] (reg) {\textbf{Registro de reações e reescrita}\\
+    {\scriptsize grava as reações dadas na mensagem; no limite, reescreve o perfil (chamada de LLM)\par}};
+  \node[etapa, below=of reg] (constr) {\textbf{Construtor de restrições}\\
+    {\scriptsize marcações viram parâmetros; resolve artistas no MusicBrainz; reúne artistas similares e memória\par}};
+  \node[llm, below=of constr] (prop) {\textbf{Proponente}\\
+    {\scriptsize propõe faixas candidatas pelo nome\par}};
+  \node[etapa, below=of prop] (verif) {\textbf{Verificação em catálogo}\\
+    {\scriptsize busca paralela em Deezer, iTunes, YouTube Music e Spotify; faixas sem correspondência confirmada são descartadas\par}};
+  \node[etapa, below=10.5mm of verif] (vistas) {\textbf{Filtro de faixas já vistas}\\
+    {\scriptsize remove faixas rejeitadas e as importadas ou recomendadas nos últimos 180 dias\par}};
+  \node[etapa, below=of vistas] (enriq) {\textbf{Enriquecimento de metadados}\\
+    {\scriptsize cache, MusicBrainz, Last.fm, Deezer, Discogs e iTunes; a primeira fonte preenche cada campo\par}};
+  \node[etapa, below=of enriq] (gates) {\textbf{Filtros rígidos}\\
+    {\scriptsize descartam candidatos que violam bloqueios, exclusões, a lista do que evitar (gêneros e artistas) ou restrições de gênero e país\par}};
+  \node[etapa, below=7mm of gates] (rank) {\textbf{Ordenação}\\
+    {\scriptsize pontuação por pesos, sensível às marcações e ao feedback\par}};
+  \node[llm, below=of rank] (red) {\textbf{Redator}\\
+    {\scriptsize escolhe de uma a cinco faixas e justifica cada uma; sem candidatos, explica a causa\par}};
+  \node[etapa, below=of red] (valid) {\textbf{Validação de saída}\\
+    {\scriptsize remove duplicatas e faixas fora do conjunto de candidatos; completa até cinco faixas pela ordenação\par}};
+  \node[es, below=of valid] (saida) {\textbf{Recomendações justificadas}\\
+    {\scriptsize resposta JSON única com as faixas e o texto\par}};
+
+  \begin{scope}[on background layer]
+    \node[grupo, inner xsep=4.5mm, fit={([yshift=2mm]vistas.north) (vistas) (enriq) (gates)}] (cand) {};
+  \end{scope}
+  \node[nota, fill=white, align=left, inner sep=1.5pt, anchor=west] (rotulo)
+    at ([xshift=1mm]cand.north west) {filtragem e enriquecimento};
+
+  \node[es, lado, left=5mm of reg] (outras) {\textbf{Outras ações}\\
+    {\scriptsize pergunta de esclarecimento, atualização de perfil ou conversa; encerram o turno\par}};
+  \node[perfil, lado, below=4mm of outras] (perf) {\textbf{Perfil de gosto}\\
+    {\scriptsize \tikz[baseline=-0.6ex]{\node[marca, minimum size=2.4mm] {};}~o Planejador recebe o texto de exibição;
+    cada etapa marcada recebe só os atributos relevantes (resumo, gêneros, artistas centrais,
+    instrumentos, evitar, alterações recentes), extraídos pelo Construtor de restrições\par}};
+  \node[es, lado, right=7mm of reg] (conflito) {\textbf{Pergunta de esclarecimento}\\
+    {\scriptsize conflito com exclusões ou com a lista do que evitar; encerra o turno\par}};
+  \node[etapa, lado, right=7mm of prop] (disco) {\textbf{Discografia do artista}\\
+    {\scriptsize MusicBrainz; sem o artista nele, Last.fm ou Deezer\par}};
+  \node[dados, lado, anchor=south west] (persist) at ([xshift=12mm]saida.south east)
+    {\textbf{Persistência assíncrona}\\
+    {\scriptsize fila de saída grava recomendações e cache em segundo plano\par}};
+
+  \foreach \n in {plan, constr, prop, gates, rank, red, valid}
+    \node[marca] at ([shift={(3.6mm,-3.3mm)}]\n.north west) {};
+
+  \foreach \a/\b in {msg/plan, plan/reg, reg/constr, constr/prop, prop/verif, verif/vistas,
+                     vistas/enriq, enriq/gates, gates/rank, rank/red, red/valid, valid/saida}
+    \draw[seta] (\a) -- (\b);
+
+  \draw[seta, dashed] (reg) -- (outras);
+  \draw[seta, dashed] (constr.east) -- ++(3.5mm,0) |- (conflito.west);
+  \draw[seta, dashed] (constr.east) -| (disco.north);
+  \node[nota, anchor=south west, inner sep=1pt]
+    at ([xshift=7mm, yshift=1mm]constr.east) {\texttt{more\_by\_artist}};
+  \draw[seta, dashed] (disco.south) |- (verif.east);
+  \draw[seta, dashed] (valid.east) -- ++(5mm,0) |- (red.east)
+    node[nota, pos=0.25, anchor=west] {sem candidatos};
+  \draw[seta, dashed] (saida.east) -- (saida.east -| persist.west);
+
+  \node[nota, below=3mm of saida] (legenda)
+    {Etapas em azul: chamadas de LLM \textbullet{} demais etapas: determinísticas};
+\end{tikzpicture}

@@ -1,0 +1,69 @@
+% Arquitetura do Sonora em componentes: cliente, backend (com banco de dados SQLite) e serviços externos.
+\begin{tikzpicture}[
+  every node/.style={font=\small, anchor=north west, execute at begin node={\hyphenpenalty=10000 }},
+  titulo/.style={font=\small\bfseries, text width=, inner sep=1pt},
+  rotulo/.style={font=\scriptsize, text width=, inner sep=1pt},
+  dupla/.style={seta, {Latex[length=2mm]}-{Latex[length=2mm]}}
+]
+  \node[es, text width=9.6cm] (app) at (2.8,0) {\textbf{Cliente: aplicativo móvel (Flutter, Android e iOS)}\\[1.5pt]
+    {\scriptsize telas de onboarding, revisão do perfil, chat, biblioteca, perfil e configurações\par}};
+
+  \node[etapa, text width=15.14cm] (api) at (0,-2.9) {\textbf{Camada de API (REST)}\\[1.5pt]
+    {\scriptsize autenticação \textbullet{} perfil \textbullet{} recomendações \textbullet{} feedback \textbullet{} biblioteca \textbullet{} conversas\par}};
+
+  \node[etapa, text width=4.94cm, minimum height=25mm] (perf) at (0,-5.3) {\textbf{Serviços de perfil e memória}\\[3pt]
+    {\scriptsize geração do perfil (job assíncrono)\\ propostas de atualização do perfil\\ memória: faixas já vistas, feedback e histórico de conversa\par}};
+  \node[etapa, text width=9.44cm, minimum height=25mm] (rec) at (5.7,-5.3) {\textbf{Serviços de recomendação}\\[3pt]
+    {\scriptsize Planejador $\rightarrow$ Construtor de restrições $\rightarrow$ Proponente $\rightarrow$\\
+     verificação em catálogo $\rightarrow$ filtro de faixas já vistas $\rightarrow$\\
+     enriquecimento $\rightarrow$ filtros $\rightarrow$ ordenação $\rightarrow$\\
+     Redator $\rightarrow$ Validação de saída\par}};
+
+  \node[llm, text width=4.7cm, minimum height=26mm] (llm) at (2.1,-9.0) {\textbf{Camada de LLM}\\[1.5pt]
+    {\scriptsize um papel por chamada: Planejador, Proponente, Redator e perfil; independente de provedor, com reserva opcional\par}};
+  \node[etapa, text width=3.4cm, minimum height=26mm] (cat) at (7.5,-9.0) {\textbf{Camada de catálogo e metadados}\\[1.5pt]
+    {\scriptsize busca e verificação de faixas; enriquecimento de metadados\par}};
+  \node[dados, text width=2.8cm, minimum height=26mm] (fila) at (11.6,-9.0) {\textbf{Persistência assíncrona}\\[1.5pt]
+    {\scriptsize fila de saída e processo que grava em segundo plano\par}};
+
+  \node[dados, text width=4.87cm, minimum height=15mm] (db) at (10.0,-12.1) {\textbf{Banco de dados SQLite}\\[1.5pt]
+    {\scriptsize perfil, conversas, recomendações, feedback, cache de metadados e filas\par}};
+
+  \node[externo, rectangle split, rectangle split parts=2, text width=8.1cm, inner ysep=2.5mm]
+    (fontes) at (7.2,-15.4) {\textbf{Catálogos}\\[1.5pt]
+    {\scriptsize Deezer, iTunes, YouTube Music, Spotify\par}
+    \nodepart{two}\textbf{Fontes de metadados}\\[1.5pt]
+    {\scriptsize MusicBrainz (banco local em PostgreSQL, em Docker), Last.fm, Deezer, Discogs, iTunes\par}};
+  \node[externo, text width=2.6cm, minimum height=26mm] (deepl) at (0,-15.4) {\textbf{DeepL}\\[1.5pt]
+    {\scriptsize tradução do texto do perfil\par}};
+  \node[externo, text width=3.4cm, minimum height=26mm] (prov) at (3.2,-15.4) {\textbf{Provedores de LLM}\\[1.5pt]
+    {\scriptsize APIs externas\par}};
+
+  \begin{scope}[on background layer]
+    \node[grupo, inner sep=2mm, fit=(perf)(rec), anchor=center] (serv) {};
+    \draw[grupo] ([shift={(-3.5mm,8mm)}]api.north west) rectangle ([shift={(3.5mm,-4mm)}]api.east |- db.south);
+    \draw[grupo] ([shift={(-2mm,2mm)}]deepl.north west) rectangle ([shift={(2mm,-7mm)}]fontes.east |- deepl.south);
+  \end{scope}
+
+  \node[titulo, anchor=south west] at ([shift={(-1.5mm,2mm)}]api.north west) {Backend (FastAPI, Python)};
+  \node[titulo] at ([shift={(0mm,-1.5mm)}]deepl.south west) {Serviços externos};
+
+  \draw[dupla] (app.south) -- (app.south |- api.north)
+    node[rotulo, pos=0.3, right=1.5mm, anchor=west] {HTTP/JSON};
+  \draw[seta] (api.south) -- (api.south |- serv.north);
+
+  \draw[seta] (3.6,0 |- perf.south) -- (3.6,0 |- llm.north);
+  \draw[seta] (6.5,0 |- rec.south) -- (6.5,0 |- llm.north);
+  \draw[seta] (cat.north |- rec.south) -- (cat.north);
+  % Label under the line: above it, the dashed services box crosses the text.
+  \draw[seta] (4.7,0 |- perf.south) |- (8.1,-8.6) -- (8.1,0 |- cat.north);
+  \node[rotulo, anchor=north west] at (4.8,-8.63) {importação};
+  \draw[seta] (fila.north |- rec.south) -- (fila.north);
+
+  % Setas longas até os serviços externos: atravessam a borda do backend.
+  \draw[seta] (0.9,0 |- perf.south) -- (0.9,0 |- deepl.north);
+  \draw[seta] (llm.south) -- (llm.south |- prov.north);
+  \draw[seta] (cat.south) -- (cat.south |- fontes.north);
+  \draw[seta] (fila.south) -- (fila.south |- db.north);
+  \draw[dupla] (14.8,0 |- serv.south) -- (14.8,0 |- db.north);
+\end{tikzpicture}

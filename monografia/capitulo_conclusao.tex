@@ -1,0 +1,59 @@
+\chapter{Conclusão}\label{cap:conclusao}
+
+Este trabalho partiu da questão de como projetar um recomendador musical conversacional e híbrido, que sugira e justifique faixas a partir de um perfil em linguagem natural e busque mitigar o viés de popularidade e a alucinação. A resposta construída é o Sonora. Este capítulo retoma os objetivos, declara os limites, resume as contribuições e aponta os trabalhos futuros.
+
+\section{Retomada dos Objetivos}\label{sec:conc-objetivos}
+
+Cada objetivo é retomado a seguir com base nas conclusões das hipóteses, vistas no capítulo anterior.
+
+\textbf{Objetivo específico 1: arquitetura conversacional.} Atendido (Q1), com 82,4\% de chamadas corretas do Planejador contra a meta de 80\%, e com ressalvas na pergunta de volta e no país herdado do perfil.
+
+\textbf{Objetivo específico 2: catálogos e enriquecimento.} Atendido (Q2 e Q3): todas as faixas entregues foram resolvidas em catálogo, e os erros de correspondência foram só de versão. A procedência fica registrada, e a questão Q3 ficou parcialmente confirmada: o \textit{prompt} de produção errou menos que o simples. O ganho dos metadados, porém, depende da qualidade das etiquetas, que às vezes estão erradas.
+
+\textbf{Objetivo específico 3: aplicativo Android e iOS em \textit{Flutter}.} Atendido na construção e nos testes automatizados: o aplicativo oferece a conversa, o perfil editável, as prévias de áudio quando o catálogo as fornece e uma justificativa por faixa.
+
+\textbf{Objetivo específico 4: avaliação com usuários.} Atendido (Q4). No teste de usabilidade com cinco participantes, a nota SUS~\cite{BROOKE96} média foi 91,0, acima da referência de 68. A disposição de continuar usando o Sonora teve média 4,4 de 5.
+
+\textbf{Objetivo geral.} Atendido na construção. O ganho medido é não entregar faixas inexistentes. Já a LLM usada pelo Sonora, quando usada sozinha, citou cerca de uma faixa a cada dez que não foi encontrada nas bases consultadas. A mitigação do viés de popularidade ficou como intenção de projeto (Q5).
+
+\section{Limitações}\label{sec:conc-limitacoes}
+
+Os limites dos experimentos restringem o alcance das conclusões; os do sistema implantado restringem o seu uso.
+
+\subsection{Limites dos experimentos empíricos}\label{sec:conc-limites-experimentos}
+
+O capítulo de verificação detalha esses limites. O principal é o uso de um único perfil de teste real, que impede generalizar os resultados para outros repertórios. Na avaliação com usuários, o grupo pequeno, próximo e sem tarefas definidas impede generalizar a nota SUS.
+
+\subsection{Limites do sistema implantado}\label{sec:conc-limites-sistema}
+
+Os limites a seguir não alteram os resultados medidos, mas restringem o uso do Sonora fora de uma demonstração controlada.
+
+\textbf{Dados enviados a terceiros.} O texto do perfil é enviado aos provedores externos de LLM e ao DeepL, que o traduz para exibição. Seu tratamento passa a depender das políticas de cada serviço.
+
+\textbf{Importação do Spotify.} As faixas de uma \textit{playlist} do Spotify são lidas da página pública de incorporação, e não de uma API oficial. Uma mudança nessa página pode interromper a importação sem aviso.
+
+\textbf{Uso simultâneo.} Os limites de taxa dos provedores e dos catálogos valem para o servidor inteiro. Com vários usuários ao mesmo tempo, a latência pode aumentar. Além disso, os metadados externos podem não chegar a tempo ou não chegar, e a recomendação perde as informações que eles trariam.
+
+\textbf{Prévias expiradas.} O sistema não renova os endereços das prévias de áudio. Em conversas antigas, as prévias podem parar de tocar, porque os endereços fornecidos pelo Deezer expiram.
+
+\textbf{Uma intenção por mensagem.} Numa mensagem que mistura uma preferência e um pedido, como ``adoro Iron Maiden, lembre disso, e me recomende músicas'', só uma parte é atendida. Em geral o sistema recomenda e não salva a preferência; o contorno é enviar as duas coisas separadas.
+
+\section{Contribuições}\label{sec:conc-contribuicoes}
+
+A primeira contribuição é o próprio Sonora, um recomendador conversacional que separa o que a LLM decide do que o código decide. A LLM interpreta, propõe e justifica; o código verifica a correspondência em catálogos reais, com regras de comparação próprias, filtra, ordena e valida. Essa divisão tornou as etapas observáveis e permitiu verificá-las separadamente no capítulo de verificação.
+
+A segunda é um perfil de gosto em linguagem natural, visível e editável, gerado a partir de metadados enriquecidos. As mudanças sugeridas pela conversa só entram no perfil com a confirmação do usuário. A exceção é a reescrita automática, aplicada sem confirmação, mas que o usuário pode editar depois.
+
+\section{Trabalhos Futuros}\label{sec:conc-futuros}
+
+Os trabalhos futuros atacam fraquezas observadas na verificação e no sistema implantado:
+\begin{itemize}
+\item melhorar a capacidade do Planejador de fazer perguntas de volta, ou substituir a LLM do Planejador por um modelo de decisão estruturada, como o Jev~\cite{TYPESAFE26}, que não gera texto e apenas classifica e roteia;
+\item distinguir versões na comparação em catálogo, para que gravações ao vivo, \textit{remixes} e acústicas não substituam a versão proposta;
+\item ampliar a cobertura do enriquecimento para artistas pouco conhecidos;
+\item treinar ou ajustar um modelo de linguagem especializado em conhecimento musical, para ampliar o que o sistema sabe sobre artistas e gêneros sem depender só das fontes externas;
+\item reduzir o viés de popularidade, que não foi mitigado na questão Q5. Uma opção é a reordenação personalizada a favor de itens menos populares, estudada por Abdollahpouri et al.~\cite{ABDOLLAHPOURI19}. No Sonora, a popularidade seria medida pelo número de ouvintes do artista no Last.fm. A medição de popularidade seria então repetida para checar o efeito;
+\item renovar os endereços das prévias de áudio, para que elas continuem tocando em conversas antigas.
+\end{itemize}
+
+Em síntese, uma LLM pode conduzir a recomendação musical pela conversa sem entregar faixas não resolvidas, desde que o código verifique cada uma em catálogos reais. Num grupo pequeno de usuários, o aplicativo foi avaliado como fácil de usar, mas as justificativas ainda precisam ajudar mais na decisão de ouvir.

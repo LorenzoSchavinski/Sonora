@@ -1,0 +1,109 @@
+%----------------------------------------------------------------------------------
+% Monografia de TCC 2 - Lorenzo Schavinski Eulalio de Souza
+% Curso: Sistemas de Informação - PUCRS
+%----------------------------------------------------------------------------------
+
+\documentclass[portuguese,oneside]{tcc}
+
+% Pacotes adicionais
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{booktabs}
+\usepackage{makecell}
+\usepackage[table]{xcolor}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{xltabular}
+\usepackage{pdflscape}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc,backgrounds,shapes.multipart}
+\input{fig/diagramas/estilos}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+
+% Macro para usar siglas inline no texto
+\makeatletter
+\newcommand{\usa}[1]{\textsc{#1}} % Sigla com visual smallcaps
+\makeatother
+
+% Nomes de flags de intenção em monospace, com quebra de linha permitida nos underscores
+\newcommand{\flag}[1]{\texttt{\def\_{\textunderscore\allowbreak}#1}}
+
+% Linha de fonte sob figuras e tabelas (NBR 14724)
+\newcommand{\fonte}[1]{\par\vspace{4pt}{\raggedright\footnotesize Fonte: #1\par}}
+
+% Célula sombreada do cronograma (Gantt)
+\newcommand{\cron}{\cellcolor{gray!55}}
+
+%----------------------------------------------------------------
+% Autor (OBRIGATÓRIO)
+%----------------------------------------------------------------
+\author{Lorenzo Schavinski Eulalio de Souza}
+
+%----------------------------------------------------------------
+% Título (OBRIGATÓRIO) - Português e Inglês
+%----------------------------------------------------------------
+\title{Sistema de Recomendação Musical Híbrido e Conversacional com LLMs}
+      {Hybrid and Conversational Musical Recommendation System with LLMs}
+
+%----------------------------------------------------------------
+% Tipo de trabalho
+%----------------------------------------------------------------
+\tipotrabalho{\tcii}
+
+%----------------------------------------------------------------
+% Curso
+%----------------------------------------------------------------
+\curso{\si} % Sistemas de Informação
+
+%----------------------------------------------------------------
+% Orientador
+%----------------------------------------------------------------
+\orientador{Michael da Costa Móra}
+
+%----------------------------------------------------------------
+\begin{document}
+
+%----------------------------------------------------------------
+% Resumo
+%----------------------------------------------------------------
+\begin{resumo}{Sistemas de Recomendação; Recomendação Musical; Modelos de Linguagem de Grande Escala; Geração Aumentada por Recuperação; Sistemas Conversacionais}
+A recomendação musical em \textit{streaming} usa sinais implícitos de escuta e dá pouco controle ao ouvinte. Os Modelos de Linguagem de Grande Escala (LLMs) permitem conversar em linguagem natural, mas trazem dois riscos: faixas alucinadas e o viés de popularidade. Apresenta-se o Sonora, recomendador musical conversacional com aplicativo Android e iOS. Cada pedido combina LLMs e etapas determinísticas: o Planejador lê a intenção, o Proponente sugere faixas e o Redator as justifica. Toda faixa entregue é conferida em catálogos reais, e a popularidade não entra na ordenação. O gosto fica num perfil em linguagem natural, visível, editável e reescrito periodicamente. Ele nasce do \textit{link} de uma \textit{playlist} pública do Spotify, do Deezer ou do YouTube, ou de uma descrição livre, e muda com curtidas, rejeições e edições diretas. Em medições sem usuários, com um só perfil real, o Planejador acertou 82,4\% das chamadas rotuladas, 78,3\% das propostas da LLM foram encontradas em catálogo, como todas as 285 entregues. Na geração de perfil em três repertórios, o \textit{prompt} de produção errou menos afirmações que um simples, mas o ganho dos metadados variou com o repertório. Sozinha, num ambiente de agentes, a LLM do Sonora citou cerca de uma faixa em dez não encontrada nas bases consultadas; o Sonora não entregou faixa inexistente, mas seus artistas foram tão populares quanto os da LLM sozinha. Um formulário prévio, com 40 respostas, indicou expectativa favorável ao controle, às explicações e à transparência do perfil, e menor concordância com o texto livre. Em teste de uso com cinco participantes, o SUS médio foi 91,0, acima da referência de 68. Assim, a verificação em catálogo evita faixas inexistentes, mas não mitiga o viés de popularidade.
+\end{resumo}
+
+%----------------------------------------------------------------
+% Abstract
+%----------------------------------------------------------------
+\begin{abstract}{Recommender Systems; Music Recommendation; Large Language Models; Retrieval-Augmented Generation; Conversational Systems}
+Music streaming recommendation uses implicit listening signals and gives listeners little control. Large Language Models (LLMs) allow natural conversation but bring two risks: hallucinated tracks and popularity bias. This work presents Sonora, a conversational music recommender with an Android and iOS app. Each request combines LLMs and deterministic steps: the Planner reads the intent, the Proposer suggests tracks, and the Writer justifies them. Every delivered track is checked in real catalogs; popularity does not affect ranking. Taste is kept in a visible, editable, periodically rewritten natural-language profile, built from a public Spotify, Deezer, or YouTube playlist link or a free description, and changed by likes, dislikes, and direct edits. In measurements without users, with one real profile, the Planner was right in 82.4\% of labelled calls, 78.3\% of LLM proposals were found in a catalog, as were all 285 delivered tracks. For profiles across three music scenes, the production prompt made fewer wrong claims than a simple one, but the metadata gain varied by scene. Alone in an agent environment, Sonora's LLM cited about one track in ten not found in consulted sources; Sonora delivered none, but its artists were as popular as the LLM's. A prior questionnaire with 40 responses showed favorable expectations of control, explanations, and profile transparency, and less agreement on free text. In a usability test with five participants, mean SUS was 91.0, above the reference of 68. Thus, catalog verification avoids nonexistent tracks but does not mitigate popularity bias.
+\end{abstract}
+
+%----------------------------------------------------------------
+% Listas e sumário
+%----------------------------------------------------------------
+\listoffigures       % Lista de figuras
+\listoftables        % Lista de tabelas
+\listofacronyms      % Lista de siglas
+\tableofcontents     % Sumário
+
+%----------------------------------------------------------------
+% Desenvolvimento
+%----------------------------------------------------------------
+\include{capitulo_introducao}
+\include{capitulo_fundamentacao}
+\include{capitulo_trabalhos_relacionados}
+\include{capitulo_projeto}
+\include{capitulo_implementacao}
+\include{capitulo_verificacao}
+\include{capitulo_conclusao}
+
+%----------------------------------------------------------------
+% Bibliografia
+%----------------------------------------------------------------
+\bibliographystyle{tcc-alpha}
+\bibliography{bibliografia}
+
+\appendix
+\include{anexo_comparativo_2026_10}
+
+\end{document}

@@ -1,0 +1,51 @@
+\chapter{\label{chap:relacionados}Trabalhos Relacionados}
+
+Este capítulo compara o Sonora primeiro com os serviços comerciais de \textit{streaming} e depois com os trabalhos acadêmicos. Os critérios da comparação aparecem na Tabela~\ref{tab:relacionados-academicos}, ao fim do capítulo.
+
+\section{\label{sec:streaming}Sistemas de Streaming Existentes}
+
+Os grandes serviços de \textit{streaming} já recomendam música em escala. A Tabela~\ref{tab:comparativo-2026-10}, no Apêndice~\ref{anx:comparativo-2026-10}, compara seus recursos documentados com os do Sonora em outubro de 2026 e registra as mudanças desde março de 2026, quando o primeiro levantamento foi feito.
+
+Na maior parte desses recursos, o perfil do usuário é implícito, isto é, montado a partir do comportamento de escuta. Duas exceções são parciais. No Pandora, o usuário escolhe uma faixa ou artista de partida para criar uma estação e indica se gostou ou não de cada faixa, com uma reação semelhante à do Sonora~\cite{PANDORAHELPSTATION}. No Deezer, ele ajusta gêneros no Flow Tuner~\cite{DEEZERTUNER26}.
+
+Em 2026, vários serviços passaram a aceitar pedidos em conversa. A Amazon Music oferece diálogo com a Alexa+ no aplicativo, confirmado nas fontes públicas só nos Estados Unidos~\cite{AMAZONALEXA25}. O YouTube Music anunciou uma versão ampliada do Ask Music~\cite{YOUTUBEMUSIC26}. O Apple Music lançou o Playlist Playground, em beta nos Estados Unidos e em inglês, que monta uma \textit{playlist} a partir de um clima, gênero, atividade ou época descritos~\cite{APPLEPLAYGROUND26}. O Spotify foi mais longe, com três recursos separados, todos ainda em fase de testes (beta).
+
+O primeiro é a Prompted Playlist, testada desde dezembro de 2025. O usuário descreve em texto um clima ou uma situação, e o Spotify monta uma \textit{playlist} com uma frase que explica cada faixa~\cite{SPOTIFYPROMPTEXP26}. O segundo é o Taste Profile, anunciado em março de 2026. Ele mostra o resumo que o Spotify faz do gosto do usuário, que pode ajustá-lo com pedidos. O recurso começou na Nova Zelândia~\cite{SPOTIFYTASTE26} e chegou aos Estados Unidos em setembro~\cite{SPOTIFYTASTEUS26}. O terceiro é o Talk to Spotify, lançado em julho. É um chat por texto ou voz que toca músicas, ajusta a seleção e responde perguntas sobre artistas~\cite{SPOTIFYTALK26}.
+
+Juntos, esses recursos se aproximam do Sonora, que reúne num só fluxo o pedido em conversa, o perfil editável em linguagem natural e a justificativa por faixa. Ainda assim, há quatro diferenças. Primeiro, o Taste Profile molda a tela inicial do aplicativo do Spotify~\cite{SPOTIFYTASTEUS26}. No Sonora, o perfil orienta toda recomendação e é reescrito a partir das reações do usuário. Uma mudança sugerida na conversa só entra no perfil depois que o usuário a aceita. Segundo, a documentação do Spotify não diz em que evidência se apoiam as justificativas da Prompted Playlist. As do Sonora vêm de metadados enriquecidos de várias fontes, com a origem de cada campo registrada. Terceiro, no Sonora, o que o perfil manda evitar é barrado por filtros no código, e não depende só da LLM. Por fim, cada serviço recomenda só do próprio catálogo, por escolha de projeto. O Sonora verifica as propostas em vários catálogos, e cada faixa abre no serviço de música escolhido pelo usuário, quando esse serviço a tem.
+
+\section{Trabalhos Acadêmicos}
+
+No meio acadêmico, os trabalhos mais próximos tratam de recomendação musical com LLMs, de recomendação conversacional e do uso de LLMs em sistemas de recomendação.
+
+Gagliano et al.~\cite{GAGLIANONL25} também usam perfis de gosto em linguagem natural para recomendar música com LLMs. O estudo, porém, usa a LLM para ordenar artistas candidatos já dados, sem que ela proponha itens novos. Epure et al.~\cite{EPUREMUSIC25} discutem os desafios da recomendação musical com LLMs, como a alucinação. Os dois motivam a verificação em catálogo do Sonora, detalhada adiante.
+
+Em recomendação conversacional de filmes, He et al.~\cite{HE23} mostram que LLMs sugerem itens fora do catálogo e favorecem itens populares. É a motivação mais próxima da verificação em catálogo do Sonora e das suas medidas contra o viés de popularidade.
+
+Os sistemas conversacionais clássicos recomendam de um conjunto fechado de itens, e por isso a ancoragem em catálogo não é um problema para eles. O problema surge quando uma LLM gera os itens livremente, como em He et al. O Sonora combina a conversa com essa ancoragem.
+
+Peng et al.~\cite{PENGSURVEY25} revisam recomendadores baseados em agentes com LLM. Um agente autônomo planeja e escolhe as próprias ações~\cite{WANG24}. Já um fluxo de trabalho executa passos fixos, definidos no código~\cite{ANTHROPIC24}. O Sonora é um fluxo de trabalho, como se detalha adiante.
+
+A Tabela~\ref{tab:relacionados-academicos} compara os sistemas implementados. Nela, ``Mede'' indica que a fonte quantifica o problema sem propor medida contra ele, e ``Não se aplica'' indica que o aspecto não faz parte da tarefa estudada. Os demais trabalhos ficam fora da tabela, pois discutem o campo sem descrever um sistema próprio.
+
+\begin{table}[H]
+\centering
+\caption{\label{tab:relacionados-academicos}Aspectos centrais descritos pelos sistemas acadêmicos próximos e por este trabalho.}
+\renewcommand{\arraystretch}{1.15}
+\footnotesize
+\renewcommand\cellalign{cc}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.0cm} *{5}{>{\centering\arraybackslash}X}}
+\toprule
+\textbf{Sistema} & \makecell{\textbf{Verificação}\\\textbf{em catálogo}} & \makecell{\textbf{Medidas contra}\\\textbf{viés de pop.}} & \makecell{\textbf{Perfil em}\\\textbf{linguagem}\\\textbf{natural}\\\textbf{editável}} & \makecell{\textbf{Justificativa}\\\textbf{por item}} & \makecell{\textbf{Conver-}\\\textbf{sacional}} \\
+\midrule
+Gagliano et al. & Não se aplica & Mede & Sim & Não & Não \\
+\midrule
+He et al. & Mede & Mede & Não & Não & Sim \\
+\midrule
+\textbf{Este trabalho} & \textbf{Sim} & \textbf{Sim (concentração de artistas)} & \textbf{Sim} & \textbf{Sim} & \textbf{Sim} \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026), com base em \cite{GAGLIANONL25} e em \cite{HE23}.}
+\end{table}
+
+Nenhum dos sistemas citados, comerciais ou acadêmicos, reúne a verificação das faixas em múltiplos catálogos, medidas contra o viés de popularidade, o perfil em linguagem natural editável e a justificativa por faixa. O Sonora combina esses elementos em um aplicativo conversacional contínuo para Android e iOS. Suas medidas contra o viés, descritas adiante, buscam reduzir a concentração das recomendações em determinados artistas.

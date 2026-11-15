@@ -1,0 +1,64 @@
+% Ciclo de feedback: três caminhos pelos quais as reações do usuário mudam as próximas recomendações.
+\begin{tikzpicture}[
+  font=\footnotesize,
+  every node/.append style={text width=31mm, execute at begin node={\hyphenpenalty10000 \exhyphenpenalty10000 }},
+  rotulo/.style={text width=, inner sep=1.5pt, font=\scriptsize}
+]
+  \node[es] (chat) at (0,0)
+    {\textbf{Comentário sobre o gosto no chat}\\{\scriptsize ex.: ``não gosto mais de X''\par}};
+  \node[llm] (plan) at (4.25,0)
+    {\textbf{Planejador}\\{\scriptsize escolhe a ação \emph{atualizar perfil}\par}};
+  \node[llm] (diff) at (8.5,0)
+    {\textbf{Proposta de alteração}\\{\scriptsize diff do perfil\par}};
+  \node[etapa] (cartao) at (12.75,0)
+    {\textbf{Cartão da proposta no chat}\\{\scriptsize chat bloqueado enquanto pendente\par}};
+
+  \node[es] (decisao) at (12.75,-2.8)
+    {\textbf{Decisão do usuário}\\{\scriptsize aceita, edita ou rejeita\par}};
+
+  \node[es] (edicao) at (0,-5.6)
+    {\textbf{Edição direta}\\{\scriptsize na tela de perfil: texto e listas de gosto\par}};
+  \node[llm, text width=36mm] (atributos) at (6.0,-5.6)
+    {\textbf{Extração dos atributos}\\{\scriptsize texto salvo como escrito; se ele mudou, o LLM só nomeia as mudanças nas listas; listas mudadas à mão prevalecem\par}};
+  \node[perfil] (perfil) at (12.75,-5.6)
+    {\textbf{Perfil de gosto}\\{\scriptsize nova versão\par}};
+
+  \node[llm, text width=72mm] (consol) at (6.375,-9.8)
+    {\textbf{Reescrita automática do perfil (consolidação)}\\
+     {\scriptsize após 5 alterações aceitas ou 30 reações desde a última consolidação;
+      mantém a lista do que evitar e reaplica as edições diretas que o perfil ainda mostra\par}};
+
+  \node[es] (reacao) at (0,-13.4)
+    {\textbf{Curtir ou não curtir uma faixa}\\{\scriptsize botão no cartão, frase no chat ou aba de biblioteca\par}};
+  \node[dados] (registro) at (4.25,-13.4)
+    {\textbf{Reação armazenada}\\{\scriptsize uma por recomendação\par}};
+  \node[dados] (bloqueio) at (8.5,-12.3)
+    {\textbf{Lista de bloqueio}\\{\scriptsize faixa rejeitada não volta\par}};
+  \node[etapa] (ajuste) at (8.5,-14.5)
+    {\textbf{Saldo do artista na ordenação}\\{\scriptsize curtidas menos rejeições das faixas do artista; peso 0,15\par}};
+  \node[es, minimum height=38mm] (prox) at (12.75,-13.4)
+    {\textbf{Próximas recomendações}};
+
+  \draw[seta] (chat) -- (plan);
+  \draw[seta] (plan) -- (diff);
+  \draw[seta] (diff) -- (cartao);
+  \draw[seta] (cartao) -- (decisao);
+  \draw[seta] (decisao) -- node[rotulo, left, align=right] {se aceita; gêneros e instrumentos\\editados validados no vocabulário} (perfil);
+  \draw[seta] (edicao) -- (atributos);
+  \draw[seta] (atributos) -- (perfil);
+
+  \draw[seta, dashed] ([xshift=-11mm]perfil.south) -- ++(0,-8mm)
+    -| node[rotulo, pos=0.85, right, xshift=1.5mm] {5 alterações aceitas} ([xshift=30mm]consol.north);
+  \draw[seta] (consol.east) -| (perfil.south);
+  \draw[seta] ([xshift=11mm]perfil.south) -- ([xshift=11mm]prox.north);
+
+  \draw[seta] (reacao) -- (registro);
+  \draw[seta, dashed] (registro.north) -- node[rotulo, right] {30 reações} (registro.north |- consol.south);
+  \draw[seta] (registro.east) -- ++(3.5mm,0) |- (bloqueio.west);
+  \draw[seta] (registro.east) -- ++(3.5mm,0) |- (ajuste.west);
+  \draw[seta] (bloqueio.east) -- (bloqueio.east -| prox.west);
+  \draw[seta] (ajuste.east) -- (ajuste.east -| prox.west);
+
+  \node[rotulo, font=\footnotesize, anchor=north west] at ([yshift=-6mm]reacao.west |- ajuste.south)
+    {Etapas em azul: chamadas de LLM};
+\end{tikzpicture}
