@@ -1,0 +1,54 @@
+\chapter{\label{chap:intro}Introdução}
+
+\sigla{API}{Interface de Programação de Aplicações}
+\sigla{CBF}{Filtragem Baseada em Conteúdo (do inglês \textit{Content-Based Filtering})}
+\sigla{CF}{Filtragem Colaborativa (do inglês \textit{Collaborative Filtering})}
+\sigla{EUA}{Estados Unidos da América}
+\sigla{HTTP}{Protocolo de Transferência de Hipertexto (do inglês \textit{Hypertext Transfer Protocol})}
+\sigla{IA}{Inteligência Artificial}
+\sigla{JSON}{Notação de Objetos JavaScript (do inglês \textit{JavaScript Object Notation})}
+\sigla{LLM}{Modelo de Linguagem de Grande Escala (do inglês \textit{Large Language Model})}
+\sigla{LLMERS}{Sistemas de Recomendação Aprimorados por LLM (do inglês \textit{LLM-Enhanced Recommender Systems})}
+\sigla{MPB}{Música Popular Brasileira}
+\sigla{RAG}{Geração Aumentada por Recuperação (do inglês \textit{Retrieval-Augmented Generation})}
+\sigla{REST}{Transferência de Estado Representacional (do inglês \textit{Representational State Transfer})}
+\sigla{SR}{Sistema de Recomendação}
+\sigla{SUS}{Escala de Usabilidade do Sistema (do inglês \textit{System Usability Scale})}
+\sigla{URL}{Localizador Uniforme de Recursos (do inglês \textit{Uniform Resource Locator})}
+\sigla{WAL}{Registro Antecipado de Escrita (do inglês \textit{Write-Ahead Logging})}
+
+
+O \textit{streaming} transformou o consumo de música. Plataformas como Spotify, Deezer e YouTube Music oferecem milhões de faixas, e a descoberta do que ouvir passou a ser mediada por Sistemas de Recomendação (SR).
+
+Esses sistemas se apoiam sobretudo na Filtragem Colaborativa (CF) e na Filtragem Baseada em Conteúdo (CBF). Elas usam sinais implícitos, como reproduções e saltos de faixas (\textit{skips}), e explícitos, como curtidas, e escalam para milhões de usuários. Falta-lhes, porém, a conversa. O ouvinte não pode descrever em linguagem natural o que quer, como \textit{``quero indie brasileiro parecido com Terno Rei, mas sem MPB''}, nem refinar o resultado pelo diálogo. Também raramente sabe por que cada faixa foi sugerida. Alguns serviços já testam conversa, perfil editável e justificativa, mas em fase beta e em poucos mercados, como se discute adiante.
+
+Segundo Wu et al.~\cite{WU24}, os Modelos de Linguagem de Grande Escala (LLM) podem interpretar pedidos complexos em linguagem natural e gerar explicações coerentes. Usados sozinhos, porém, podem inventar faixas e artistas. Este trabalho apresenta o Sonora, um recomendador musical conversacional. O usuário monta um perfil de gosto, conversa com o sistema em um aplicativo Android e iOS e recebe faixas reais, cada uma com uma justificativa.
+
+\section{\label{sec:problema}Problema de Pesquisa}
+
+Diante da falta de conversa nos serviços atuais e do risco de alucinação das LLMs, surge a questão central deste trabalho:
+
+\begin{quote}
+\textit{Como projetar e desenvolver um Sistema de Recomendação Musical Híbrido, apoiado por Inteligência Artificial, capaz de sugerir e justificar conversacionalmente faixas musicais com base num perfil ativo em linguagem natural, buscando mitigar vieses algorítmicos clássicos e a alucinação generativa?}
+\end{quote}
+
+\section{\label{sec:justificativa}Justificativa}
+
+Um sistema que aceite pedidos em linguagem natural e explique cada sugestão devolve controle ao ouvinte. As LLMs tornam isso possível, mas podem inventar faixas; por isso, o Sonora verifica nos catálogos cada faixa proposta pela LLM, numa variante da Geração Aumentada por Recuperação (RAG), técnica em que o modelo consulta fontes externas antes de responder, detalhada posteriormente no Capítulo~\ref{chap:fund}.
+
+\section{\label{sec:objetivos}Objetivos}
+
+\textbf{Objetivo geral.} Projetar, desenvolver e avaliar um sistema de recomendação musical conversacional que use um perfil editável em linguagem natural, verifique a correspondência das faixas em catálogos musicais e apresente justificativas para as recomendações. A mitigação do viés de popularidade entra como intenção de projeto, verificada adiante na questão Q5.
+
+\textbf{Objetivos específicos.}
+
+\begin{enumerate}
+\item Especificar uma arquitetura conversacional que interprete a intenção do usuário e encaminhe o pedido para um dos fluxos previstos.
+\item Integrar fontes de catálogo, que verificam as faixas propostas, e fontes de enriquecimento, que fornecem metadados, registrando a procedência e as lacunas dos dados.
+\item Desenvolver um aplicativo Android e iOS em \textit{Flutter} com interface conversacional, perfil de gosto editável, reprodução de prévias de áudio quando disponíveis e justificativa para cada recomendação.
+\item Avaliar com usuários a usabilidade percebida, por meio do questionário SUS. Avaliar também, por perguntas específicas, a utilidade das justificativas e a disposição de usar o sistema.
+\end{enumerate}
+
+\section{\label{sec:estrutura}Estrutura do Documento}
+
+O Capítulo~\ref{chap:fund} apresenta os conceitos em que o trabalho se apoia, e o Capítulo~\ref{chap:relacionados} compara o Sonora com os serviços de \textit{streaming} e com os trabalhos acadêmicos mais próximos. O Capítulo~\ref{cap:projeto} descreve o projeto do sistema, e o Capítulo~\ref{cap:implementacao}, a sua construção. O Capítulo~\ref{cap:verificacao} apresenta as medições em bancada e a avaliação com usuários. O Capítulo~\ref{cap:conclusao} retoma os objetivos e aponta os trabalhos futuros. Por fim, o Apêndice~\ref{anx:comparativo-2026-10} traz o comparativo de funcionalidades entre os serviços existentes e o Sonora, atualizado para outubro de 2026.

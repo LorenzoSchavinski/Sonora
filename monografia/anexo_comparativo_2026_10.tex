@@ -1,0 +1,39 @@
+\begin{landscape}
+\chapter{\label{anx:comparativo-2026-10}Comparativo em outubro de 2026}
+\begingroup
+\vspace{-3.5em}
+\centering
+\renewcommand{\arraystretch}{0.9}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{xltabular}{\linewidth}{>{\raggedright\arraybackslash}p{1.6cm} >{\raggedright\arraybackslash}p{4.2cm} >{\raggedright\arraybackslash}p{5.2cm} >{\centering\arraybackslash}p{2.3cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{4.4cm}}
+\caption{\label{tab:comparativo-2026-10}Comparativo de funcionalidades entre sistemas de \textit{streaming} e o Sonora, em outubro de 2026.}\\
+\toprule
+\textbf{Sistema} & \textbf{Perfil do usuário} & \textbf{Interação e feedback} & \makecell[c]{\textbf{Explica-}\\\textbf{bilidade}} & \textbf{Síntese da abordagem} & \textbf{Mudanças desde março} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Sistema} & \textbf{Perfil do usuário} & \textbf{Interação e feedback} & \makecell[c]{\textbf{Explica-}\\\textbf{bilidade}} & \textbf{Síntese da abordagem} & \textbf{Mudanças desde março} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\bottomrule
+\multicolumn{6}{@{}p{\linewidth}@{}}{\raggedright\vspace{0.5em}Beta indica recurso em teste, restrito às regiões citadas. Explicabilidade baixa: os recursos documentados não justificam cada recomendação. Moderada: a justificativa se limita à origem da sugestão, como a faixa ou o artista de partida da estação. Alta: cada faixa recebe uma justificativa textual própria. No Sonora, as faixas de preenchimento, que completam a lista, recebem justificativa de modelo fixo. Recurso não mencionado é recurso não documentado, e não inexistente. As mudanças são contadas desde março de 2026, quando o primeiro levantamento foi feito. Comparação feita em 12 de outubro de 2026, a partir da documentação pública dos serviços.\fonte{elaboração própria (2026).}} \\
+\endlastfoot
+Spotify & Implícito por padrão. No Taste Profile, em beta na Nova Zelândia~\cite{SPOTIFYTASTE26} e nos EUA~\cite{SPOTIFYTASTEUS26}, o usuário vê o modelo de seu gosto e o ajusta em linguagem natural & Prompted Playlist (beta, em inglês, nos EUA, Canadá, Reino Unido, Austrália, Irlanda, Suécia e Nova Zelândia): pedido textual, com edição do \textit{prompt}~\cite{SPOTIFYPROMPTEXP26}. Talk to Spotify (beta, EUA, Irlanda e Suécia): conversa contínua por texto ou voz~\cite{SPOTIFYTALK26}. DJ com pedidos por texto e voz~\cite{SPOTIFYDJTXT25} & Alta na Prompted Playlist, com uma frase por faixa. Não documentada nos demais recursos & Perfil editável, conversa e justificativa por faixa, em beta e por região, sobre o catálogo do Spotify & Taste Profile e Prompted Playlist ausentes da comparação de março. Taste Profile ampliado aos EUA em setembro. Talk to Spotify em julho. Prompted Playlist ampliada a podcasts em abril~\cite{SPOTIFYPROMPTPOD26}. DJ em quatro novos idiomas, entre eles o português do Brasil~\cite{SPOTIFYDJLANG26} \\
+\midrule
+Deezer & Implícito, com ajuste manual de gêneros e subgêneros no Flow Tuner~\cite{DEEZERTUNER26} & Sinais implícitos, curtir, rejeitar e pular. Playlist with AI, lançada em beta em 2024: playlist a partir de um \textit{prompt}, sem diálogo contínuo~\cite{DEEZERPLAYLISTAI24} & Baixa & Ajuste explícito de gêneros, sem conversa contínua nem justificativa por faixa documentadas & Nenhum recurso de recomendação lançado de abril a outubro, segundo o portal de notícias do serviço. Playlist with AI ausente da comparação de março \\
+\midrule
+Pandora & Estações criadas a partir de uma faixa ou artista de partida~\cite{PANDORAHELPSTATION}, com base no Music Genome Project~\cite{PANDORAMGP}, e preferências registradas & Feedback explícito binário por estação, com personalização progressiva & Moderada & Personalização pela faixa ou artista de partida e pela indicação de gostei ou não gostei, sem explicação conversacional ampla & Nenhum recurso novo de recomendação ou de IA nas notícias do período \\
+\midrule
+Amazon Music & Implícito, com histórico de escuta. Perfil editável não documentado & Alexa+ no aplicativo, para clientes nos EUA: diálogo com perguntas de acompanhamento e playlists por conversa~\cite{AMAZONALEXA25}. Maestro (beta, para parte dos clientes nos EUA): pedido falado ou digitado~\cite{AMAZONMAESTRO24} & Baixa & Conversa contínua nos EUA, sobre o catálogo da Amazon. Fora dos EUA, as fontes públicas não confirmam a Alexa+ no aplicativo até outubro de 2026 & Alexa+ no aplicativo ausente da comparação de março. Nenhum outro recurso novo próprio do Amazon Music no período \\
+\midrule
+YouTube Music & Implícito, com histórico de escuta. Perfil editável não documentado & Ask Music, lançado em 2024 para assinantes Premium: pedido em linguagem natural para gerar uma rádio~\cite{NINETOFIVEASKMUSIC24} & Baixa & Conversa sobre o catálogo do YouTube, sem justificativa por faixa de música documentada & Serviço ausente da comparação de março. Versão ampliada do Ask Music, para músicas e podcasts, anunciada em 23 de setembro como ``em breve''~\cite{YOUTUBEMUSIC26} \\
+\midrule
+Apple Music & Implícito, com histórico de escuta. Perfil editável não documentado & Playlist Playground (beta, EUA, inglês): playlist a partir de um clima, gênero, atividade ou época descritos~\cite{APPLEPLAYGROUND26} & Baixa & Geração de playlist por \textit{prompt} sobre o catálogo da Apple, sem justificativa por faixa documentada & Serviço ausente da comparação de março. Playlist Playground lançado no iOS 26.4~\cite{APPLEIOS26} \\
+\midrule
+Sonora & Declarado em linguagem natural e editável pelo usuário & Interação textual contínua, com curtida ou rejeição por faixa e propostas de mudança no perfil confirmadas pelo usuário & Alta, exceto faixas de preenchimento & Exige correspondência de cada faixa em ao menos um catálogo (Deezer, iTunes, YouTube Music ou Spotify), enriquece metadados com MusicBrainz, Last.fm, Deezer, Discogs e iTunes e justifica cada sugestão com a evidência recuperada & Quatro desvios da proposta, vistos anteriormente: reações na ordenação, artistas semelhantes como contexto, filtro exclusivo que só penaliza e diversidade por limites \\
+\end{xltabular}
+\endgroup
+\end{landscape}

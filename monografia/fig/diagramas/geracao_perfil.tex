@@ -1,0 +1,63 @@
+% Geração do perfil de gosto: caminhos de entrada, job assíncrono e revisão pelo usuário.
+\begin{tikzpicture}[
+  font=\small,
+  node distance=5mm and 8mm,
+  every node/.append style={align=flush center, execute at begin node={\hyphenpenalty=10000\relax}},
+  col/.style={text width=54mm},
+  centro/.style={text width=70mm},
+  parte/.style={perfil, text width=36mm, minimum height=20mm},
+  nota/.style={font=\footnotesize}
+]
+  \node[es, col] (playlist) at (-48mm,0) {\textbf{Playlist (URL)}\\{\scriptsize Spotify, YouTube ou Deezer}};
+  \node[es, col] (texto) at (48mm,0) {\textbf{Descrição em texto livre}};
+
+  \node[etapa, col, below=15mm of playlist] (importa) {\textbf{Importação das faixas}\\{\scriptsize no máximo 100 faixas}};
+  \node[etapa, col, below=of importa] (enriquece) {\textbf{Enriquecimento de metadados}};
+  \node[etapa, col, below=of enriquece] (dedup) {\textbf{Deduplicação das faixas}};
+
+  \node[externo, text width=50mm, anchor=north west] (fontes) at ([xshift=7mm, yshift=2mm]enriquece.north east)
+    {\textbf{MusicBrainz, Deezer, Last.fm, Discogs}\\{\scriptsize por faixa, nessa ordem; as seguintes são puladas se já há sinal de gênero suficiente}};
+  \node[nota, above=2mm of fontes] (rotulo)
+    {job assíncrono: o aplicativo consulta\\o progresso e mostra três passos\\
+     {\scriptsize\itshape abrindo sua playlist ou lendo o que você escreveu,}\\
+     {\scriptsize\itshape ligando seus gostos, escrevendo tudo}};
+
+  \coordinate (eixo) at (0,0);
+  \coordinate (base) at (dedup.south -| eixo);
+  \node[llm, centro, below=9mm of base] (llm)
+    {\textbf{LLM gera o perfil}\\{\scriptsize uma chamada}};
+
+  \node[parte, below=11mm of llm, xshift=-7mm] (exibicao) {\textbf{Texto de exibição}\\{\scriptsize forma curta, mostrada ao usuário}};
+  \node[parte, left=4mm of exibicao] (longo) {\textbf{Texto do perfil}\\{\scriptsize forma longa, usada só na reescrita automática}};
+  \node[parte, text width=50mm, right=4mm of exibicao] (atributos) {\textbf{Atributos estruturados}\\{\scriptsize gêneros, instrumentos, artistas centrais, o que evitar e resumo para recomendação}};
+  \node[grupo, draw=orange!70, inner sep=2.5mm, fit=(longo)(exibicao)(atributos),
+        label={[nota, anchor=south west, inner sep=1mm]north west:perfil de gosto gerado}] (saida) {};
+
+  \node[etapa, centro, below=7mm of saida.south -| eixo] (normaliza)
+    {\textbf{Normalização de vocabulário}\\{\scriptsize gêneros e instrumentos em minúsculas, sem repetição; termos fora do vocabulário mantidos}};
+  \node[dados, col, below=of normaliza] (grava) {\textbf{Gravação do perfil de gosto}\\{\scriptsize em pt-BR, o texto de exibição é traduzido pelo DeepL}};
+  \node[dados, text width=34mm, right=12mm of grava] (vistas)
+    {\textbf{Faixas já vistas}\\{\scriptsize somente no caminho da playlist; bloqueadas por 180 dias}};
+
+  \begin{scope}[on background layer]
+    \node[grupo, inner sep=4mm, fit=(importa)(rotulo)(saida)(grava)(vistas)] (job) {};
+  \end{scope}
+
+  \node[es, centro, below=14mm of grava] (revisa)
+    {\textbf{Revisão e edição pelo usuário}\\{\scriptsize o perfil já está salvo; cada edição é gravada como nova versão}};
+  \node[es, col, below=of revisa] (chat) {\textbf{Conversa de recomendação}};
+
+  \draw[seta] (playlist) -- (importa);
+  \draw[seta] (importa) -- (enriquece);
+  \draw[seta] (enriquece) -- (dedup);
+  \draw[seta, dashed] (enriquece) -- (enriquece -| fontes.west);
+  \draw[seta] (dedup.south) |- (llm.west);
+  \draw[seta] (texto.south) |- (llm.east);
+  \draw[seta] (llm) -- (saida.north -| llm);
+  \draw[seta] (saida.south -| normaliza) -- (normaliza);
+  \draw[seta] (normaliza) -- (grava);
+  \draw[seta, dashed] (grava) -- (vistas);
+  \draw[seta] (grava) -- (revisa);
+  \draw[seta, dashed] (revisa.west) -- ++(-10mm,0) node[nota, left] {edição} |- (grava.west);
+  \draw[seta] (revisa) -- (chat);
+\end{tikzpicture}
