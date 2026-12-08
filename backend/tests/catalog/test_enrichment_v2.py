@@ -138,6 +138,34 @@ async def test_discogs_runs_when_genres_are_still_empty(db, monkeypatch):
     assert candidate.provenance["genres"] == "discogs"
 
 
+async def test_artist_level_lists_stay_apart_and_still_count_as_coverage(db, monkeypatch):
+    """MB's artist lists stay apart from the track's, but they still fill the gap a
+    later source would: no Last.fm, Deezer or Discogs call, no iTunes genre."""
+    chain = _Chain(
+        monkeypatch,
+        {
+            "musicbrainz": {
+                "artist_genres": ["alternative rock", "art rock"],
+                "artist_tags": ["british"],
+            },
+            "lastfm": {"tags": ["seen live"]},
+            "deezer": {"genres": ["Pop"]},
+        },
+    )
+    candidate = _candidate(itunes_broad_genre="Alternative")
+
+    await enrichment_v2.enrich_candidates([candidate], db)
+
+    assert candidate.genres == []
+    assert "genres" not in candidate.provenance
+    assert candidate.tags == []
+    assert candidate.artist_genres == ["alternative rock", "art rock"]
+    assert candidate.artist_tags == ["british"]
+    assert chain.calls == ["musicbrainz"]
+    row = await db.get(EnrichmentCache, KEY)
+    assert row.payload["record"]["artist_genres"] == ["alternative rock", "art rock"]
+
+
 async def test_discogs_spends_at_most_its_batch_limit(db, monkeypatch):
     """Past the limit the batch skips Discogs rather than queueing every leftover
     track behind the throttle until each one times out."""

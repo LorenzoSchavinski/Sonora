@@ -7,6 +7,7 @@ class ChatReply {
     required this.items,
     required this.summary,
     required this.conversationId,
+    this.messageId,
     this.proposal,
     this.rewrite = RewriteFields.none,
   });
@@ -20,6 +21,7 @@ class ChatReply {
       ],
       summary: json['summary'] as String? ?? '',
       conversationId: json['conversation_id'] as int,
+      messageId: json['message_id'] as int?,
       proposal: proposal is Map<String, dynamic>
           ? Proposal.fromJson(proposal)
           : null,
@@ -32,6 +34,9 @@ class ChatReply {
 
   /// The conversation this turn was stored in.
   final int conversationId;
+
+  /// The stored assistant message; null when the turn was not persisted.
+  final int? messageId;
   final Proposal? proposal;
   final RewriteFields rewrite;
 }

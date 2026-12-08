@@ -46,6 +46,17 @@ async def test_artist_info_returns_profile_and_members(monkeypatch):
     assert calls[1][0] == "/artists/42"
 
 
+def test_id_only_refs_leave_no_empty_quotes():
+    profile = (
+        'Their first single came in 1992\'s "[r=767600]". '
+        "The debut [m123] was a hit."
+    )
+
+    assert discogs_lookup._strip_markup(profile) == (
+        "Their first single came in 1992's. The debut was a hit."
+    )
+
+
 async def test_malformed_payloads_are_typed(monkeypatch):
     monkeypatch.setattr(discogs_lookup, "get_settings", lambda: _Settings())
 

@@ -49,10 +49,10 @@ def _outer_select(query: str) -> str:
 
 
 def _order_by_clause(query: str) -> str:
-    """The `ORDER BY ... LIMIT 1` of a query that ranks inside its CTE; the CTE
-    body joins MB tables, but the ordering clause alone runs on SQLite given a
-    stub table under the alias it references."""
-    start = query.index("ORDER BY")
+    """The row-ranking `ORDER BY ... LIMIT 1` of a query that ranks inside its CTE;
+    the CTE body joins MB tables, but the ordering clause alone runs on SQLite
+    given a stub table under the alias it references."""
+    start = query.index("ORDER BY annotation_count")
     return query[start : query.index("LIMIT 1", start) + len("LIMIT 1")]
 
 
@@ -172,8 +172,8 @@ def test_a_reduction_never_empties_its_input():
 def _lookup_row(artist: str) -> dict:
     return {
         "title": "Cadeira Cativa", "artist": artist, "mbid": "m", "artist_id": "a",
-        "genres": ["sertanejo"], "tags": [], "country": None, "instruments": [],
-        "release_year": None,
+        "genres": ["sertanejo"], "tags": [], "artist_genres": [], "artist_tags": [],
+        "country": None, "instruments": [], "release_year": None,
     }
 
 

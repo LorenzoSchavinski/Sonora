@@ -16,7 +16,6 @@ from app.catalog.text_normalize import normalize_dedup_key
 
 from app.services.constraints.lookup_retry import artist_variants, first_hit
 from app.services.constraints.model import BUILDER_TIMEOUT, HintList, ResolvedArtist
-from app.services.request_telemetry import HINTS_OFF, RequestRecord, apply_arm
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +57,6 @@ async def gather_hints(
     degraded: list[str],
     *,
     hang_guard_s: float,
-    record: RequestRecord | None = None,
 ) -> list[HintList]:
     """Run each eligible source for every resolved seed in parallel under the
     caller's hang guard; a failed source yields partial hints and a `degraded` note."""
@@ -69,10 +67,6 @@ async def gather_hints(
         if _source_eligible(source, seed)
     ]
     if not eligible:
-        return []
-    # Tested past the eligibility check, so a request with no hint source to
-    # begin with reports the arm unapplied instead of claiming an ablation.
-    if apply_arm(record, HINTS_OFF):
         return []
     tasks = [asyncio.create_task(_fetch(source, seed)) for source, seed in eligible]
     done, pending = await asyncio.wait(tasks, timeout=hang_guard_s)

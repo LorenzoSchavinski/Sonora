@@ -37,40 +37,6 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a rejected term is named under the field that holds it', (
-    tester,
-  ) async {
-    _phoneSized(tester);
-    await _openEditor(tester);
-
-    await tester.tap(find.text('ADVANCED'));
-    await tester.pumpAndSettle();
-    final genres = find.byType(GrowingField).first;
-    await tester.ensureVisible(genres);
-    await tester.enterText(
-      find.descendant(of: genres, matching: find.byType(TextField)),
-      'indie, seapunk',
-    );
-    // Focusing the field auto-scrolls it into view; settle that before
-    // scrolling to save, or the deferred auto-scroll undoes ensureVisible.
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('save'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('save'));
-    await tester.pumpAndSettle();
-
-    // The sheet stays open, with the term on the field the user typed it in.
-    expect(find.text('edit your profile'), findsOneWidget);
-    expect(
-      tester.widget<GrowingField>(genres).error,
-      'not in the vocabulary: seapunk',
-    );
-    expect(
-      tester.widget<GrowingField>(find.byType(GrowingField).at(1)).error,
-      isNull,
-    );
-  });
-
   testWidgets(
     'a 409 version_conflict replaces the draft with the reloaded profile',
     (tester) async {

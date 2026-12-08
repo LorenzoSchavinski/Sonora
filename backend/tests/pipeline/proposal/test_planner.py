@@ -7,9 +7,11 @@ import pytest
 
 from app.llm.base import LLMResponse
 from app.llm.fallback_telemetry import fallback_counts
+from app.models.profile import UserProfile
 from app.services import planner
 from app.services.planner import ScopedValues, TrackFeedback, parse_plan
 from app.services.request_telemetry import RequestRecord
+from tests._profile_helpers import ensure_user
 
 
 def _payload(**overrides) -> str:
@@ -238,6 +240,29 @@ async def test_track_feedback_is_reported_among_the_active_flags(db, monkeypatch
     assert decision.action == "recommend"
     assert decision.track_feedback == (TrackFeedback("Slowdive", "Alison", "positive"),)
     assert record.planner_flags == ["track_feedback"]
+
+
+async def test_planner_reads_display_text_only(db, monkeypatch):
+    """The planner's profile view is the shown summary: never profile_text, the
+    proposer's brief, or the avoid list the gates enforce."""
+    await ensure_user(db, "plan-profile")
+    profile = UserProfile(
+        user_id="plan-profile",
+        profile_text="full internal profile",
+        display_text="Dreamy shoegaze",
+        taste_features=json.dumps({"recommendation_brief": "dense brief", "avoid": ["pagode"]}),
+    )
+    db.add(profile)
+    await db.flush()
+    fake = _FakeLLM([_payload()])
+    monkeypatch.setattr(planner, "get_llm_for_role", lambda role: fake)
+
+    await planner.plan(profile.id, 1, "me recomenda algo", db)
+
+    user = fake.prompts[0][1].content
+    assert "<profile_summary>\nDreamy shoegaze\n</profile_summary>" in user
+    assert "full internal profile" not in user and "dense brief" not in user
+    assert "pagode" not in user
 
 
 # -- provider fallback -----------------------------------------------------

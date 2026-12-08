@@ -62,12 +62,12 @@ def test_a_half_configured_pair_is_a_config_error(fallback_config):
 
 
 class _FailingLLM:
-    async def generate_json(self, _messages, temperature, max_tokens=2048):
+    async def generate_json(self, _messages, temperature, max_tokens=2048, *, response_format=None):
         raise RuntimeError("provider down")
 
 
 class _ProposingLLM:
-    async def generate_json(self, _messages, temperature, max_tokens=2048):
+    async def generate_json(self, _messages, temperature, max_tokens=2048, *, response_format=None):
         return {"added": ["now likes jazz"], "removed": []}
 
 

@@ -1,0 +1,175 @@
+% Modelo de dados do Sonora: as 12 tabelas, suas chaves e as relações principais.
+\begin{tikzpicture}[
+  tabela/.style={rectangle split, rectangle split parts=2, draw=yellow!50!black,
+    rectangle split part fill={yellow!15,white},
+    rectangle split part align={center,left}, inner sep=1.5mm,
+    font=\fontsize{9}{10.5}\selectfont},
+  rel/.style={semithick},
+  opc/.style={rel, dashed},
+  card/.style={font=\scriptsize, fill=white, inner sep=1pt},
+  moldura/.style={grupo, inner xsep=4mm, inner ysep=5.5mm},
+  rotulo/.style={font=\footnotesize, fill=white, inner xsep=3pt, inner ysep=2pt, anchor=west},
+  chave/.style={font=\scriptsize\bfseries, anchor=base west, inner sep=0pt},
+  texto/.style={font=\scriptsize, anchor=base west, inner sep=0pt}
+]
+
+\node[tabela, anchor=north] (auth) at (0,0) {\strut\textbf{auth\_sessions}
+  \nodepart{two}\begin{tabular}{@{}p{9mm}@{}p{28mm}@{}}
+    \textbf{PK} & token\_hash \\
+    \textbf{FK} & user\_id \\
+    & expires\_at \\
+    & revoked\_at
+  \end{tabular}};
+\node[tabela, anchor=north] (users) at (6,0) {\strut\textbf{users}
+  \nodepart{two}\begin{tabular}{@{}p{9mm}@{}p{28mm}@{}}
+    \textbf{PK} & id \\
+    \textbf{U} & email \\
+    & password\_hash \\
+    & created\_at
+  \end{tabular}};
+
+\node[tabela, anchor=north] (pp) at ($(auth.south)+(0,-1.6)$) {\strut\textbf{profile\_proposals}
+  \nodepart{two}\begin{tabular}{@{}p{9mm}@{}p{28mm}@{}}
+    \textbf{PK} & id \\
+    \textbf{FK} & profile\_id \\
+    \textbf{FK} & conversation\_id \\
+    & kind \\
+    & status \\
+    & diff \\
+    & expected\_version
+  \end{tabular}};
+\node[tabela, anchor=north] (up) at ($(users.south)+(0,-1.6)$) {\strut\textbf{user\_profiles}
+  \nodepart{two}\begin{tabular}{@{}p{9mm}@{}p{28mm}@{}}
+    \textbf{PK} & id \\
+    \textbf{FK, U} & user\_id \\
+    & profile\_text \\
+    & display\_text \\
+    & display\_text\_pt \\
+    & taste\_features \\
+    & preferred\_catalog \\
+    & language \\
+    & profile\_version
+  \end{tabular}};
+\node[tabela, anchor=north] (gj) at (11.4,0 |- up.north) {\strut\textbf{generation\_jobs}
+  \nodepart{two}\begin{tabular}{@{}p{9mm}@{}p{28mm}@{}}
+    \textbf{PK} & id \\
+    \textbf{FK} & user\_id \\
+    & source \\
+    & status \\
+    & stage \\
+    & done \\
+    & total \\
+    & result
+  \end{tabular}};
+
+\node[tabela, anchor=north] (conv) at (0.7,0 |- {$(pp.south)+(0,-2.6)$}) {\strut\textbf{conversations}
+  \nodepart{two}\begin{tabular}{@{}p{9mm}@{}p{28mm}@{}}
+    \textbf{PK} & id \\
+    \textbf{FK} & profile\_id \\
+    & title \\
+    & updated\_at
+  \end{tabular}};
+\node[tabela, anchor=north] (msg) at (0,0 |- {$(conv.south)+(0,-1)$}) {\strut\textbf{messages}
+  \nodepart{two}\begin{tabular}{@{}p{9mm}@{}p{28mm}@{}}
+    \textbf{PK} & id \\
+    \textbf{FK} & conversation\_id \\
+    \textbf{FK} & proposal\_id \\
+    & role \\
+    & content
+  \end{tabular}};
+
+\node[tabela, anchor=north] (seen) at (11.4,0 |- conv.north) {\strut\textbf{seen\_tracks}
+  \nodepart{two}\begin{tabular}{@{}p{9mm}@{}p{28mm}@{}}
+    \textbf{PK} & id \\
+    \textbf{FK, U} & profile\_id \\
+    \textbf{U} & artist\_key \\
+    \textbf{U} & title\_key \\
+    & source
+  \end{tabular}};
+\node[tabela, anchor=north] (fb) at ($(seen.south)+(0,-1)$) {\strut\textbf{feedback}
+  \nodepart{two}\begin{tabular}{@{}p{9mm}@{}p{28mm}@{}}
+    \textbf{PK} & id \\
+    \textbf{FK, U} & profile\_id \\
+    \textbf{FK, U} & recommendation\_id \\
+    & sentiment \\
+    & comment
+  \end{tabular}};
+\node[tabela] (rec) at (6,0 |- {$(seen.north)!0.5!(fb.south)$}) {\strut\textbf{recommendations}
+  \nodepart{two}\begin{tabular}{@{}p{9mm}@{}p{28mm}@{}}
+    \textbf{PK} & id \\
+    \textbf{FK} & profile\_id \\
+    \textbf{FK} & message\_id \\
+    & source \\
+    & source\_id \\
+    & title \\
+    & artist \\
+    & artist\_key \\
+    & title\_key \\
+    & explanation
+  \end{tabular}};
+
+\node[tabela, anchor=north] (pj) at (0,0 |- {$(fb.south)+(0,-1.4)$}) {\strut\textbf{persistence\_jobs}
+  \nodepart{two}\begin{tabular}{@{}p{9mm}@{}p{28mm}@{}}
+    \textbf{PK} & id \\
+    \textbf{FK} & profile\_id \\
+    \textbf{U} & request\_id \\
+    & state \\
+    & attempt\_count \\
+    & payload
+  \end{tabular}};
+\node[tabela, anchor=north] (ec) at (6,0 |- pj.north) {\strut\textbf{enrichment\_cache}
+  \nodepart{two}\begin{tabular}{@{}p{9mm}@{}p{28mm}@{}}
+    \textbf{PK} & artist\_key \\
+    \textbf{PK} & title\_key \\
+    & artist\_alias\_key \\
+    & title\_alias\_key \\
+    & payload \\
+    & updated\_at
+  \end{tabular}};
+\node[font=\scriptsize, text width=40mm, align=flush left, anchor=north] at (11.4,0 |- pj.north)
+  {As demais chaves profile\_id também referenciam user\_profiles.\\[1mm]
+   U: o banco recusa duas linhas com o mesmo valor. Quando várias colunas de uma tabela têm U, vale a combinação: em seen\_tracks, cada faixa (artista e título) aparece uma só vez por perfil; em feedback, cada perfil tem no máximo uma reação por recomendação.};
+
+\node[chave] (l1) at (9.65,-0.45) {PK};
+\node[texto] at (10.55,-0.45) {chave primária};
+\node[chave] at (9.65,-0.84) {FK};
+\node[texto] at (10.55,-0.84) {chave estrangeira};
+\node[chave] at (9.65,-1.23) {U};
+\node[texto] at (10.55,-1.23) {valor sem repetição};
+\node[chave] at (9.65,-1.62) {1, N};
+\node[texto] at (10.55,-1.62) {cardinalidade};
+\draw[rel] (9.65,-1.92) -- (10.35,-1.92);
+\node[texto] at (10.55,-2.01) {relação obrigatória};
+\draw[opc] (9.65,-2.31) -- (10.35,-2.31);
+\node[texto] (l6) at (10.55,-2.4) {relação opcional};
+\coordinate (lse) at (13.25,-2.4);
+\node[draw, thin, rounded corners, inner sep=2mm, fit=(l1)(l6)(lse)] (legenda) {};
+
+\begin{scope}[on background layer]
+  \node[moldura, fit=(auth)(users)] (gid) {};
+  \node[moldura, fit=(pp)(up)(gj)] (gperfil) {};
+  \node[moldura, fit=(conv)(msg)] (gconv) {};
+  \node[moldura, fit=(rec)(seen)(fb)] (grec) {};
+  \node[moldura, fit=(pj)(ec)] (ginfra) {};
+\end{scope}
+\node[rotulo] at ($(gid.north west)+(3mm,0)$) {Identidade};
+\node[rotulo] at ($(gperfil.north west)+(3mm,0)$) {Perfil};
+\node[rotulo] at ($(gconv.north west)+(12mm,0)$) {Conversa};
+\node[rotulo] at ($(grec.north west)+(31mm,0)$) {Recomendação e feedback};
+\node[rotulo] at ($(ginfra.north west)+(3mm,0)$) {Infraestrutura};
+
+\draw[rel] (users.west) -- node[card, above=1.5mm, pos=0.15] {1} node[card, above=1.5mm, pos=0.85] {N} (users.west -| auth.east);
+\draw[rel] (users.south) node[card, anchor=north west, xshift=1.5mm, yshift=-1.5mm] {1} -- (up.north) node[card, anchor=south west, xshift=1.5mm, yshift=1.5mm] {0..1};
+\draw[rel] ($(users.south)+(1.1,0)$) node[card, anchor=north west, xshift=1.5mm, yshift=-1.5mm] {1} -- ++(0,-0.8) -| (gj.north) node[card, anchor=south west, xshift=1.5mm, yshift=1.5mm] {N};
+\draw[rel] (up.west) -- node[card, above=1.5mm, pos=0.15] {1} node[card, above=1.5mm, pos=0.85] {N} (up.west -| pp.east);
+\draw[rel] ($(up.south)+(-1.1,0)$) node[card, anchor=north west, xshift=1.5mm, yshift=-1.5mm] {1} -- ++(0,-0.8) -| ($(conv.north)+(1.3,0)$) node[card, anchor=south west, xshift=1.5mm, yshift=1.5mm] {N};
+\draw[rel] (up.south) node[card, anchor=north west, xshift=1.5mm, yshift=-1.5mm] {1} -- (rec.north) node[card, anchor=south west, xshift=1.5mm, yshift=1.5mm] {N};
+\draw[rel] ($(up.south)+(1.1,0)$) node[card, anchor=north west, xshift=1.5mm, yshift=-1.5mm] {1} -- ++(0,-0.8) -| ($(seen.north)+(0.6,0)$) node[card, anchor=south west, xshift=1.5mm, yshift=1.5mm] {N};
+\draw[opc] (conv.north |- pp.south) node[card, anchor=north west, xshift=1.5mm, yshift=-1.5mm] {N} -- (conv.north) node[card, anchor=south west, xshift=1.5mm, yshift=1.5mm] {1};
+\draw[opc] ($(pp.south west)+(0.4,0)$) node[card, anchor=north west, xshift=1.5mm, yshift=-1.5mm] {1} -- ($(msg.north west)+(0.4,0)$) node[card, anchor=south west, xshift=1.5mm, yshift=1.5mm] {N};
+\draw[rel] (conv.south) node[card, anchor=north west, xshift=1.5mm, yshift=-1.5mm] {1} -- (conv.south |- msg.north) node[card, anchor=south west, xshift=1.5mm, yshift=1.5mm] {N};
+\coordinate (mr) at ($(msg.north east)+(0,-1)$);
+\coordinate (fr) at ($(fb.north west)+(0,-0.7)$);
+\draw[opc] (mr) -- node[card, above=1.5mm, pos=0.37] {1} node[card, above=1.5mm, pos=0.63] {N} (mr -| rec.west);
+\draw[rel] (fr) -- node[card, above=1.5mm, pos=0.32] {N} node[card, above=1.5mm, pos=0.78] {1} (fr -| rec.east);
+\end{tikzpicture}

@@ -1,5 +1,9 @@
 from pydantic_settings import BaseSettings
 from functools import lru_cache
+from typing import Literal
+
+# The OpenAI-compatible `reasoning_effort` vocabulary.
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high"]
 
 
 class Settings(BaseSettings):
@@ -46,6 +50,12 @@ class Settings(BaseSettings):
     RESPONDER_PROVIDER: str = "gemini"
     RESPONDER_MODEL: str = "gemini-flash-latest"
 
+    # Optional per-role reasoning effort for the primary model; unset keeps the provider default.
+    PLANNER_REASONING_EFFORT: ReasoningEffort | None = None
+    PROPOSER_REASONING_EFFORT: ReasoningEffort | None = None
+    PROFILE_REASONING_EFFORT: ReasoningEffort | None = None
+    RESPONDER_REASONING_EFFORT: ReasoningEffort | None = None
+
     # Optional per-role fallback, off by default; both halves required when set.
     # Tried once after the primary exhausts its retry on a provider outage.
     PLANNER_FALLBACK_PROVIDER: str = ""
@@ -56,6 +66,12 @@ class Settings(BaseSettings):
     PROFILE_FALLBACK_MODEL: str = ""
     RESPONDER_FALLBACK_PROVIDER: str = ""
     RESPONDER_FALLBACK_MODEL: str = ""
+
+    # Optional per-role reasoning effort for the fallback model; unset keeps the provider default.
+    PLANNER_FALLBACK_REASONING_EFFORT: ReasoningEffort | None = None
+    PROPOSER_FALLBACK_REASONING_EFFORT: ReasoningEffort | None = None
+    PROFILE_FALLBACK_REASONING_EFFORT: ReasoningEffort | None = None
+    RESPONDER_FALLBACK_REASONING_EFFORT: ReasoningEffort | None = None
 
     # Catalog
     # comma-separated subset of: deezer, itunes, youtube, spotify (case/space tolerant)

@@ -1017,3 +1017,6 @@ ALL_GENRES = [canonical_taste_term(term) for term in ALL_GENRES]
 ALL_INSTRUMENTS = [canonical_taste_term(term) for term in ALL_INSTRUMENTS]
 GENRES_CSV = GENRES_CSV.lower()
 INSTRUMENTS_CSV = INSTRUMENTS_CSV.lower()
+
+# The controlled vocabularies genre and instrument terms are checked against.
+TASTE_VOCABS = {"genres": frozenset(ALL_GENRES), "instruments": frozenset(ALL_INSTRUMENTS)}

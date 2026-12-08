@@ -181,7 +181,6 @@ async def _run_prompt(
             with record.stage("constraint_builder"):
                 constraints = await build_constraints(
                     decision, profile_id, memory, record,
-                    conversation_id=conversation.id,
                 )
             if isinstance(constraints, ConflictOverride):
                 # The row reports the action actually answered, same as the route.

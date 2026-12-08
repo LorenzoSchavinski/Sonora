@@ -1,0 +1,977 @@
+[
+ {
+  "request": "r01",
+  "rep": 1,
+  "proposed": "Yousei Teikoku — Patriot Anthem",
+  "matched": "Yousei Teikoku — Patriot Anthem [GOTHIC LOLITA PROPAGANDA]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/4eOyRcN1pHfSNnEs0AVXgz",
+  "flags": []
+ },
+ {
+  "request": "r01",
+  "rep": 3,
+  "proposed": "PassCode — Ray",
+  "matched": "Passcode — Ray [Ray]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/500131802",
+  "flags": []
+ },
+ {
+  "request": "r01",
+  "rep": 3,
+  "proposed": "Galneryus — Hunting for Your Dream",
+  "matched": "GALNERYUS — HUNTING FOR YOUR DREAM [ANGEL OF SALVATION]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/2665264642",
+  "flags": []
+ },
+ {
+  "request": "r01",
+  "rep": 2,
+  "proposed": "眩暈SIREN — 紫陽花",
+  "matched": "眩暈SIREN — 紫陽花 [紫陽花]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/27G7Y7MMRvPItnWsUIgSf1",
+  "flags": []
+ },
+ {
+  "request": "r01",
+  "rep": 3,
+  "proposed": "Paledusk — SLAY!!",
+  "matched": "Paledusk — SLAY!! [SLAY!!]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1644581262",
+  "flags": []
+ },
+ {
+  "request": "r02",
+  "rep": 3,
+  "proposed": "PassCode — Ray",
+  "matched": "Passcode — Ray [Ray]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/500131802",
+  "flags": []
+ },
+ {
+  "request": "r02",
+  "rep": 2,
+  "proposed": "ReoNa — ANIMA",
+  "matched": "ReoNa — ANIMA [unknown]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/2j1r3ubqqxuoTFaPVnTV1j",
+  "flags": []
+ },
+ {
+  "request": "r02",
+  "rep": 1,
+  "proposed": "ZUTOMAYO — お勉強しといてよ",
+  "matched": "ZUTOMAYO — お勉強しといてよ [Hogarakana Hifutote Fufuku]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/6k90ibcH1z8Mx9684nfuLW",
+  "flags": []
+ },
+ {
+  "request": "r02",
+  "rep": 3,
+  "proposed": "Roselia — FIRE BIRD",
+  "matched": "Roselia — FIRE BIRD [FIRE BIRD]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/3255650701",
+  "flags": []
+ },
+ {
+  "request": "r02",
+  "rep": 2,
+  "proposed": "Roselia — FIRE BIRD",
+  "matched": "Roselia — FIRE BIRD [FIRE BIRD]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/0qMpU4VmLf6aMNc7CUErzV",
+  "flags": []
+ },
+ {
+  "request": "r03",
+  "rep": 3,
+  "proposed": "Unlucky Morpheus — Top of the \"M\"",
+  "matched": "Unlucky Morpheus — Top of the \"M\" [Unfinished]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1036294922",
+  "flags": []
+ },
+ {
+  "request": "r03",
+  "rep": 1,
+  "proposed": "Liv Moon — Black Fairy",
+  "matched": "Liv Moon — Black Fairy [The Best of LIV MOON]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/2HLrHB6FfBQIJa68IGopn8",
+  "flags": []
+ },
+ {
+  "request": "r03",
+  "rep": 1,
+  "proposed": "Unlucky Morpheus — Black Pentagram",
+  "matched": "Unlucky Morpheus — Black Pentagram(Live 2017.9.14) [奇跡の平日]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/4JDkYqB6CNCVABfAwmXRg4",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r03",
+  "rep": 3,
+  "proposed": "Within Temptation — Stand My Ground",
+  "matched": "Within Temptation — Stand My Ground (Single Version) [Stand My Ground]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1221039842",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r03",
+  "rep": 1,
+  "proposed": "Liv Moon — The End of the Beginning",
+  "matched": "Liv Moon — The End of the Beginning [THE END OF THE BEGINNING]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/2122873387",
+  "flags": []
+ },
+ {
+  "request": "r04",
+  "rep": 2,
+  "proposed": "D — Rosenstrauss",
+  "matched": "D — Rosenstrauss [Rosenstrauss E-TYPE]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/0VJK9O6IxWHkglpftsGeoU",
+  "flags": []
+ },
+ {
+  "request": "r04",
+  "rep": 1,
+  "proposed": "Sirenia — The Path to Decay",
+  "matched": "Sirenia — The Path To Decay [The 13th Floor]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/4uaQ7adjRXgBWuSzlAH9vS",
+  "flags": []
+ },
+ {
+  "request": "r04",
+  "rep": 1,
+  "proposed": "Draconian — Sorrow of Sophia",
+  "matched": "Draconian — Sorrow of Sophia [Under a Godless Veil]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/2urZDmqvnd8jAGblqF73yN",
+  "flags": []
+ },
+ {
+  "request": "r04",
+  "rep": 3,
+  "proposed": "Epica — Cry for the Moon",
+  "matched": "Epica — Cry for the Moon (Live at the AFAS Live) [Live at the AFAS Live]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/2440530725",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r04",
+  "rep": 2,
+  "proposed": "Sirenia — The Path to Decay",
+  "matched": "Sirenia — The Path To Decay [The 13th Floor]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1185589732",
+  "flags": []
+ },
+ {
+  "request": "r05",
+  "rep": 3,
+  "proposed": "Omnium Gatherum — The Pit",
+  "matched": "Omnium Gatherum — The Pit [Grey Heavens]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/113976596",
+  "flags": []
+ },
+ {
+  "request": "r05",
+  "rep": 1,
+  "proposed": "Insomnium — While We Sleep",
+  "matched": "Insomnium — While We Sleep [While We Sleep]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/64VLqyvVCCAXyqKCqs40z8",
+  "flags": []
+ },
+ {
+  "request": "r05",
+  "rep": 1,
+  "proposed": "Blood Stain Child — Freedom",
+  "matched": "Blood Stain Child — FREEDOM [THE LEGEND]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/3j8DObNkBOjdnRHZYKN70I",
+  "flags": []
+ },
+ {
+  "request": "r05",
+  "rep": 3,
+  "proposed": "GYZE — Honesty",
+  "matched": "Gyze — Honesty [Black Bride]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/97432530",
+  "flags": []
+ },
+ {
+  "request": "r05",
+  "rep": 1,
+  "proposed": "Soilwork — Stabbing the Drama",
+  "matched": "Soilwork — Stabbing the Drama [Stabbing the Drama]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/4XFykLS5W3LCvEQ5QfU01P",
+  "flags": []
+ },
+ {
+  "request": "r06",
+  "rep": 1,
+  "proposed": "Foreground Eclipse — From Under Cover (Caught Up In A Love Song)",
+  "matched": "Foreground Eclipse — From Under Cover (Caught Up In A Love Song) [Stories That Last Through The Sleepless Nights]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/5jTUvy88f2ACRgFhhnXhbt",
+  "flags": [
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r06",
+  "rep": 3,
+  "proposed": "IRON ATTACK! — Burn in Hell",
+  "matched": "IRON ATTACK! — BURN IN HELL [BURN IN HELL]",
+  "source": "itunes",
+  "url": "https://music.apple.com/us/album/burn-in-hell/1460350258?i=1460350260&uo=4",
+  "flags": []
+ },
+ {
+  "request": "r06",
+  "rep": 3,
+  "proposed": "Draw the Emotional — Sad Spring",
+  "matched": "Draw The Emotional — Sad spring [Seated With Liquor]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/3174015151",
+  "flags": []
+ },
+ {
+  "request": "r06",
+  "rep": 2,
+  "proposed": "EastNewSound — 緋色月下、狂咲ノ絶",
+  "matched": "EastNewSound — 緋色月下、狂咲ノ絶 [EastNewSound 5th Anniversary Premium Best]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1573193812",
+  "flags": []
+ },
+ {
+  "request": "r06",
+  "rep": 2,
+  "proposed": "Unlucky Morpheus — Knight of Sword",
+  "matched": "Unlucky Morpheus — Knight of Sword (Live at Toyosu PIT ver.) [\"XIII\" (Live at Toyosu PIT)]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1677193267",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r07",
+  "rep": 3,
+  "proposed": "tricot — 爆裂パニエさん",
+  "matched": "tricot — 爆裂パニエさん - Bakuretsu Panie San [Bakuretsu tricot San]",
+  "source": "youtube",
+  "url": "https://music.youtube.com/watch?v=OojZ1sf2glU",
+  "flags": [
+   "tier_prefix",
+   "title_differs"
+  ]
+ },
+ {
+  "request": "r07",
+  "rep": 3,
+  "proposed": "cinema staff — great escape",
+  "matched": "Cinema Staff — Great Escape [Great Escape]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1096526702",
+  "flags": []
+ },
+ {
+  "request": "r07",
+  "rep": 3,
+  "proposed": "Cö shu Nie — asphyxia",
+  "matched": "Cö Shu Nie — asphyxia [PURE]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1024952482",
+  "flags": []
+ },
+ {
+  "request": "r07",
+  "rep": 1,
+  "proposed": "Cö shu Nie — give it back",
+  "matched": "Cö Shu Nie — give it back [give it back]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/6aHFdm58mPF4YPJX3FgI0z",
+  "flags": []
+ },
+ {
+  "request": "r07",
+  "rep": 2,
+  "proposed": "tricot — おちゃんせんすぅす",
+  "matched": "tricot — おちゃんせんすぅす - Ochansensu-Su [T H E]",
+  "source": "youtube",
+  "url": "https://music.youtube.com/watch?v=TAoSGHV98gM",
+  "flags": [
+   "tier_prefix",
+   "title_differs"
+  ]
+ },
+ {
+  "request": "r08",
+  "rep": 1,
+  "proposed": "Lonesome_Blue — Welcome To Heavenly Secret",
+  "matched": "Lonesome_Blue — Welcome to Heavenly Secret Base [First Utterance - EP]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/3o3kctI2SxUHedWalioiC4",
+  "flags": [
+   "tier_prefix",
+   "title_differs"
+  ]
+ },
+ {
+  "request": "r08",
+  "rep": 3,
+  "proposed": "NEMOPHILA — REVIVE",
+  "matched": "NEMOPHILA — REVIVE [REVIVE]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1508051672",
+  "flags": []
+ },
+ {
+  "request": "r08",
+  "rep": 1,
+  "proposed": "Fate Gear — The Sky Pirates",
+  "matched": "Fate Gear — The Sky Pirates – Live at UNIT [The Vanguard Of Hades]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/3H0BIRFFn6yePp7sCoDGWc",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r08",
+  "rep": 1,
+  "proposed": "NEMOPHILA — DISSENSION",
+  "matched": "NEMOPHILA — Dissension [Oiran (Extended Edition)]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/6ULPTGkn3X3fAMjs7HhgVT",
+  "flags": [
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r08",
+  "rep": 1,
+  "proposed": "Gacharic Spin — I wish I",
+  "matched": "Gacharic Spin — I wish I [Gacharic Spin]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/07AYPkgoecb2LNw60Tv7E7",
+  "flags": []
+ },
+ {
+  "request": "r09",
+  "rep": 2,
+  "proposed": "Xandria — Nightfall",
+  "matched": "Xandria — Nightfall [Sacrificium]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/137687273",
+  "flags": []
+ },
+ {
+  "request": "r09",
+  "rep": 2,
+  "proposed": "Amberian Dawn — River of Tuoni",
+  "matched": "Amberian Dawn — River of Tuoni [River of Tuoni]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/61913685",
+  "flags": [
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r09",
+  "rep": 1,
+  "proposed": "Xandria — Nightfall",
+  "matched": "Xandria — Nightfall [Sacrificium]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/50ho9XMsCItyWK1c7dfagr",
+  "flags": []
+ },
+ {
+  "request": "r09",
+  "rep": 3,
+  "proposed": "Beast in Black — Blind and Frozen",
+  "matched": "Beast In Black — Blind And Frozen [Berserker]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/659569532",
+  "flags": []
+ },
+ {
+  "request": "r09",
+  "rep": 1,
+  "proposed": "ReVamp — Wild Card",
+  "matched": "ReVamp — Wild Card [Wild Card]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/2QgShRTPQuNHup8OSxoJRc",
+  "flags": []
+ },
+ {
+  "request": "r10",
+  "rep": 3,
+  "proposed": "Unlucky Morpheus — “M” Revolution",
+  "matched": "Unlucky Morpheus — \"M\" Revolution [\"M\" Revolution]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1491670142",
+  "flags": [
+   "title_differs"
+  ]
+ },
+ {
+  "request": "r10",
+  "rep": 3,
+  "proposed": "Ryujin — Raijin & Fujin",
+  "matched": "RYUJIN — Raijin & Fujin [RYUJIN]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/2448372165",
+  "flags": []
+ },
+ {
+  "request": "r10",
+  "rep": 2,
+  "proposed": "Gyze — Desire",
+  "matched": "Gyze — Desire [Fascinating Violence]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/76732008",
+  "flags": []
+ },
+ {
+  "request": "r10",
+  "rep": 2,
+  "proposed": "Fleshgod Apocalypse — The Violation",
+  "matched": "Fleshgod Apocalypse — The Violation [Agony]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/651439542",
+  "flags": []
+ },
+ {
+  "request": "r10",
+  "rep": 3,
+  "proposed": "Broken By The Scream — サヨナラバースデー",
+  "matched": "Broken By The Scream — サヨナラバースデー [AN ALIEN'S PORTRAIT]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1270705812",
+  "flags": []
+ },
+ {
+  "request": "r11",
+  "rep": 1,
+  "proposed": "Ladybaby — Nippon Manju",
+  "matched": "LADYBABY — Nippon Manju [ONE YEAR BEST ~2015-2016~]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/06NEuecnoNSQxDC3lfHpyy",
+  "flags": []
+ },
+ {
+  "request": "r11",
+  "rep": 3,
+  "proposed": "PassCode — Ray",
+  "matched": "Passcode — Ray [Ray]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/500131802",
+  "flags": []
+ },
+ {
+  "request": "r11",
+  "rep": 1,
+  "proposed": "PassCode — FLAVOR OF BLUE",
+  "matched": "Passcode — Flavor Of Blue [Freely / Flavor Of Blue]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/4QMlVfR8BsVu1B06N8xt9b",
+  "flags": []
+ },
+ {
+  "request": "r11",
+  "rep": 3,
+  "proposed": "Lovebites — When Destinies Align",
+  "matched": "Lovebites — WHEN DESTINIES ALIGN [ELECTRIC PENTAGRAM]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/2130683847",
+  "flags": []
+ },
+ {
+  "request": "r11",
+  "rep": 2,
+  "proposed": "Lovebites — Holy War",
+  "matched": "Lovebites — HOLY WAR [LIVE AT ZEPP DIVERCITY TOKYO 2020] [FIVE OF A KIND - LIVE IN TOKYO 2020]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/2127000987",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r12",
+  "rep": 2,
+  "proposed": "Dir En Grey — The Final",
+  "matched": "Dir en grey — THE FINAL (Live Take at Columbiahalle on May 27, 2006) [RYOUJOKU NO AME]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/2722613002",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r12",
+  "rep": 2,
+  "proposed": "BABYMETAL — Megitsune",
+  "matched": "BABYMETAL — Megitsune [BABYMETAL]",
+  "source": "itunes",
+  "url": "https://music.apple.com/us/album/megitsune/1830273487?i=1830273489&uo=4",
+  "flags": []
+ },
+ {
+  "request": "r12",
+  "rep": 2,
+  "proposed": "Lovebites — Judgement Day",
+  "matched": "Lovebites — Judgement Day [Judgement Day]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/2142775677",
+  "flags": []
+ },
+ {
+  "request": "r12",
+  "rep": 3,
+  "proposed": "Co shu Nie — asphyxia",
+  "matched": "Cö Shu Nie — asphyxia [PURE]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1024952482",
+  "flags": [
+   "artist_differs"
+  ]
+ },
+ {
+  "request": "r12",
+  "rep": 3,
+  "proposed": "Nemophila — OIRAN",
+  "matched": "NEMOPHILA — Oiran [Oiran (Extended Edition)]",
+  "source": "itunes",
+  "url": "https://music.apple.com/us/album/oiran/1568516991?i=1568516992&uo=4",
+  "flags": [
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r13",
+  "rep": 1,
+  "proposed": "Roselia — 約束",
+  "matched": "Roselia — 約束 [Lehre der Rose]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/1yr9EU4KsoOy59hhfprZeC",
+  "flags": []
+ },
+ {
+  "request": "r13",
+  "rep": 2,
+  "proposed": "Roselia — FIRE BIRD",
+  "matched": "Roselia — FIRE BIRD [FIRE BIRD]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/3255650701",
+  "flags": []
+ },
+ {
+  "request": "r13",
+  "rep": 1,
+  "proposed": "Cö shu Nie — asphyxia",
+  "matched": "Cö Shu Nie — asphyxia [PURE]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/3f3FDZajRpcLQGln7OZqdi",
+  "flags": []
+ },
+ {
+  "request": "r13",
+  "rep": 1,
+  "proposed": "Cö shu Nie — inertia",
+  "matched": "Cö Shu Nie — inertia [PURE]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/7aN33C31nKrfdfr2vIdqAC",
+  "flags": []
+ },
+ {
+  "request": "r13",
+  "rep": 3,
+  "proposed": "AliA — かくれんぼ",
+  "matched": "AliA — かくれんぼ [AliVe]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1911236777",
+  "flags": [
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r14",
+  "rep": 1,
+  "proposed": "TOGENASHI TOGEARI — Bleeding Hearts",
+  "matched": "TOGENASHI TOGEARI — Bleeding Hearts [Togeari]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/0uSgqy51YJuCNUO6ElGdwl",
+  "flags": []
+ },
+ {
+  "request": "r14",
+  "rep": 1,
+  "proposed": "Tears of Tragedy — Epitaph",
+  "matched": "TEARS OF TRAGEDY — Epitaph [Epitaph]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/1C5lkJd0jpYIwzbiZu4yCg",
+  "flags": []
+ },
+ {
+  "request": "r14",
+  "rep": 1,
+  "proposed": "PassCode — Ray",
+  "matched": "Passcode — Ray [Ray]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/4U26q0oBh53yYTDfiY9GXu",
+  "flags": []
+ },
+ {
+  "request": "r14",
+  "rep": 3,
+  "proposed": "PassCode — Ray",
+  "matched": "Passcode — Ray [Ray]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/500131802",
+  "flags": []
+ },
+ {
+  "request": "r14",
+  "rep": 3,
+  "proposed": "Lovebites — Judgement Day",
+  "matched": "Lovebites — Judgement Day [Judgement Day]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/2142775677",
+  "flags": []
+ },
+ {
+  "request": "r15",
+  "rep": 3,
+  "proposed": "Ancient Myth — River of Oblivion",
+  "matched": "ANCIENT MYTH — River of Oblivion (Remastered) [ArcheoNyx (Remastered)]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/4030696981",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r15",
+  "rep": 3,
+  "proposed": "Fate Gear — The Sky Pirates",
+  "matched": "Fate Gear — The Sky Pirates – Live at UNIT [The Vanguard Of Hades]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/2833132572",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r15",
+  "rep": 3,
+  "proposed": "Morfonica — flame of hope",
+  "matched": "Morfonica — flame of hope [QUINTET]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/3239099641",
+  "flags": []
+ },
+ {
+  "request": "r15",
+  "rep": 2,
+  "proposed": "Kalafina — Magia",
+  "matched": "Kalafina — Magia (Live) [Kalafina 5th Anniversary Live Selection 2009-2012]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/589119812",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r15",
+  "rep": 3,
+  "proposed": "Kalafina — to the beginning",
+  "matched": "Kalafina — To the Beginning (Live) [Kalafina 5th Anniversary Live Selection 2009-2012]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/589119822",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r16",
+  "rep": 2,
+  "proposed": "Buena Vista Social Club — Chan Chan",
+  "matched": "Buena Vista Social Club — Chan Chan [Buena Vista Social Club]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/3750650202",
+  "flags": []
+ },
+ {
+  "request": "r16",
+  "rep": 3,
+  "proposed": "Bill Withers — Ain't No Sunshine",
+  "matched": "Bill Withers — Ain't No Sunshine (Lido Remix) [Ain't No Sunshine (Lido Remix)]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/101222506",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r16",
+  "rep": 3,
+  "proposed": "Mulatu Astatke — Yèkèrmo Sèw",
+  "matched": "Mulatu Astatke — Yèkèrmo Sèw (Live) [Timeless (Live)]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/2425683575",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r16",
+  "rep": 1,
+  "proposed": "Ali Farka Touré — Amandrai",
+  "matched": "Ali Farka Touré — Amandrai [Ali Farka Touré]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/7HDmrx96PG1bIjfvJmljEr",
+  "flags": []
+ },
+ {
+  "request": "r16",
+  "rep": 3,
+  "proposed": "Astrud Gilberto — The Girl from Ipanema",
+  "matched": "Astrud Gilberto — The Girl from Ipanema [Best of Brazil]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/129915710",
+  "flags": []
+ },
+ {
+  "request": "r17",
+  "rep": 3,
+  "proposed": "Chet Baker — I Fall in Love Too Easily",
+  "matched": "Chet Baker — I Fall in Love Too Easily [Chet Baker Quartet]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/141659495",
+  "flags": []
+ },
+ {
+  "request": "r17",
+  "rep": 1,
+  "proposed": "Astrud Gilberto — The Girl from Ipanema",
+  "matched": "Astrud Gilberto — The Girl from Ipanema [Best of Brazil]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/4uC7IrfS1oQuRCVzqj1EJV",
+  "flags": []
+ },
+ {
+  "request": "r17",
+  "rep": 2,
+  "proposed": "Cannonball Adderley — Autumn Leaves",
+  "matched": "Cannonball Adderley — Autumn Leaves [Somethin' Else (Rudy Van Gelder Edition)]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/3105353",
+  "flags": [
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r17",
+  "rep": 2,
+  "proposed": "Dexter Gordon — Cheese Cake",
+  "matched": "Dexter Gordon — Cheese Cake (Live) [Cheese Cake (Live)]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1081214262",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r17",
+  "rep": 1,
+  "proposed": "Stan Getz — Desafinado",
+  "matched": "Stan Getz — Desafinado [Getz/Gilberto]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/2tcfbkABIwzpepPyaFsYF4",
+  "flags": []
+ },
+ {
+  "request": "r18",
+  "rep": 3,
+  "proposed": "Swallow the Sun — Firelights",
+  "matched": "Swallow The Sun — Firelights [When A Shadow Is Forced Into The Light]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/604922232",
+  "flags": []
+ },
+ {
+  "request": "r18",
+  "rep": 1,
+  "proposed": "Insomnium — While We Sleep",
+  "matched": "Insomnium — While We Sleep [While We Sleep]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/64VLqyvVCCAXyqKCqs40z8",
+  "flags": []
+ },
+ {
+  "request": "r18",
+  "rep": 2,
+  "proposed": "Battle Beast — Eden",
+  "matched": "Battle Beast — Eden (Live In Helsinki 2023) [Circus of Doom (Live in Helsinki 2023)]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/3190258831",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r18",
+  "rep": 2,
+  "proposed": "Insomnium — Heart Like a Grave",
+  "matched": "Insomnium — Heart Like a Grave [Heart Like a Grave (Bonus Tracks Version)]",
+  "source": "itunes",
+  "url": "https://music.apple.com/us/album/heart-like-a-grave/1472537522?i=1472538105&uo=4",
+  "flags": [
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r18",
+  "rep": 3,
+  "proposed": "Beast in Black — One Night in Tokyo",
+  "matched": "Beast In Black — One Night In Tokyo [Dark Connection]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1459126032",
+  "flags": []
+ },
+ {
+  "request": "r19",
+  "rep": 1,
+  "proposed": "Sepultura — Refuse / Resist",
+  "matched": "Sepultura — Refuse / Resist [Chaos A.D.]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/2OoS1aZFAFscH1cUiKlazH",
+  "flags": []
+ },
+ {
+  "request": "r19",
+  "rep": 1,
+  "proposed": "Claustrofobia — Curva",
+  "matched": "Claustrofobia — Curva [Download Hatred]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/1sGIJv40ubiWzq0Wc53U0i",
+  "flags": []
+ },
+ {
+  "request": "r19",
+  "rep": 1,
+  "proposed": "Angra — Nova Era",
+  "matched": "Angra — Nova Era [Rebirth]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/5LS60Wzgi402hmYSoiNuBK",
+  "flags": []
+ },
+ {
+  "request": "r19",
+  "rep": 2,
+  "proposed": "Raimundos — Eu Quero Ver o Oco",
+  "matched": "Raimundos — Eu Quero Ver o Oco (Ao Vivo | Acústico) [Acústico - Ao Vivo]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/350038651",
+  "flags": [
+   "title_differs",
+   "version_marker"
+  ]
+ },
+ {
+  "request": "r19",
+  "rep": 2,
+  "proposed": "Far From Alaska — Dino vs Dino",
+  "matched": "Far From Alaska — Dino vs Dino [Modehuman]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/95945986",
+  "flags": []
+ },
+ {
+  "request": "r20",
+  "rep": 3,
+  "proposed": "Nemophila — 雷霆 -RAITEI-",
+  "matched": "NEMOPHILA — 雷霆 -RAITEI- [REVIVE]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1556903892",
+  "flags": []
+ },
+ {
+  "request": "r20",
+  "rep": 1,
+  "proposed": "BAND-MAID — Dice",
+  "matched": "BAND-MAID — DICE [WORLD DOMINATION]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/26P0PvxuRYcgzxeHZ4rjD0",
+  "flags": []
+ },
+ {
+  "request": "r20",
+  "rep": 2,
+  "proposed": "Aldious — Dominator",
+  "matched": "Aldious — Dominator [Dazed and Delight]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1513557052",
+  "flags": []
+ },
+ {
+  "request": "r20",
+  "rep": 2,
+  "proposed": "Survive Said The Prophet — Mukanjyo",
+  "matched": "Survive Said The Prophet — Mukanjyo [Inside Your Head]",
+  "source": "deezer",
+  "url": "https://www.deezer.com/track/1024961952",
+  "flags": []
+ },
+ {
+  "request": "r20",
+  "rep": 1,
+  "proposed": "Lovebites — Judgement Day",
+  "matched": "Lovebites — Judgement Day [Judgement Day]",
+  "source": "spotify",
+  "url": "https://open.spotify.com/track/4phuJur9Nk6tjbucGGGRHf",
+  "flags": []
+ }
+]

@@ -1,4 +1,3 @@
-import json
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -7,9 +6,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.identity import get_profile_id
+from app.api.track_item import rows_with_verdict, track_item
 from app.database import get_db
 from app.models.conversation import Conversation, Message
-from app.models.feedback import Feedback
 from app.models.profile import UserProfile
 from app.models.profile_proposal import ProfileProposal
 from app.models.recommendation import Recommendation
@@ -38,44 +37,19 @@ def _summary(conversation: Conversation) -> dict:
     }
 
 
-def _track(recommendation: Recommendation, verdict: str | None) -> dict:
-    """A stored row in the recommend response's item shape. The enrichment fields
-    no row keeps (styles, tags, instruments, country, bpm) are absent."""
-    return {
-        "id": f"{recommendation.source}:{recommendation.source_id}",
-        "title": recommendation.title,
-        "artist": recommendation.artist,
-        "album": recommendation.album,
-        "cover_url": recommendation.cover_url,
-        "preview_url": recommendation.preview_url,
-        "external_url": recommendation.external_url,
-        "source": recommendation.source,
-        "source_id": recommendation.source_id,
-        "genres": json.loads(recommendation.genres),
-        "reason": recommendation.explanation,
-        "verdict": verdict,
-    }
-
-
 async def _tracks_by_message(
     db: AsyncSession, profile_id: int, message_ids: list[int]
 ) -> dict[int, list[dict]]:
     if not message_ids:
         return {}
-    # One verdict per (recommendation, profile), so the join cannot fan out.
     result = await db.execute(
-        select(Recommendation, Feedback.sentiment)
-        .outerjoin(
-            Feedback,
-            (Feedback.recommendation_id == Recommendation.id)
-            & (Feedback.profile_id == profile_id),
-        )
+        rows_with_verdict(profile_id)
         .where(Recommendation.message_id.in_(message_ids))
         .order_by(Recommendation.id)
     )
     tracks: dict[int, list[dict]] = {}
     for row, verdict in result.all():
-        tracks.setdefault(row.message_id, []).append(_track(row, verdict))
+        tracks.setdefault(row.message_id, []).append(track_item(row, verdict))
     return tracks
 
 

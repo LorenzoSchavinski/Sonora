@@ -7,11 +7,11 @@ import '../../../l10n/generated/app_localizations.dart';
 import '../../../state/chat_controller.dart';
 import '../../../state/chat_entry.dart';
 import '../../../widgets/motion/rise_in.dart';
+import '../../../widgets/progress/rewrite_card.dart';
 import 'event_note.dart';
 import 'message_bubble.dart';
 import 'proposal_card.dart';
 import 'recommendation_card.dart';
-import 'rewrite_card.dart';
 import 'time_stamp.dart';
 import 'turn_progress.dart';
 

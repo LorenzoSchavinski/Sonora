@@ -4,7 +4,7 @@ from typing import AsyncIterator
 
 from openai import AsyncOpenAI
 
-from app.config import get_settings
+from app.config import ReasoningEffort, get_settings
 from app.llm.base import LLMMessage, LLMProvider, LLMResponse
 from app.llm.fallback_telemetry import record_truncation
 
@@ -52,7 +52,14 @@ class OpenAICompatibleProvider(LLMProvider):
     """Chat-completions provider for vendors exposing an OpenAI-compatible API;
     concrete providers supply their base URL, key and model."""
 
-    def __init__(self, *, base_url: str, api_key: str, model: str):
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        reasoning_effort: ReasoningEffort | None = None,
+    ):
         if not api_key:
             raise ValueError(f"{type(self).__name__} requires a non-empty api_key")
         # max_retries=0 so the SDK's own retry doesn't stack under the callers'
@@ -64,12 +71,16 @@ class OpenAICompatibleProvider(LLMProvider):
             timeout=get_settings().LLM_TIMEOUT_SECONDS,
         )
         self._model_name = model
+        self._reasoning_effort = reasoning_effort
 
     def _build_messages(self, messages: list[LLMMessage]) -> list[dict]:
         return [{"role": msg.role, "content": msg.content} for msg in messages]
 
     def _request_options(self, *, temperature: float, max_tokens: int) -> dict[str, object]:
-        return {"temperature": temperature, "max_tokens": max_tokens}
+        options: dict[str, object] = {"temperature": temperature, "max_tokens": max_tokens}
+        if self._reasoning_effort is not None:
+            options["reasoning_effort"] = self._reasoning_effort
+        return options
 
     async def generate(
         self,

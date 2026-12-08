@@ -3,10 +3,12 @@ writing it."""
 import logging
 from collections.abc import Sequence
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.catalog.text_normalize import track_key
 from app.models.feedback import Feedback
+from app.models.recommendation import Recommendation
 from app.services.memory_service import MemoryService, RecentRecommendation
 from app.services.planner import TrackFeedback
 
@@ -36,6 +38,22 @@ async def apply_track_feedback(
     if recommendation is None:
         return None
     return await memory.record_feedback(profile_id, recommendation.id, sentiment, comment)
+
+
+async def apply_verdict_by_id(
+    db: AsyncSession, profile_id: int, recommendation_id: int, sentiment: str
+) -> Feedback | None:
+    """Write a verdict on one of the profile's recommendation rows, None when
+    the row is not the profile's. Commit is the caller's."""
+    result = await db.execute(
+        select(Recommendation.id).where(
+            Recommendation.id == recommendation_id,
+            Recommendation.profile_id == profile_id,
+        )
+    )
+    if result.scalar_one_or_none() is None:
+        return None
+    return await MemoryService(db).record_feedback(profile_id, recommendation_id, sentiment)
 
 
 def recent_labels(recent: Sequence[RecentRecommendation]) -> list[str]:

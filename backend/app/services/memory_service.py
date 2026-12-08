@@ -406,8 +406,8 @@ class MemoryService:
         sentiment: str,
         comment: str | None = None,
     ) -> Feedback:
-        """Upsert the verdict on (recommendation_id, profile_id): a resubmission
-        replaces the stored sentiment and comment in either direction."""
+        """Upsert the verdict on (recommendation_id, profile_id): a changed
+        sentiment or comment replaces the stored one, an identical resend writes nothing."""
         if sentiment not in SENTIMENTS:
             raise ValueError(f"sentiment must be one of {sorted(SENTIMENTS)}, got {sentiment!r}")
         statement = sqlite_insert(Feedback).values(
@@ -425,6 +425,9 @@ class MemoryService:
                     # The timestamp tracks the verdict that stands, not the first.
                     "created_at": _utcnow(),
                 },
+                # A restamped resend would re-enter the profile rewrite window.
+                where=(Feedback.sentiment != statement.excluded.sentiment)
+                | Feedback.comment.is_distinct_from(statement.excluded.comment),
             )
         )
         # populate_existing: the upsert runs below the ORM, so a row already

@@ -274,6 +274,10 @@ async def _fill_track_tags(song: ResolvedSong) -> None:
 
     tags = await first_hit(attempt, song_variants(song)) or []
     song.tag_vector = list(dict.fromkeys([*song.tag_vector, *tags]))
+    logger.debug(
+        "track-tag gap-fill for %r (artist=%r): lastfm=%s tags=%s",
+        song.canonical_title or song.query_title, song.artist_name, tags, song.tag_vector,
+    )
 
 
 def _note_timeout(degraded: list[str]) -> None:

@@ -44,14 +44,23 @@ final class AssistantMessage extends ChatEntry {
 final class TypingIndicator extends ChatEntry {}
 
 final class RecommendationEntry extends ChatEntry {
-  RecommendationEntry({required this.item, this.verdict, super.id});
+  RecommendationEntry({
+    required this.item,
+    this.verdict,
+    this.messageId,
+    super.id,
+  });
 
   final Recommendation item;
   final Sentiment? verdict;
 
+  /// The stored assistant message the card belongs to; null when the turn was not persisted.
+  final int? messageId;
+
   RecommendationEntry copyWith({Sentiment? verdict}) => RecommendationEntry(
     item: item,
     verdict: verdict ?? this.verdict,
+    messageId: messageId,
     id: id,
   );
 }
