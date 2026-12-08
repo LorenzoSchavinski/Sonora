@@ -1,0 +1,83 @@
+\chapter{\label{chap:fund}Fundamentação Teórica}
+
+Este capítulo apresenta os conceitos em que o projeto do Sonora se apoia. Ele parte da recomendação clássica e passa pela música e pelo viés de popularidade. Depois, trata da conversa, das LLMs, da RAG, da explicação e da avaliação.
+
+\section{Sistemas de Recomendação: Fundamentos e Taxonomia}\label{sec:sr-fundamentos}
+
+Um Sistema de Recomendação (SR) ajuda o usuário quando há opções demais para examinar uma a uma. Ele estima o quanto cada pessoa gostaria de itens que ainda não conhece e sugere os mais promissores. Aggarwal~\cite{AGGARWAL16} descreve como principais famílias a filtragem colaborativa, a filtragem baseada em conteúdo, a recomendação baseada em conhecimento e as abordagens híbridas.
+
+A Filtragem Colaborativa (CF) recomenda com base no comportamento de usuários parecidos: se duas pessoas gostaram dos mesmos itens, o que uma aprovou tende a interessar à outra. Ela dispensa descrições do conteúdo, mas precisa de muitos dados de uso para acertar~\cite{AGGARWAL16}.
+
+A Filtragem Baseada em Conteúdo (CBF) recomenda itens cujos atributos, como gênero ou artista, se parecem com os dos itens de que o usuário já gostou. Como não depende de outros usuários, lida bem com itens novos~\cite{AGGARWAL16}. Em compensação, tende a repetir o mesmo tipo de sugestão, o que limita a descoberta~\cite{ADOMAVICIUS05}.
+
+A recomendação baseada em conhecimento parte daquilo que o usuário pede de forma explícita. O sistema combina os atributos dos itens com regras do domínio para encontrar o que atende à necessidade declarada, e por isso funciona mesmo com poucos dados sobre o usuário~\cite{BURKE02}. Por outro lado, dificilmente descobre gostos inesperados, pois só sugere associações previstas na base de conhecimento~\cite{BURKE02}.
+
+Os sistemas híbridos combinam mais de uma abordagem para compensar as fraquezas de cada uma~\cite{BURKE02}. O Sonora combina conteúdo e conhecimento: cruza sinais de gosto explícitos, escritos em linguagem natural no perfil do usuário, com metadados das faixas.
+
+\section{Metadados Musicais e Partida Fria}\label{sec:sr-conhecimento}
+
+A recomendação baseada em conhecimento depende de informação estruturada sobre os itens~\cite{AGGARWAL16}. Na música, essa informação são os metadados de cada faixa, como gênero, artista, país de origem, ano e instrumentação.
+
+Uma fonte importante de metadados são as etiquetas sociais (\textit{social tags}), rótulos livres que os ouvintes aplicam a artistas, álbuns e faixas. O conjunto dessas etiquetas é chamado de folksonomia~\cite{LAMERE08} e registra aspectos ausentes do gênero editorial, como humor e contexto de escuta. Seu limite é a cobertura desigual: artistas populares recebem muitas etiquetas, e artistas novos ou de nicho, poucas. Por isso, o Sonora combina várias bases, como se detalha adiante.
+
+Os metadados também enfrentam a partida fria (\textit{cold-start}), situação em que é preciso recomendar itens que ninguém avaliou ainda~\cite{SCHEIN02}. Sem histórico, a filtragem colaborativa não atua, mas os atributos do item ainda permitem estimar semelhanças. O problema atinge também o usuário novo.
+
+\section{Recomendação Musical e Viés de Popularidade}\label{sec:musica-vies}
+
+Schedl et al.~\cite{SCHEDL18} destacam características próprias do domínio musical. Uma delas é o tamanho do catálogo: serviços de \textit{streaming} oferecem dezenas de milhões de faixas. Outra é a forte marca cultural do gosto, com preferências que, em alguns países, ficam distantes do \textit{mainstream} global.
+
+A popularidade nesse catálogo é muito desigual. Celma~\cite{CELMA08} descreve a cauda longa: poucos artistas concentram a maior parte das reproduções, enquanto uma enorme quantidade de artistas de nicho recebe pouca atenção. Ajudar o ouvinte a descobrir bons itens nessa cauda é um dos objetivos da recomendação.
+
+Chen et al.~\cite{CHEN23} definem o viés de popularidade como a tendência de recomendar itens populares com frequência ainda maior do que sua popularidade justificaria. O viés se agrava com o tempo, pois os modelos aprendem com dados de uso que refletem o que já foi mostrado. Os itens populares aparecem mais, recebem mais atenção e voltam a ser recomendados, ciclo que os autores chamam de efeito Mateus. Na música, o resultado é menos exposição para repertórios de nicho~\cite{CELMA08}.
+
+A literatura propõe três frentes de mitigação:
+
+\begin{itemize}
+\item \textbf{Calibração:} a lista deve refletir os interesses do usuário em suas devidas proporções~\cite{STECK18}. Quem ouve setenta por cento de rock e trinta de jazz, por exemplo, deveria receber uma mistura próxima dessa.
+\item \textbf{Novidade e diversidade:} a novidade é o quanto um item difere do que o usuário já conhece, e a diversidade, o quanto os itens de uma lista diferem entre si. Itens de alta novidade costumam vir da cauda longa~\cite{VARGAS11}.
+\item \textbf{Reordenamento personalizado:} a lista é reordenada para promover itens da cauda longa conforme o quanto cada usuário tolera afastar-se do popular~\cite{ABDOLLAHPOURI19}.
+\end{itemize}
+
+\section{Sistemas Conversacionais de Recomendação}\label{sec:crs}
+
+Os sistemas de recomendação tradicionais recebem um perfil e devolvem uma lista em um único passo. Jannach et al.~\cite{JANNACH21} definem os sistemas conversacionais como aqueles que ajudam o usuário a atingir objetivos de recomendação por meio de um diálogo de múltiplos turnos. As preferências são aprendidas ao longo da conversa, o que ajuda quando o usuário ainda não sabe bem o que quer. Os autores apontam a iniciativa mista como a forma mais comum: o sistema faz perguntas, e o usuário também pode redirecionar a conversa.
+
+Christakopoulou et al.~\cite{CHRISTAK16} tratam a recomendação como um processo interativo, à semelhança de um recomendador humano. Eles mostram que, para usuários novos, poucas perguntas bem escolhidas já melhoram o resultado em relação a um modelo estático.
+
+O Sonora adota o diálogo de múltiplos turnos, mas pergunta pouco. Um pedido vago recebe uma recomendação, e o perfil preenche o que falta. O sistema só pergunta de volta diante de uma contradição, no próprio pedido ou com o perfil, ou de um pedido impossível de atender, como se detalha adiante.
+
+\section{LLMs em Recomendação Musical: Potencial e Desafios}\label{sec:llms}
+
+Segundo Wu et al.~\cite{WU24}, os grandes modelos de linguagem (LLMs) ampliam a compreensão semântica das preferências, o raciocínio contextual e a geração de texto em sistemas de recomendação. Na música, permitem que o usuário descreva o gosto em texto livre, em vez de escolher gêneros em uma lista. Permitem também explicar cada recomendação em linguagem natural e refinar o pedido ao longo da conversa.
+
+Usar a LLM sozinha para recomendar, porém, traz limitações sérias. A principal é a alucinação, definida por Ji et al.~\cite{JI23} como conteúdo gerado que é absurdo ou infiel à fonte fornecida. Na recomendação musical, ela aparece como a invenção de faixas e artistas que não existem~\cite{EPUREMUSIC25}. Os mesmos autores somam a esse risco a data de corte do conhecimento, isto é, o modelo não conhece o que foi lançado depois do treinamento. Somam também as respostas não determinísticas, que mudam a cada execução do mesmo pedido.
+
+Há também um problema de acurácia e de viés. Gagliano et al.~\cite{GAGLIANONL25} usaram dados de escuta de usuários reais para comparar uma LLM a um modelo clássico de filtragem colaborativa, a fatoração de matrizes. A tarefa era ordenar artistas candidatos. A LLM teve acurácia menor e acertou mais para quem ouve artistas populares, padrão ausente no modelo clássico. A LLM acerta menos, portanto, justamente para o público de nicho que este trabalho também quer atender. Uma origem provável desse viés está no treinamento, em que a LLM provavelmente encontrou conteúdo popular com mais frequência~\cite{LICHTENBERG24}.
+
+O uso de LLMs exige ainda dois cuidados práticos. O primeiro é o formato da saída. O sistema precisa ler campos definidos, como artista e título. Por isso, pede ao modelo uma resposta em formato fixo, em geral JSON. Restringir a geração a uma gramática garante essa estrutura~\cite{GENG23}. Mesmo assim, a resposta passa por uma conferência antes do uso.
+
+O segundo é a injeção de \textit{prompt} (\textit{prompt injection}). Como a LLM lê instruções e dados no mesmo texto, ordens escondidas em dados recuperados podem desviar o comportamento do modelo~\cite{GRESHAKE23}. O mesmo risco vale para o texto digitado pelo usuário. Uma mitigação é colocar esse texto em um bloco delimitado e remover dele marcas parecidas com os delimitadores, para que não se passe por instrução. Nenhuma mitigação é completa, e por isso as decisões importantes não ficam só com a LLM.
+
+Por essas razões, a LLM não recomenda sozinha no Sonora: ela atua dentro de fluxos definidos, e o código confere suas escolhas, como se detalha adiante.
+
+\section{RAG e Ancoragem}\label{sec:rag}
+
+A Geração Aumentada por Recuperação (RAG) ataca a alucinação. Lewis et al.~\cite{LEWIS20} a definem como a combinação do conhecimento interno do modelo com uma fonte externa, consultada por recuperação. O modelo primeiro busca evidências reais e depois gera o texto com base nelas. Os autores mostram que esse método produz respostas mais factuais do que as de um modelo que usa só a memória interna. Segundo a revisão de Gao et al.~\cite{GAO23}, apoiar a geração em conhecimento externo reduz o conteúdo factualmente incorreto.
+
+O Sonora usa uma variante em que se verifica depois de propor. A LLM propõe faixas com apoio de algum contexto recuperado, como os gêneros e as etiquetas das referências do pedido, e o código as verifica nos catálogos. Outra chamada de LLM escolhe entre as faixas confirmadas e escreve as justificativas. Liu et al.~\cite{LIULLMERS24} descrevem os sistemas de recomendação aprimorados por LLM (LLMERS), em que a LLM melhora um recomendador convencional em vez de substituí-lo. Nesses sistemas, porém, a LLM não é chamada no momento de recomendar. O Sonora mantém a ideia de apoio, mas chama a LLM a cada pedido, durante a conversa. Na taxonomia de Lin et al.~\cite{LIN25}, ela controla o fluxo (Planejador), gera itens sem um conjunto prévio de candidatos (Proponente) e redige as justificativas. A verificação de cada item em catálogo e a reordenação final ficam em código.
+
+\section{Explicabilidade e Transparência}\label{sec:explicabilidade}
+
+Zhang e Chen~\cite{ZHANG20} definem recomendação explicável como aquela que, além de sugerir um item, esclarece por que ele foi sugerido. Boas explicações aumentam a transparência, a confiança e a satisfação do usuário.
+
+Num sistema conversacional, importa sobretudo a transparência da interação: o usuário entender o resultado e poder ajustá-lo. O Sonora busca isso de duas formas. A primeira é um perfil de gosto em linguagem natural, visível e editável, em que o usuário corrige o que o sistema entendeu, retirando um gênero ou acrescentando outro. Gagliano et al.~\cite{GAGLIANONL25} apontam que esses perfis podem ser lidos e editados, o que dá ao usuário controle sobre as recomendações.
+
+A segunda é justificar cada recomendação pelos atributos que a faixa tem em comum com o gosto do usuário, como etiquetas ou gêneros~\cite{LAMERE08}.
+
+\section{Avaliação de Sistemas de Recomendação}\label{sec:avaliacao-sr}
+
+Um sistema de recomendação pode ser avaliado \textit{offline} ou com usuários. A avaliação \textit{offline} compara as saídas do sistema com uma referência conhecida~\cite{RICCI11}. A referência pode ser um conjunto de itens consumidos pelo usuário e escondidos do sistema, para ver se ele os recupera. Também pode ser uma verificação objetiva, como conferir se cada faixa recomendada é encontrada em um catálogo. A popularidade pode ser medida da mesma forma, pelo percentil de cada item em uma coleção de referência. Esse tipo de avaliação dispensa usuários reais e permite comparar muitas variantes do sistema a baixo custo~\cite{RICCI11}.
+
+A avaliação com usuários mede o que a referência não alcança: se as pessoas acham o sistema útil e fácil de usar. Um instrumento comum é a System Usability Scale (SUS), questionário de dez itens que resulta em uma nota de 0 a 100~\cite{BROOKE96}. Ela costuma vir acompanhada de afirmações em escala Likert, uma escala de concordância em pontos, de discordo totalmente a concordo totalmente, com as quais o usuário indica o quanto concorda sobre a utilidade das recomendações e a vontade de continuar usando o sistema.
+
+As duas formas se complementam. A avaliação \textit{offline} não capta a satisfação: uma lista precisa pode ser óbvia e pouco útil~\cite{MCNEE06}. A avaliação com usuários capta essa percepção, mas exige mais esforço e depende de respostas subjetivas. Em recomendadores musicais com LLMs, Epure et al.~\cite{EPUREMUSIC25} argumentam que as métricas de acurácia não bastam e que é preciso coletar sinais explícitos dos usuários.

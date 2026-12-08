@@ -16,7 +16,7 @@ from app.services.profile_service import (
 )
 from app.services.proposal_history import accepted_changes_since, rewrite_anchor
 from app.services.proposal_service import ProposalService
-from app.services.request_telemetry import RequestRecord, persisting
+from app.services.request_telemetry import RequestRecord
 
 logger = logging.getLogger(__name__)
 
@@ -42,15 +42,16 @@ class ProfileRewriter:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def should_rewrite(self, profile_id: int) -> bool:
-        """Whether this profile's window has tripped either threshold."""
+    async def should_rewrite(self, profile_id: int, added_verdicts: int = 0) -> bool:
+        """Whether this profile's window has tripped either threshold, counting
+        `added_verdicts` more than are recorded."""
         # A pending proposal is prepared against the current profile_version; a
         # rewrite would strand it on a version it cannot apply to.
         if await ProposalService(self.db).pending(profile_id) is not None:
             return False
         anchor = await rewrite_anchor(self.db, profile_id)
         feedbacks = await MemoryService(self.db).feedback_count_since(profile_id, anchor)
-        if feedbacks >= FEEDBACK_THRESHOLD:
+        if feedbacks + added_verdicts >= FEEDBACK_THRESHOLD:
             return True
         changes = await accepted_changes_since(self.db, profile_id, anchor)
         return len(changes) >= ACCEPTED_CHANGES_THRESHOLD
@@ -60,10 +61,6 @@ class ProfileRewriter:
     ) -> RewriteOutcome:
         """Rewrite the profile from the window and record the applied row that
         anchors the next one. Commit is the caller's."""
-        # A run that may not write would spend a profile call for nothing.
-        if not persisting(record):
-            return _NOT_APPLIED
-
         anchor = await rewrite_anchor(self.db, profile_id)
         changes = await accepted_changes_since(self.db, profile_id, anchor)
         liked, disliked = await MemoryService(self.db).feedback_tracks_since(
@@ -71,12 +68,7 @@ class ProfileRewriter:
         )
 
         update = await rewrite_profile(
-            self.db,
-            profile_id,
-            ["\n".join(change.lines()) for change in changes],
-            liked,
-            disliked,
-            record,
+            self.db, profile_id, anchor, changes, liked, disliked, record
         )
         if update is None:
             # A like must not fail because the profile provider is down; the
@@ -96,7 +88,7 @@ class ProfileRewriter:
         old_display = profile.display_text or ""
         values = dict(update.values)
         try:
-            await apply_update(self.db, profile, values, record, commit=False)
+            await apply_update(self.db, profile, values, commit=False)
         except ProfileConflictError:
             logger.warning("Profile rewrite for profile %s lost the version race", profile_id)
             return _NOT_APPLIED
@@ -130,6 +122,13 @@ async def rewrite_if_due(
     if not await rewriter.should_rewrite(profile_id):
         return None
     return await rewriter.run(profile_id, record)
+
+
+async def next_verdict_fields(db: AsyncSession, profile_id: int) -> dict:
+    """Whether one more verdict trips the rewrite, so a client can show the wait
+    from the moment it sends that verdict."""
+    tripped = await ProfileRewriter(db).should_rewrite(profile_id, added_verdicts=1)
+    return {"rewrite_on_next_verdict": tripped}
 
 
 def rewrite_response_fields(outcome: RewriteOutcome | None) -> dict:

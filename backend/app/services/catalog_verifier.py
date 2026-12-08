@@ -152,13 +152,15 @@ class _SearchResult:
     def outcome(self) -> Literal[
         "strict_success", "healthy_empty", "mixed_failure", "total_failure", "ambiguous"
     ]:
-        if self.failed_responses or self.parse_failed_responses:
-            return "total_failure" if not self.healthy_responses else "mixed_failure"
+        failed = bool(self.failed_responses or self.parse_failed_responses)
+        if failed and not self.healthy_responses:
+            return "total_failure"
+        # A failed provider only matters when the healthy ones returned nothing.
         if self.matches:
             return "strict_success"
         if self.found_results:
             return "ambiguous"
-        return "healthy_empty"
+        return "mixed_failure" if failed else "healthy_empty"
 
 
 def _ordered_adapters(
@@ -529,12 +531,6 @@ async def verify_proposals(
         if result.parse_failed_responses:
             counts.provider_parse_error += 1
 
-        if result.outcome == "total_failure":
-            counts.total_failure += 1
-
-        if result.outcome == "mixed_failure":
-            counts.mixed_failure += 1
-
         if result.matches:
             # Proposal-level evidence, so the winner-level drops come after it.
             counts.strict_resolved += 1
@@ -573,8 +569,11 @@ async def verify_proposals(
             list(result.top_rows),
         )
         if result.outcome == "total_failure":
+            counts.total_failure += 1
             if result.failed_responses:
                 counts.search_error += 1
+        elif result.outcome == "mixed_failure":
+            counts.mixed_failure += 1
         elif result.outcome == "healthy_empty":
             counts.hallucinated += 1
         elif result.outcome == "ambiguous":

@@ -33,7 +33,7 @@ class ScriptedLLM:
         self.calls = 0
         self.prompts: list = []
 
-    async def generate_json(self, messages, temperature, max_tokens=None):
+    async def generate_json(self, messages, temperature, max_tokens=None, *, response_format=None):
         self.calls += 1
         self.prompts.append(messages)
         outcome = self._outcomes.pop(0)

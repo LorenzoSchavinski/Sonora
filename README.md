@@ -109,4 +109,4 @@ uv run pytest
 ```
 
 Os testes ficam em `backend/tests/`, agrupados por área (`app/`, `catalog/`,
-`llm/`, `persistence/`, `pipeline/`, `measurement/`).
+`llm/`, `persistence/`, `pipeline/`).

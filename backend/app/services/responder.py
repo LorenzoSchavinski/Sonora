@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Callable, Generic, TypeVar
 
@@ -40,11 +41,11 @@ logger = logging.getLogger(__name__)
 _RETRY_BACKOFF_SECONDS = 0.2
 # Selection + explanation call.
 _TEMPERATURE = 0.4
-_MAX_TOKENS = 2048
-# Chitchat is a couple of sentences with no schema to hold it, so it is warmer
-# and much shorter than the selection call.
+# Thinking models spend part of the budget on reasoning before the JSON.
+_MAX_TOKENS = 4096
+# Warmer than selection; thinking models spend budget on reasoning.
 _CHITCHAT_TEMPERATURE = 0.7
-_CHITCHAT_MAX_TOKENS = 256
+_CHITCHAT_MAX_TOKENS = 1024
 
 T = TypeVar("T")
 
@@ -156,7 +157,6 @@ async def _call_fallback(
     messages: list[LLMMessage],
     spec: _CallSpec[T],
     stage: LLMStage,
-    record: RequestRecord | None,
 ) -> T | None:
     """One attempt on the responder's configured fallback provider, after the primary
     exhausted its retry on an outage. None means unconfigured or failed too."""
@@ -229,7 +229,7 @@ async def _call(
             if saw_outage:
                 # One guarded fallback attempt, inside the transport handler so a
                 # primary that answered off-contract exits below without one.
-                payload = await _call_fallback(messages, spec, stage, record)
+                payload = await _call_fallback(messages, spec, stage)
                 if payload is not None:
                     return payload, True
             raise ResponderFailure(last_failure) from exc
@@ -334,11 +334,17 @@ async def respond_chitchat(
     record: RequestRecord | None = None,
     *,
     language: str = "en",
+    verdicts: Sequence[tuple[str, str, str]] = (),
+    unmatched: int = 0,
+    profile_summary: str = "",
 ) -> str:
     """Chitchat mode: the plain-text reply. Raises ResponderFailure like the
     other modes — the route answers that with its fixed greeting."""
     reply, from_fallback = await _call(
-        build_chitchat_prompt(user_message, recent_messages, language),
+        build_chitchat_prompt(
+            user_message, recent_messages, language,
+            verdicts=verdicts, unmatched=unmatched, profile_summary=profile_summary,
+        ),
         _CHITCHAT_SPEC,
         record,
     )

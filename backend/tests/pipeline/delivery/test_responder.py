@@ -13,7 +13,7 @@ from app.llm.prompts.responder_prompt import (
 )
 from app.services import responder
 from app.services.constraints.model import GroundingContext, ResolvedArtist
-from app.services.planner import PlanFlags
+from app.services.planner import PlanFlags, ScopedValues
 
 OK_PAYLOAD = '{"message": "aqui vai", "picks": [{"id": 1, "justification": "ok"}]}'
 
@@ -92,6 +92,52 @@ def test_candidate_lines_carry_id_year_country_band_and_roles():
         '1. "Song A" — Artist A (2020) [genres:rock, indie rock] [country:BR] '
         "[band:high] [roles:explicit_genre_match]"
     ) in messages[1].content
+
+
+def test_candidate_line_keeps_track_and_artist_genres_apart_in_source_order():
+    """Track genres render in the order enrichment gave them (MB vote order), then
+    tags without the artist's self-tag, and the artist's genres under their own label."""
+    candidate = _candidate(
+        artist="Ride",
+        genres=["dream pop", "britpop"],
+        tags=["beach", "90s", "Ride", "shoegaze"],
+        artist_genres=["shoegaze", "alternative rock", "neo-psychedelia"],
+        artist_tags=["british"],
+    )
+    messages = build_responder_prompt("quero rock", PlanFlags(), _grounding(), [candidate], 5)
+    assert (
+        "[genres:dream pop, britpop, beach, 90s, shoegaze] "
+        "[artist genres:alternative rock, neo-psychedelia, british] [country:BR]"
+    ) in messages[1].content
+
+
+def test_candidate_line_puts_the_requested_genre_ahead_of_the_cap():
+    """A matched genre ranked past either cap would hide why the pick matched."""
+    candidate = _candidate(
+        genres=[
+            "dream pop", "britpop", "indie rock", "jangle pop", "post-rock", "slowcore",
+            "noise pop",
+        ],
+        tags=[],
+        artist_genres=["alternative rock", "art rock", "space rock", "shoegaze"],
+    )
+    flags = PlanFlags(genres_wanted=ScopedValues(values=["shoegaze", "noise pop"]))
+    content = build_responder_prompt("shoegaze", flags, _grounding(), [candidate], 5)[1].content
+    assert (
+        "[genres:noise pop, dream pop, britpop, indie rock, jangle pop, post-rock] "
+        "[artist genres:shoegaze, alternative rock, art rock]"
+    ) in content
+
+
+def test_candidate_line_leads_only_with_tags_naming_the_requested_genre():
+    """A tag leads when it contains the request ("shoegaze revival" for shoegaze);
+    a broader tag never does, so bare "rock" stays behind "j-rock"."""
+    candidate = _candidate(
+        genres=["rock", "alternative", "shoegaze revival", "j-rock"], tags=[]
+    )
+    flags = PlanFlags(genres_wanted=ScopedValues(values=["j-rock", "shoegaze"]))
+    content = build_responder_prompt("j-rock", flags, _grounding(), [candidate], 5)[1].content
+    assert "[genres:shoegaze revival, j-rock, rock, alternative]" in content
 
 
 @pytest.mark.parametrize(
@@ -206,7 +252,7 @@ async def test_recommend_schema_requires_one_pick(fake_llm):
     assert payload["picks"][0]["id"] == 1
     call = fake.calls[0]
     assert call["temperature"] == 0.4
-    assert call["max_tokens"] == 2048
+    assert call["max_tokens"] == 4096
     schema = call["response_format"]["json_schema"]
     assert call["response_format"]["type"] == "json_schema"
     assert schema["strict"] is True
@@ -327,7 +373,8 @@ async def test_fallback_answers_after_the_primary_exhausts_its_retry(
     # Same strict schema and params as the primary, since a fallback answering
     # off-contract would be worse than none.
     call = fallback.calls[0]
-    assert (call["temperature"], call["max_tokens"]) == (0.4, 2048)
+    first = primary.calls[0]
+    assert (call["temperature"], call["max_tokens"]) == (first["temperature"], first["max_tokens"])
     assert call["response_format"]["json_schema"]["schema"]["properties"]["picks"]["maxItems"] == 5
     assert fallback_counts() == {"llm_fallback_responder": 1}
 

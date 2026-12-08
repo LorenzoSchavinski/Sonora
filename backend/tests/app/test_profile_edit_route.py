@@ -1,7 +1,5 @@
-"""The edit route's explicit taste lists: they land over whatever the text edit
-implied, and the request is refused whole on an unknown term, a missing or stale
-version, or a pending proposal.
-"""
+"""The edit route's explicit taste lists: they land over whatever the text edit implied, and
+the request is refused whole on an unknown term, a missing or stale version, or a pending proposal."""
 import json
 
 import pytest

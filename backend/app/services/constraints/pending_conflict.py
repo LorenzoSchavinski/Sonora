@@ -1,28 +1,28 @@
-"""The avoid term a chat was just asked about, held for its next turn only.
+"""The avoid terms a chat was just asked about, held for its next turn only.
 Process-local and lost on restart, which costs nothing but asking again."""
-import re
+from dataclasses import dataclass
 
-# Bilingual answer cues; a refusal anywhere in the message wins over consent.
-YES_CUES = frozenset(
-    {"sim", "quero", "pode", "manda", "isso", "claro", "yes", "sure", "yeah", "go"}
-)
-NO_CUES = frozenset({"não", "nao", "deixa", "esquece", "no", "nope", "skip"})
-_WORDS = re.compile(r"\w+")
+from app.services.planner import PlanFlags
 
-# One term per chat: a new question replaces the old one, and a "sim" in another
+
+@dataclass(frozen=True)
+class AvoidConflict:
+    """Every avoid term the request asked for, in profile order, with the request's
+    flags and text, so one "yes" replays it with those terms lifted."""
+    terms: tuple[str, ...]
+    flags: PlanFlags
+    message: str
+
+
+# One question per chat: a new one replaces the old one, and a "sim" in another
 # chat answers nothing.
-_pending: dict[tuple[int, int], str] = {}
+_pending: dict[tuple[int, int], AvoidConflict] = {}
 
 
-def remember(profile_id: int, conversation_id: int, term: str) -> None:
-    _pending[(profile_id, conversation_id)] = term
+def remember(profile_id: int, conversation_id: int, conflict: AvoidConflict) -> None:
+    _pending[(profile_id, conversation_id)] = conflict
 
 
-def take(profile_id: int, conversation_id: int) -> str | None:
-    """Pop the chat's pending term, so it never outlives the next turn."""
+def take(profile_id: int, conversation_id: int) -> AvoidConflict | None:
+    """Pop the chat's pending question, so it never outlives the next turn."""
     return _pending.pop((profile_id, conversation_id), None)
-
-
-def confirms(message: str) -> bool:
-    words = set(_WORDS.findall(message.lower()))
-    return not (words & NO_CUES) and bool(words & YES_CUES)

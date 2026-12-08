@@ -13,12 +13,13 @@ STEM_MIN_LENGTH = 5
 _TOKEN_SPLIT = re.compile(r"[\s\-/]+")
 
 
+def token_list(genre: str) -> list[str]:
+    """Lowercase, split on whitespace/hyphen/slash, in order."""
+    return [p for p in _TOKEN_SPLIT.split(genre.lower()) if p]
+
+
 def tokens_of(genre: str) -> set[str]:
-    """Lowercase, split on whitespace/hyphen/slash."""
-    if not genre:
-        return set()
-    parts = _TOKEN_SPLIT.split(genre.strip().lower())
-    return {p for p in parts if p}
+    return set(token_list(genre))
 
 
 def _token_equivalent(a: str, b: str) -> bool:

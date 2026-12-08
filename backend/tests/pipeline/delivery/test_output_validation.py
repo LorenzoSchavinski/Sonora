@@ -370,7 +370,7 @@ def test_templates_follow_the_profile_language_and_keep_the_genre_term():
     )
 
 
-# --- candidate-role vocabulary (formerly delivery/test_candidate_roles.py) -----
+# --- candidate-role vocabulary ---
 
 def test_candidate_role_parsers_round_trip():
     from app.services import candidate_roles

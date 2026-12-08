@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../app/theme/tokens.dart';
 import '../../app/theme/typography.dart';
@@ -10,11 +11,13 @@ class GrowingField extends StatefulWidget {
     required this.label,
     required this.controller,
     this.error,
+    this.inputFormatters,
     super.key,
   });
 
   final String label;
   final TextEditingController controller;
+  final List<TextInputFormatter>? inputFormatters;
 
   /// Non null draws the error border and shakes the control once.
   final String? error;
@@ -81,6 +84,7 @@ class _GrowingFieldState extends State<GrowingField> {
               controller: widget.controller,
               focusNode: _focus,
               maxLines: null,
+              inputFormatters: widget.inputFormatters,
               cursorColor: colors.moss,
               style: SonoraText.body.copyWith(
                 fontSize: 16,

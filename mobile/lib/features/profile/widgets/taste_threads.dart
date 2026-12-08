@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../../app/theme/tokens.dart';
 import '../../../app/theme/typography.dart';
 import '../../../l10n/generated/app_localizations.dart';
+import '../../../widgets/fields/term_length_formatter.dart';
 import '../../../widgets/taste/taste_field_labels.dart';
 import 'editable_line.dart';
 
@@ -87,6 +88,7 @@ class _Thread extends StatelessWidget {
             text: value,
             controller: controller,
             error: error,
+            inputFormatters: const [TermLengthFormatter()],
             style: SonoraText.body.copyWith(
               fontSize: 21,
               height: 1.3,

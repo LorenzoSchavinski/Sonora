@@ -8,6 +8,7 @@ import '../../../l10n/generated/app_localizations.dart';
 import '../../../l10n/relative_time.dart';
 import '../../../state/clock_provider.dart';
 import '../../../state/conversations_provider.dart';
+import '../../../widgets/menu/dropdown_panel.dart';
 
 /// Popup under the header listing past conversations.
 class HistoryMenu extends ConsumerWidget {
@@ -18,49 +19,19 @@ class HistoryMenu extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final colors = context.colors;
-    return TweenAnimationBuilder<double>(
-      tween: Tween<double>(begin: 0, end: 1),
-      duration: const Duration(milliseconds: 220),
-      curve: SonoraCurves.easeOut,
-      builder: (context, t, child) => Opacity(
-        opacity: t,
-        child: Transform.scale(
-          scale: 0.94 + 0.06 * t,
-          alignment: Alignment.topLeft,
-          child: child,
-        ),
-      ),
-      child: Container(
-        width: 250,
-        padding: const EdgeInsets.all(8),
-        decoration: BoxDecoration(
-          color: colors.surfaceInput,
-          border: Border.all(color: colors.divider),
-          borderRadius: BorderRadius.circular(16),
-          boxShadow: const [
-            BoxShadow(
-              color: Color.fromRGBO(8, 12, 17, 0.12),
-              blurRadius: 30,
-              offset: Offset(0, 12),
-            ),
-          ],
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: switch (ref.watch(conversationsProvider)) {
-            AsyncData(:final value) => [
-              for (final item in value)
-                _HistoryRow(item: item, onTap: () => onSelected(item.id)),
-            ],
-            AsyncError() => [
-              _note(context, AppText.of(context).genericErrorMessage),
-            ],
-            // Still loading: the rows land with the list.
-            _ => const [],
-          },
-        ),
-      ),
+    return DropdownPanel(
+      origin: Alignment.topLeft,
+      rows: switch (ref.watch(conversationsProvider)) {
+        AsyncData(:final value) => [
+          for (final item in value)
+            _HistoryRow(item: item, onTap: () => onSelected(item.id)),
+        ],
+        AsyncError() => [
+          _note(context, AppText.of(context).genericErrorMessage),
+        ],
+        // Still loading: the rows land with the list.
+        _ => const [],
+      },
     );
   }
 

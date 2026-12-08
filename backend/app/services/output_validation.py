@@ -268,7 +268,8 @@ def _matched_genre(
     best_term: str | None = None
     best_score = 0.0
     targets = genre_targets or gates.genre_gate or ()
-    for term in genre_vector(candidate):
+    vector = genre_vector(candidate)
+    for term in vector:
         term_tokens = tokens_of(term)
         for target in targets:
             score = stem_jaccard(term_tokens, tokens_of(target))
@@ -277,8 +278,5 @@ def _matched_genre(
     if best_term is not None:
         return best_term
     if not targets:
-        return next(
-            (g.strip().lower() for g in (*candidate.genres, *candidate.tags) if g.strip()),
-            None,
-        )
+        return vector[0] if vector else None
     return None

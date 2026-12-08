@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 
 import httpx
@@ -14,7 +14,6 @@ from app.api.profile import _version_conflict
 from app.api.identity import get_profile_id
 from app.catalog.mb_lookup import MusicBrainzUnavailable
 from app.database import get_db
-from app.llm.fallback_telemetry import drain_counts
 from app.models.conversation import Conversation
 from app.models.profile import UserProfile
 from app.services import (
@@ -26,10 +25,9 @@ from app.services import (
     turn_progress,
 )
 from app.services.constraints import ConflictOverride, build_constraints
-from app.services.constraints.pending_conflict import confirms, take
-from app.services.fuzzy_genre import genres_overlap
+from app.services.constraints.pending_conflict import AvoidConflict, remember, take
 from app.services.memory_service import MemoryService, RecentRecommendation
-from app.services.planner import PlanDecision
+from app.services.planner import PlanDecision, flag_names
 from app.services.proposer import ProposerFailure
 from app.services.profile_display import shown_diff
 from app.services.profile_rewrite import (
@@ -40,7 +38,7 @@ from app.services.profile_rewrite import (
 from app.services.profile_service import ProfileConflictError
 from app.services.proposal_service import ProposalService, pending_fields, proposal_fields
 from app.services.reply_text import text
-from app.services.request_telemetry import RequestRecord, persisting
+from app.services.request_telemetry import RequestRecord
 from app.services.persistence_outbox import (
     PersistenceEnqueueError,
     get_bound_outbox,
@@ -52,6 +50,7 @@ from app.services.track_feedback import (
     match_recent,
     recent_labels,
 )
+from app.text_limits import CHAT_MESSAGE_MAX_LENGTH
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +63,7 @@ _INTERNAL_FAILURE = "Internal server error."
 
 class RecommendationsRequest(BaseModel):
     conversation_id: int
-    message: str
+    message: str = Field(max_length=CHAT_MESSAGE_MAX_LENGTH)
     limit: int | None = Field(None)
 
     @field_validator("message")
@@ -77,7 +76,7 @@ class RecommendationsRequest(BaseModel):
         return value
 
 
-def _envelope(summary: str, conversation_id: int, message_id: int | None) -> dict:
+def _envelope(summary: str, conversation_id: int, message_id: int) -> dict:
     """The recommend response shape with no items, for every other action."""
     return {
         "items": [],
@@ -86,42 +85,6 @@ def _envelope(summary: str, conversation_id: int, message_id: int | None) -> dic
         "conversation_id": conversation_id,
         "message_id": message_id,
     }
-
-
-def _record_response_status(record: RequestRecord) -> str:
-    delivery = getattr(record, "response_delivery", None)
-    if isinstance(delivery, dict):
-        status = delivery.get("status")
-        if isinstance(status, str):
-            return status
-    return "not_delivered"
-
-
-def _record_persistence_state(record: RequestRecord) -> str:
-    state = getattr(record, "persistence_state", "not_started")
-    return state if isinstance(state, str) else "not_started"
-
-
-def _fold_request_counters(record: RequestRecord) -> None:
-    drain = getattr(record, "drain_llm_counts", None)
-    if callable(drain):
-        drain()
-        return
-    counts = drain_counts()
-    funnel = getattr(record, "funnel", None)
-    if isinstance(funnel, dict):
-        funnel.update(counts)
-
-
-async def _run_persistence_enqueue(
-    record: RequestRecord,
-    operation: Callable[[], Awaitable[object]],
-) -> None:
-    if not persisting(record):
-        await operation()
-        return
-    with record.stage("persist"):
-        await operation()
 
 
 async def _reply(
@@ -135,23 +98,15 @@ async def _reply(
     proposal_id: int | None = None,
     outbox=None,
 ) -> dict:
-    """Write the turn into the transcript and wrap the reply.
-
-    no_persist suppresses the write only; the listener still gets the reply.
-    """
-    _fold_request_counters(record)
+    """Write the turn into the transcript and wrap the reply."""
+    record.drain_llm_counts()
     record.set_response_delivery([])
-    message_id = (
-        await conversation_service.record_turn(
-            db, conversation, user_message, summary, proposal_id=proposal_id
-        )
-        if persisting(record)
-        else None
+    message_id = await conversation_service.record_turn(
+        db, conversation, user_message, summary, proposal_id=proposal_id
     )
     try:
-        await _run_persistence_enqueue(
-            record,
-            lambda: record.finalize(
+        with record.stage("persist"):
+            await record.finalize(
                 profile_id=profile_id,
                 db=db,
                 persistence_payload={
@@ -161,8 +116,7 @@ async def _reply(
                     "recommendations": [],
                 },
                 outbox=outbox,
-            ),
-        )
+            )
     except PersistenceEnqueueError:
         # The reply was already computed; only its durable save failed, so the
         # listener still gets the answer. Never 503 for a save failure.
@@ -181,11 +135,12 @@ async def _chitchat_text(
     conversation_id: int,
     record: RequestRecord,
     language: str,
+    *,
+    verdicts: list[tuple[str, str, str]],
+    unmatched: int,
+    profile_summary: str,
 ) -> str:
-    """Responder in chitchat mode.
-
-    Same retry, backoff and fallback chain as the recommend modes.
-    """
+    """Responder in chitchat mode, on the recommend modes' retry and fallback chain."""
     recent = await memory.get_recent_messages(profile_id, conversation_id)
     # A turn that died after writing its question left the transcript ending on
     # that message; it belongs in the prompt only as the current one.
@@ -196,7 +151,9 @@ async def _chitchat_text(
         # everywhere else it is recorded, history reads excluded.
         with record.stage("responder"):
             return await responder.respond_chitchat(
-                message, [(m.role, m.content) for m in recent], record, language=language
+                message, [(m.role, m.content) for m in recent], record,
+                language=language, verdicts=verdicts, unmatched=unmatched,
+                profile_summary=profile_summary,
             )
     except ResponderFailure as exc:
         logger.warning("chitchat responder failed: %s", exc)
@@ -214,9 +171,8 @@ async def _save_failed_user_message(
     """Keep a failed turn's user message in the transcript without inventing a
     reply. Nothing to write once the turn already recorded itself."""
     if (
-        not persisting(record)
-        or _record_response_status(record) != "not_delivered"
-        or _record_persistence_state(record) != "not_started"
+        record.response_delivery["status"] != "not_delivered"
+        or record.persistence_state != "not_started"
     ):
         return
     try:
@@ -309,7 +265,7 @@ async def recommend(
             turn_progress.end(profile_id, payload.conversation_id)
             # Per-request LLM tallies live in request-scoped ContextVars; folded
             # here, where every exit passes once. Absolute counts cannot double.
-            _fold_request_counters(record)
+            record.drain_llm_counts()
             record.emit()
     except HTTPException:
         raise
@@ -347,32 +303,29 @@ async def progress(
 
 
 def _confirmed_avoid(
-    profile_id: int,
-    conversation_id: int,
-    message: str,
+    conflict: AvoidConflict | None,
     decision: PlanDecision,
+    message: str,
     record: RequestRecord,
-) -> tuple[PlanDecision, str | None]:
-    """The avoid term the listener just said yes to, with the turn made a recommend
-    carrying it: a bare "sim" gives the planner no cue to flag."""
-    term = take(profile_id, conversation_id)
-    if term is None or not confirms(message):
-        return decision, None
-    wanted = decision.flags.genres_wanted
-    if not any(genres_overlap(genre, term) for genre in wanted.values):
-        wanted = replace(wanted, values=[*wanted.values, term])
+) -> tuple[PlanDecision, frozenset[str], str]:
+    """The avoid terms the listener just said yes to and the request the turn answers:
+    a bare "sim" carries no intent of its own, so the asking request replays."""
+    if conflict is None or not decision.confirms_pending:
+        return decision, frozenset(), message
     decision = replace(
         decision, action="recommend", followup_question=None, feedback_summary=None,
-        flags=replace(decision.flags, genres_wanted=wanted),
+        flags=conflict.flags,
     )
     record.planner_action = "recommend"
+    record.planner_flags = flag_names(decision)
     record.conflict_override = "avoid_confirmed"
-    return decision, term
+    return decision, frozenset(conflict.terms), conflict.message
 
 
 async def _recommend(
     decision: PlanDecision,
     message: str,
+    request: str,
     limit: int | None,
     profile_id: int,
     db: AsyncSession,
@@ -380,19 +333,24 @@ async def _recommend(
     conversation: Conversation,
     preferred_catalog: str,
     language: str,
-    lifted_avoid: str | None,
+    lifted_avoid: frozenset[str],
 ) -> dict:
-    """Constraint builder, then the v2 pipeline, for a planned recommend."""
+    """Constraint builder, then the v2 pipeline, for a planned recommend. `message`
+    is what the listener typed; `request` is what the turn answers."""
     memory = MemoryService(db)
     with record.stage("constraint_builder"):
         constraints = await build_constraints(
             decision, profile_id, memory, record,
-            conversation_id=conversation.id,
             language=language, lifted_avoid=lifted_avoid,
         )
     # The builder's conflict override is authoritative: same ask_followup
     # envelope and persist path, and telemetry records the answered action.
     if isinstance(constraints, ConflictOverride):
+        if constraints.avoid_terms:
+            remember(
+                profile_id, conversation.id,
+                AvoidConflict(constraints.avoid_terms, decision.flags, request),
+            )
         record.planner_action = "ask_followup"
         record.conflict_override = constraints.reason
         return await _reply(
@@ -406,7 +364,7 @@ async def _recommend(
     return await recommendation_service.generate_recommendations(
         message, limit, profile_id, db, conversation,
         plan=decision, constraints=constraints, record=record,
-        preferred_catalog=preferred_catalog, language=language,
+        preferred_catalog=preferred_catalog, language=language, request=request,
     )
 
 
@@ -416,22 +374,21 @@ async def _apply_track_verdicts(
     profile_id: int,
     db: AsyncSession,
     record: RequestRecord,
-) -> RewriteOutcome | None:
+) -> tuple[list[tuple[RecentRecommendation, str]], RewriteOutcome | None]:
     """Write the turn's verdicts on already-recommended tracks, rewriting the
-    profile when they fill its window."""
+    profile when they fill its window; returns the written verdicts too."""
     matched = match_recent(decision.track_feedback, recent)
     if not matched:
-        return None
+        return [], None
     memory = MemoryService(db)
     for recommendation, sentiment in matched:
         await memory.record_feedback(profile_id, recommendation.id, sentiment)
     with record.stage("profile_rewrite"):
         outcome = await rewrite_if_due(db, profile_id, record)
-    if persisting(record):
-        # Committed before the reply is generated: the reply's own enqueue rolls
-        # back on failure, and the verdict must survive that.
-        await db.commit()
-    return outcome
+    # Committed before the reply is generated: the reply's own enqueue rolls
+    # back on failure, and the verdict must survive that.
+    await db.commit()
+    return matched, outcome
 
 
 async def _planned_reply(
@@ -446,6 +403,8 @@ async def _planned_reply(
     """The message-carrying route: plan, then the pipeline or a fixed reply."""
     preferred_catalog, language = profile.preferred_catalog, profile.language
     memory = MemoryService(db)
+    # Popped before planning: the planner judges the answer against the asked terms.
+    conflict = take(profile_id, conversation.id)
     with record.stage("planner"):
         # A session whose newest job hasn't durably succeeded has a pool too
         # stale to number verdicts against; a failing check counts the same way.
@@ -473,19 +432,22 @@ async def _planned_reply(
         decision = await planner.plan(
             profile_id, conversation.id, message, db, record,
             recent_recommendations=recent_labels(recent),
+            pending_terms=() if conflict is None else conflict.terms,
         )
-    decision, lifted_avoid = _confirmed_avoid(
-        profile_id, conversation.id, message, decision, record
-    )
+    if conflict is not None and decision.fallback_reason is not None:
+        # No planner judged this message, so the question still stands for a retry.
+        remember(profile_id, conversation.id, conflict)
+    decision, lifted_avoid, request = _confirmed_avoid(conflict, decision, message, record)
     # A verdict rides along whatever the turn asked for, so it lands before the
     # action branch and its result travels on every reply.
-    rewrite_fields = rewrite_response_fields(
-        await _apply_track_verdicts(decision, recent, profile_id, db, record)
+    matched, outcome = await _apply_track_verdicts(
+        decision, recent, profile_id, db, record
     )
+    rewrite_fields = rewrite_response_fields(outcome)
 
     if decision.action == "recommend":
         reply = await _recommend(
-            decision, message, limit, profile_id, db, record, conversation,
+            decision, message, request, limit, profile_id, db, record, conversation,
             preferred_catalog, language, lifted_avoid,
         )
         return reply | rewrite_fields
@@ -535,7 +497,7 @@ async def _planned_reply(
             db,
             conversation,
             profile_id,
-            text("profile_proposal", language).format(summary=proposal.summary),
+            text("profile_proposal", language),
             record,
             user_message=message,
             proposal_id=proposal.id,
@@ -557,7 +519,11 @@ async def _planned_reply(
         )
         return reply | rewrite_fields
     chitchat = await _chitchat_text(
-        message, memory, profile_id, conversation.id, record, language
+        message, memory, profile_id, conversation.id, record, language,
+        verdicts=[(r.artist, r.title, sentiment) for r, sentiment in matched],
+        unmatched=len(decision.track_feedback) - len(matched),
+        # The English canonical summary, as the planner reads it.
+        profile_summary=profile.display_text or "",
     )
     reply = await _reply(
         db,

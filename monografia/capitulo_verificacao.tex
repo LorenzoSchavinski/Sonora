@@ -1,0 +1,381 @@
+\chapter{Verificação}\label{cap:verificacao}
+
+Este capítulo verifica se o Sonora cumpre os objetivos descritos anteriormente: interpretar os pedidos, verificar as faixas em catálogos com a procedência dos metadados, oferecer um aplicativo Android e iOS e avaliá-lo com usuários. Os objetivos específicos 1, 2, 3 e 4 e a intenção de mitigar o viés de popularidade viram cinco questões, de Q1 a Q5.
+
+O objetivo 3, construir o aplicativo, não tem uma questão própria, porque é um objetivo de construção. O aplicativo descrito no capítulo anterior e os seus testes automatizados o comprovam. A Q4 avalia esse aplicativo com usuários e, por isso, responde aos objetivos 3 e 4.
+
+As questões usam as duas formas de avaliação vistas anteriormente: a \textit{offline}, com uma referência conhecida, e a avaliação com usuários.
+
+Em três questões, a resposta certa é conhecida de antemão. Essa resposta certa se chama verdade de referência (\textit{ground truth}). Na Q1, a verdade de referência são os rótulos com a ação e as marcações esperadas, escritos antes de o Planejador rodar. Na Q2, é a existência da faixa em catálogos reais. Na Q3, são as fontes externas que confirmam ou não cada afirmação do perfil.
+
+As outras duas questões não têm uma resposta certa conhecida. A Q4 depende da opinião dos usuários. A Q5 compara o Sonora com uma LLM usada sozinha, e nenhum dos dois lados serve de gabarito. Por isso, as conclusões dessas duas questões são mais fracas, como mostram as limitações ao fim do capítulo.
+
+\section{Método}\label{sec:verif-metodo}
+
+O método define o que cada questão verifica e as condições comuns às medições. O modo de medir cada questão aparece adiante, junto ao seu resultado.
+
+\subsection{Questões e hipóteses}\label{sec:verif-questoes}
+
+A Tabela~\ref{tab:verif-questoes} liga cada questão a um objetivo e apresenta a hipótese a verificar. Ela também indica a evidência usada e a referência com que essa evidência é comparada. As questões Q1 e Q2 têm metas numéricas, apresentadas adiante com o método de cada uma. Na discussão, ao fim do capítulo, cada hipótese recebe uma conclusão: confirmada, parcialmente confirmada, não confirmada ou pendente.
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Questões de verificação, com a hipótese, a evidência e o tipo de referência de cada uma.}
+\label{tab:verif-questoes}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.6cm}>{\raggedright\arraybackslash}p{0.9cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{3.1cm}@{}}
+\toprule
+\textbf{Q} & \textbf{Obj.} & \textbf{Hipótese} & \textbf{Evidência} & \textbf{Referência} \\
+\midrule
+Q1 & 1 & Nos pedidos rotulados, a saída do Planejador passa nas verificações de ação e marcações na maior parte das chamadas. & medição do Planejador & rótulos esperados \\
+\midrule
+Q2 & 2 & Toda faixa entregue foi resolvida em catálogo pelas regras de comparação do sistema, e a maior parte das propostas da LLM se resolve sem violar as regras estruturais. & medição do Proponente & resolução em catálogos reais; regras estruturais \\
+\midrule
+Q3 & 2 & O enriquecimento registra a procedência e expõe as lacunas. Além do objetivo, examina-se se os metadados reduzem afirmações erradas no perfil. & código do enriquecimento; experimento do perfil & fontes externas, por amostragem \\
+\midrule
+Q4 & 3 e 4 & Os usuários avaliam de forma favorável a usabilidade e as justificativas e se declaram dispostos a usar o sistema. & formulário; teste de usabilidade com SUS & respostas dos usuários \\
+\midrule
+Q5 & geral & O Sonora entrega faixas de artistas menos populares que uma LLM usada sozinha, nos mesmos pedidos, o que indicaria mitigação do viés de popularidade. & medição offline de popularidade & LLM usada sozinha, nos mesmos pedidos \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026), com base nos objetivos do trabalho.}
+\end{table}
+
+\subsection{Condições das medições}\label{sec:verif-condicoes}
+
+As medições de bancada rodam sem usuários, com as LLMs configuradas no Sonora, descritas no capítulo de implementação. As medições do Planejador, do Proponente e de popularidade usam um único perfil de teste real, centrado em música japonesa e metal. A avaliação com usuários reúne um formulário e um teste com o aplicativo.
+
+Além das medições, testes automatizados conferem regras com resultado conhecido, como rotas, catálogos e persistência. Substitutos simulados ocupam o lugar das LLMs e dos catálogos, de modo que os testes não medem a qualidade das recomendações. Os 684 testes do \textit{backend} e os 87 testes do aplicativo passam na versão mais recente do código do Sonora.
+
+\section{Medições e Resultados}\label{sec:verif-resultados}
+
+Cada subseção trata de uma questão, na ordem da tabela de hipóteses. Primeiro, diz o que se mede e por quê; depois, como se mediu; por fim, apresenta o resultado.
+
+\subsection{Interpretação da intenção (Q1)}\label{sec:verif-res-intencao}
+
+A medição verifica se o Planejador entende o pedido. Ela importa porque a ação e as marcações que ele escolhe orientam todas as etapas seguintes.
+
+Em 36 pedidos, a ação e as marcações esperadas, como gênero pedido, artista a excluir e país, foram escritas antes da execução. Cada pedido rodou três vezes, num total de 108 chamadas. Uma chamada é correta quando a ação e todas as marcações conferidas coincidem com o esperado, e uma saída ilegível conta como erro. A meta era de 80\% de chamadas corretas.
+
+Das 108 chamadas do Planejador, 89 (82,4\%) acertaram a ação e todas as marcações conferidas, acima da meta. A Tabela~\ref{tab:verif-acoes} mostra o acerto da ação, separado pela ação esperada.
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Acerto do Planejador por ação esperada, nas três execuções.}
+\label{tab:verif-acoes}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}p{4.6cm}@{}}
+\toprule
+\textbf{Ação esperada} & \textbf{Ação correta} & \textbf{Saída nos erros} \\
+\midrule
+Recomendar (\texttt{recommend}) & 86 de 87 & saída ilegível (1) \\
+\midrule
+Conversar (\texttt{chitchat}) & 6 de 6 & -- \\
+\midrule
+Atualizar o perfil (\texttt{update\_profile}) & 9 de 9 & -- \\
+\midrule
+Perguntar de volta (\texttt{ask\_followup}) & 0 de 3 & recomendar (3) \\
+\midrule
+\textbf{Ação e todas as marcações corretas} & \textbf{89 de 108 (82,4\%)} & \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026), com base na medição do Planejador (\path{backend/scripts/measurement/planner_accuracy/results/q1/report.md}, repositório do Sonora). Um dos 36 pedidos não tinha ação conferida, e por isso as ações somam 105 chamadas.}
+\end{table}
+
+A ação só falhou na pergunta de volta, que tinha um único pedido: músicas que o usuário sabe de cor, mas nunca ouviu. Nas três execuções, o Planejador recomendou em vez de perguntar. Os demais erros vieram das marcações e se concentraram em poucos pedidos, quase sempre repetidos nas três execuções. A Tabela~\ref{tab:verif-marcacoes} mostra essas marcações. Para cada marcação, a tabela mostra duas contagens: quantas vezes ela ligou quando deveria ligar e quantas vezes ficou desligada quando deveria ficar desligada.
+
+\clearpage
+\begin{table}[!t]
+\centering
+\small
+\caption{Marcações do Planejador com três erros ou mais, nas chamadas com saída legível.}
+\label{tab:verif-marcacoes}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{3.6cm}>{\raggedleft\arraybackslash}p{3.6cm}@{}}
+\toprule
+\textbf{Marcação} & \textbf{Esperada ativa: correta} & \textbf{Esperada inativa: ficou desligada} \\
+\midrule
+País (\texttt{countries}) & 6 de 6 & 89 de 98 \\
+\midrule
+Artista de referência (\texttt{similar\_to\_artists}) & 6 de 6 & 92 de 98 \\
+\midrule
+Mais do artista (\texttt{more\_by\_artist}) & 9 de 12 & 92 de 92 \\
+\midrule
+Artista a excluir (\texttt{exclude\_artists}) & 8 de 11 & 93 de 93 \\
+\midrule
+Gênero pedido (\texttt{genres\_wanted}) & 23 de 26 & 78 de 78 \\
+\midrule
+Gênero a excluir (\texttt{exclude\_genres}) & 6 de 6 & 95 de 98 \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026), com base na medição do Planejador (\path{backend/scripts/measurement/planner_accuracy/results/q1/report.md}, repositório do Sonora). As demais marcações erraram no máximo uma vez.}
+\end{table}
+
+O erro mais frequente foi marcar o Japão em nove chamadas cujo pedido não citava país. O Planejador copiou o país do perfil de teste, centrado em música japonesa.
+
+\subsection{Verificação em catálogo (Q2)}\label{sec:verif-res-catalogo}
+
+A medição verifica se as faixas sugeridas pela LLM existem em catálogos reais, pois é essa verificação que impede a entrega de faixas inventadas. Como o \textit{pipeline} já descarta as propostas não resolvidas, a questão mensurável é quantas propostas as regras de comparação resolvem em catálogos reais.
+
+Vinte pedidos fixos passaram três vezes pelo fluxo completo, e cada execução entrega cinco faixas. Três das 60 execuções foram descartadas porque o Last.fm falhou, e restaram 57. Conta-se quantas propostas o verificador descrito no capítulo anterior resolve em catálogo sem violar as regras estruturais: nenhum item malformado, bloqueado, repetido ou igual à referência do pedido. As metas eram toda faixa entregue resolvida e ao menos 70\% das propostas resolvidas. Uma amostra de 100 faixas entregues foi conferida manualmente, para ver se a gravação encontrada é a proposta, com meta de 80\% de acertos.
+
+A Tabela~\ref{tab:verif-catalogo} mostra que as três verificações atingiram a meta: todas as 285 faixas entregues foram resolvidas em catálogo, 78,3\% das propostas passaram sem violar as regras estruturais e 86 das 100 faixas conferidas eram a gravação proposta.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Resultado da medição do Proponente nas 57 execuções válidas.}
+\label{tab:verif-catalogo}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{3.6cm}>{\raggedleft\arraybackslash}p{1.8cm}@{}}
+\toprule
+\textbf{Verificação} & \textbf{Resultado} & \textbf{Meta} \\
+\midrule
+Faixas entregues resolvidas em catálogo & 285 de 285 (100\%) & 100\% \\
+\midrule
+Propostas resolvidas sem violar as regras estruturais & 1.274 de 1.628 (78,3\%) & 70\% \\
+\midrule
+Faixas conferidas manualmente com a gravação proposta & 86 de 100 (86\%) & 80\% \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026), com base na medição do Proponente (\path{backend/scripts/measurement/catalog_resolution/results/q2/}, arquivos \path{report.md} e \path{hand_check.md}, repositório do Sonora).}
+\end{table}
+
+Nenhuma proposta veio malformada ou bloqueada. Das não resolvidas, só uma se perdeu por erro de busca, e as outras não acharam correspondência estrita em nenhum catálogo.
+
+Na conferência manual, os 14 erros foram todos a música certa em outra versão, como ao vivo, \textit{remix} ou acústica, e nenhum trocou a música ou o artista. A maior parte veio do Deezer, porque o Spotify recusou parte das buscas por excesso de pedidos durante a medição. Nas execuções sem essa recusa, os acertos foram 36 de 38.
+
+\subsection{Enriquecimento e perfil (Q3)}\label{sec:verif-res-perfil}
+
+A questão tem duas partes. A primeira verifica se o enriquecimento registra a procedência dos metadados e expõe as lacunas, como pede o objetivo 2. A segunda verifica se os metadados reduzem afirmações erradas no perfil gerado a partir de uma \textit{playlist}, já que o perfil orienta toda recomendação.
+
+A primeira parte é conferida no código do enriquecimento. Ele grava a fonte de sete campos (gêneros e etiquetas da faixa e do artista, país, ano e instrumentos) no registro de cada turno, descrito na implementação. Esse registro serve para auditar a entrega, como atribuir um erro de gênero à fonte; e um campo sem fonte fica vazio, como visto anteriormente, o que expõe as lacunas.
+
+Na primeira \textit{playlist} do experimento descrito a seguir, 69\% das faixas receberam gênero, 57\% etiqueta e 62\% país. Entre os artistas pouco conhecidos, a cobertura de gênero caiu para 32\%, mas a de etiqueta subiu para 88\%.
+
+Para a segunda parte, um experimento compara três variantes do perfil. A normal usa o \textit{prompt} de produção, com as faixas enriquecidas. A sem metadados recebe só título, artista e álbum, e duas frases do \textit{prompt} pedem que gêneros e instrumentos venham do conhecimento do próprio modelo. A ingênua também não recebe metadados e usa um \textit{prompt} simples, sem as regras de evidência e contra invenção.
+
+O experimento usou três \textit{playlists}: a primeira, de rock e metal japonês, com 99 faixas; a segunda, de \textit{shoegaze} japonês, com 50 faixas; e a terceira, de metal \textit{underground}, com 60 faixas. A primeira também foi dividida pelo número de fãs do artista no Deezer em populares, intermediários e pouco conhecidos. Cada combinação rodou três vezes.
+
+Uma LLM separou cada perfil em afirmações simples, como o gênero ou o país de um artista. O país foi conferido no MusicBrainz quando ele o registrava. As demais passaram por um pré-julgamento de LLMs com busca na web. Depois, uma revisão manual as conferiu sem saber de qual variante vinham, com apoio de consultas automáticas às bases de metadados. Cada afirmação foi classificada como correta, parcialmente correta, errada ou não verificável, e as não verificáveis ficaram fora das taxas.
+
+A Tabela~\ref{tab:verif-afirmacoes} mostra a parcela de afirmações erradas de cada variante nas três \textit{playlists}. A variante ingênua errou mais que a normal em todas. A normal errou menos que a sem metadados em duas delas, mas não na de \textit{shoegaze}. Em todos os casos, os erros foram poucos, de 1 a 29 por variante.
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Parcela de afirmações erradas entre as verificáveis, por variante do perfil e \textit{playlist}.}
+\label{tab:verif-afirmacoes}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{3.2cm}>{\raggedleft\arraybackslash}p{3.2cm}>{\raggedleft\arraybackslash}p{3.2cm}@{}}
+\toprule
+\textbf{Variante} & \textbf{Rock e metal japonês} & \textbf{\textit{Shoegaze} japonês} & \textbf{Metal \textit{underground}} \\
+\midrule
+Normal & 14 de 496 (2,8\%) & 3 de 88 (3,4\%) & 1 de 85 (1,2\%) \\
+\midrule
+Sem metadados & 22 de 411 (5,4\%) & 1 de 78 (1,3\%) & 5 de 75 (6,7\%) \\
+\midrule
+Ingênua & 29 de 443 (6,5\%) & 20 de 159 (12,6\%) & 6 de 70 (8,6\%) \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026), com base no experimento do perfil de outubro de 2026 (\path{backend/scripts/measurement/profile_ablation/results/}, pastas \path{q3}, \path{q3b} e \path{q3c}, repositório do Sonora).}
+\end{table}
+
+Na primeira \textit{playlist}, a Tabela~\ref{tab:verif-recortes} separa os erros pela popularidade dos artistas. A maior diferença aparece nos intermediários. Sem metadados, o modelo confundiu os gêneros de bandas de metal de popularidade média, chamando algumas de \textit{post-hardcore}. Nesses artistas, a memória do modelo é mais fraca, e os metadados a corrigem.
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Parcela de afirmações erradas entre as verificáveis na primeira \textit{playlist}, por variante do perfil e parte da \textit{playlist}.}
+\label{tab:verif-recortes}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{2.3cm}>{\raggedleft\arraybackslash}p{2.0cm}>{\raggedleft\arraybackslash}p{2.4cm}>{\raggedleft\arraybackslash}p{2.4cm}@{}}
+\toprule
+\textbf{Variante} & \textbf{\textit{Playlist} inteira} & \textbf{Populares} & \textbf{Intermediários} & \textbf{Pouco conhecidos} \\
+\midrule
+Normal & 4\% & 1\% & 5\% & 0\% \\
+\midrule
+Sem metadados & 6\% & 1\% & 11\% & 4\% \\
+\midrule
+Ingênua & 6\% & 4\% & 10\% & 5\% \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026), com base no experimento do perfil de outubro de 2026 (\path{backend/scripts/measurement/profile_ablation/results/q3/report.md}, repositório do Sonora). As taxas contam as ocorrências de afirmações erradas nas três execuções; as não verificáveis ficam fora.}
+\end{table}
+
+Os erros da variante normal vieram muitas vezes de uma etiqueta errada das fontes, copiada para o perfil. As etiquetas são atribuídas por pessoas, os próprios ouvintes, e algumas estavam erradas. Nesses casos, a variante seguiu a etiqueta errada, o que explica cinco das suas 14 ocorrências de erro. Nos pouco conhecidos, ela não errou nenhuma das 64 afirmações verificáveis, mas deixou 12 sem verificação possível, a maioria palpites vindos de etiquetas.
+
+As outras duas \textit{playlists} mostram os dois lados dos metadados. Na de \textit{shoegaze}, os três erros da variante normal foram a mesma afirmação, \textit{post-hardcore} para a \textit{playlist} inteira, levada do gênero de um único artista. Na de metal, a variante sem metadados, sem o país de cada banda, situou numa cena europeia bandas da Austrália, do Brasil e da Colômbia.
+
+As regras do \textit{prompt} de produção também pesam fora da taxa de erro. Na \textit{playlist} inteira, a variante ingênua citou, na mediana das execuções, só 53\% dos artistas com duas ou mais faixas, contra todos nas outras duas variantes.
+
+\subsection{Avaliação com usuários (Q4)}\label{sec:verif-res-usuarios}
+
+A questão verifica se as pessoas acham o sistema útil e fácil de usar, algo que as medições de bancada não alcançam.
+
+Um formulário, respondido antes de qualquer uso, mede a expectativa sobre a ideia do sistema, depois de uma descrição igual para todos. Oito afirmações em escala Likert de cinco pontos cobrem controle, valor das explicações, transparência e intenção de uso. O formulário também pergunta sobre hábitos de escuta e disposição a pagar e tem duas perguntas abertas. Pelo plano registrado antes da coleta, cada afirmação é descrita pela mediana e pela moda das respostas. A meta era de cerca de 50 respostas, por conveniência.
+
+\textbf{Formulário avaliativo.} De 8 de setembro a 28 de outubro de 2026, o formulário recebeu 40 respostas, abaixo da meta. Dos respondentes, 29 usam \textit{streaming} todos os dias. Sobre as recomendações dos aplicativos atuais, 16 disseram que costumam combinar com o gosto e 11, que raramente combinam. Seis das oito respostas livres a essa pergunta reclamaram de repetição.
+
+A Tabela~\ref{tab:verif-formulario} resume cada afirmação, agrupada pelo aspecto que mede, como controle ou transparência, na escala de 1 (discordo totalmente) a 5 (concordo totalmente). A concordância é a parcela de respondentes que marcou 4 ou 5, isto é, concordo ou concordo totalmente.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Respostas às afirmações do formulário avaliativo, por aspecto, com 40 respostas.}
+\label{tab:verif-formulario}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{1.1cm}>{\raggedleft\arraybackslash}p{1.6cm}>{\raggedleft\arraybackslash}p{1.1cm}>{\raggedleft\arraybackslash}p{2.6cm}@{}}
+\toprule
+\textbf{Aspecto} & \textbf{Afirmação} & \textbf{Média} & \textbf{Mediana} & \textbf{Moda} & \textbf{Concordância} \\
+\midrule
+\textbf{Controle} & Descrever com as próprias palavras o que quer ouvir & 3,9 & 4 & 5 & 68\% \\
+\cmidrule[0.25pt](l){2-6}
+ & Descrever o que não quer ouvir & 4,5 & 5 & 5 & 88\% \\
+\cmidrule[0.25pt](l){2-6}
+ & Editar o perfil musical & 4,3 & 5 & 5 & 80\% \\
+\midrule
+\textbf{Valor das explicações} & Saber por que a música foi recomendada ajuda a decidir & 4,1 & 4,5 & 5 & 80\% \\
+\cmidrule[0.25pt](l){2-6}
+ & A explicação ajuda a dar \textit{feedback} mais claro & 4,1 & 4,5 & 5 & 70\% \\
+\midrule
+\textbf{Transparência} & Entender quais preferências influenciaram & 4,0 & 4 & 5 & 70\% \\
+\cmidrule[0.25pt](l){2-6}
+ & Ver o perfil musical em texto & 4,3 & 5 & 5 & 78\% \\
+\midrule
+\textbf{Intenção de uso} & Experimentar o aplicativo para descobrir músicas & 4,3 & 5 & 5 & 78\% \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026), com base nas respostas recebidas até 28/10/2026.}
+\end{table}
+
+A concordância foi maior para descrever o que não se quer ouvir, com 88\%, seguida de editar o perfil e saber por que a música foi recomendada, com 80\% cada. Foi menor para descrever com as próprias palavras o que se quer ouvir, com 68\%. Logo acima, com 70\% cada, ficaram usar a explicação ao dar \textit{feedback} e entender quais preferências influenciaram.
+
+Na disposição a pagar, 24 dos 40 respondentes escolheram alguma faixa de preço, nenhuma acima de R\$~20, e 9 não pagariam.
+
+Nas perguntas abertas, o fator de decisão mais citado foi a qualidade e a facilidade de uso, com sete menções, seguido da descoberta de músicas pouco conhecidas, com seis. Seguiram-se a integração com o \textit{player} e o catálogo, com cinco, o preço, com três, e a privacidade, com uma. As sugestões mais frequentes, com quatro menções cada, foram gerar \textit{playlists} que possam ser salvas e funções de \textit{player}, como fila e escuta \textit{offline}. As funções de reprodução ficam fora do escopo do Sonora, que recomenda e toca apenas prévias.
+
+\textbf{Teste de usabilidade.} Cinco participantes usaram o aplicativo livremente por alguns dias, sem roteiro de tarefas. Eram pessoas próximas que ouvem muita música, escolhidas por conveniência, e deram consentimento verbal. No Android, o aplicativo foi instalado por um arquivo enviado diretamente; no iOS, pelo TestFlight, a distribuição de testes da Apple. Nos dois casos, ele usou o \textit{backend} hospedado na nuvem.
+
+De 16 a 26 de outubro de 2026, os participantes responderam a um formulário \textit{online}. Ele traz a versão em português dos dez itens do SUS~\cite{BROOKE96}, seis afirmações extras em escala Likert de cinco pontos e duas perguntas abertas. Nenhuma nota mínima foi fixada antes da coleta. Por isso, a nota do grupo é comparada com a média de referência de 68, muito usada na literatura~\cite{SAURO11}.
+
+As notas SUS dos participantes foram 90,0, 97,5, 85,0, 87,5 e 95,0. A média do grupo foi 91,0, e a mediana, 90,0. Mesmo a menor nota, 85,0, ficou bem acima da referência de 68.
+
+A Tabela~\ref{tab:verif-sus-extras} mostra a média das afirmações extras, na mesma escala de 1 a 5 do formulário avaliativo. As explicações mostraram por que cada música foi recomendada, mas ajudaram pouco a decidir se valia ouvi-la. O perfil descreveu bem o gosto, e a disposição de continuar usando o Sonora ficou em 4,4.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Média das afirmações extras do teste de usabilidade, com cinco respostas.}
+\label{tab:verif-sus-extras}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{1.6cm}@{}}
+\toprule
+\textbf{Afirmação} & \textbf{Média} \\
+\midrule
+As explicações ajudaram a decidir se eu queria ouvir & 3,0 \\
+\midrule
+Pelas explicações, entendi por que as músicas foram recomendadas & 4,8 \\
+\midrule
+As músicas recomendadas combinaram com o que eu pedi & 4,4 \\
+\midrule
+O perfil descreveu bem o meu gosto musical & 4,8 \\
+\midrule
+Consegui mudar o meu perfil do jeito que eu queria & 4,4 \\
+\midrule
+Eu continuaria usando o Sonora para descobrir músicas novas & 4,4 \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026), com base nas respostas recebidas de 16/10/2026 a 26/10/2026.}
+\end{table}
+
+Nas perguntas abertas, os participantes destacaram a atualização do perfil pela conversa e a possibilidade de ver o perfil gerado. Citaram ainda os botões de curtir e rejeitar na biblioteca. Segundo eles, o histórico de conversas e a biblioteca permitiram recuperar as músicas curtidas. A única queixa foi ter de abrir cada música separadamente, com a sugestão de reunir as recomendadas numa \textit{playlist}.
+
+\subsection{Popularidade das faixas entregues (Q5)}\label{sec:verif-res-popularidade}
+
+A medição verifica se o Sonora entrega artistas menos populares que uma LLM usada sozinha. Ela testa a intenção de projeto de mitigar o viés de popularidade.
+
+Os 20 pedidos do Proponente foram respondidos de três formas. A primeira é o próprio Sonora, nas 57 execuções. A segunda é a API do \texttt{gemini-3.8-flash} usada sozinha, sem verificação, uma vez por execução do Sonora, com o mesmo pedido, o mesmo perfil e o mesmo número de faixas. A terceira é o mesmo modelo no Google Antigravity, um ambiente de agentes que pode consultar a web, uma vez por pedido.
+
+A popularidade de cada faixa vem do número de ouvintes do seu artista no Last.fm. Esse número vira um percentil, a posição de 0 a 100 do artista numa amostra fixa de mil artistas do MusicBrainz, de vários gêneros. Cada lado é resumido pela mediana dos percentis e pela parcela de faixas entre as 10\% mais populares da amostra. Quanto menores esses valores, menos populares os artistas entregues.
+
+A Tabela~\ref{tab:verif-popularidade} resume a medição. Nas três execuções somadas, a mediana do Sonora ficou abaixo da mediana da API, mas o Sonora teve mais faixas entre as 10\% mais populares. As medianas de cada execução se sobrepõem: de 41,2 a 46,0 no Sonora e de 41,2 a 46,6 na API. Na primeira execução, o Antigravity ficou no mesmo nível dos outros dois lados. Das suas 100 faixas, porém, 10 foram inventadas.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Popularidade dos artistas entregues pelo Sonora, pela API do \texttt{gemini-3.8-flash} usada sozinha e pelo Antigravity.}
+\label{tab:verif-popularidade}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{1.8cm}>{\raggedleft\arraybackslash}p{2.2cm}>{\raggedleft\arraybackslash}p{2.2cm}@{}}
+\toprule
+\textbf{Medida} & \textbf{Sonora} & \textbf{API sozinha} & \textbf{Antigravity} \\
+\midrule
+Mediana do percentil, três execuções & 41,2 & 44,4 & -- \\
+\midrule
+Faixas entre as 10\% mais populares, três execuções & 4,6\% & 2,5\% & -- \\
+\midrule
+Mediana do percentil, primeira execução & 41,2 & 42,0 & 41,2 \\
+\midrule
+Faixas entre as 10\% mais populares, primeira execução & 4,0\% & 3,0\% & 2,0\% \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026), com base na medição de popularidade (\path{backend/scripts/measurement/popularity_baseline/results/q5/}, arquivos \path{report.md} e \path{web_report.md}, repositório do Sonora). O Antigravity foi consultado uma única vez. Quanto menor o valor, menos populares os artistas.}
+\end{table}
+
+A diferença entre os pedidos foi bem maior que a diferença entre os lados. Na primeira execução, a diferença entre o Antigravity e o Sonora variou conforme o pedido: de 33 pontos de percentil a menos até 23 pontos a mais. Os três lados ficaram abaixo da mediana da referência, porque o próprio perfil de teste aponta para artistas de nicho, japoneses e de metal. Com essa amostra, nenhuma ordenação entre os lados se sustenta.
+
+\section{Discussão}\label{sec:verif-discussao}
+
+A Tabela~\ref{tab:verif-vereditos} resume a conclusão de cada hipótese. Depois dela, interpreta-se o que os resultados significam para os objetivos do sistema.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\caption{Conclusão de cada hipótese de verificação.}
+\label{tab:verif-vereditos}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.5cm}>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Q} & \textbf{Hipótese} & \textbf{Conclusão} & \textbf{Motivo} \\
+\midrule
+Q1 & o Planejador acerta a ação e as marcações & Confirmada, com ressalva & 89 de 108 chamadas (82,4\%) corretas, acima da meta de 80\%; a pergunta de volta falhou nas três execuções, e o país do perfil passou para pedidos sem país \\
+\midrule
+Q2 & as faixas entregues existem em catálogos reais & Confirmada & as 285 faixas entregues resolvidas em catálogo; 78,3\% das propostas resolvidas, acima da meta de 70\%; 86 de 100 correspondências corretas, acima da meta de 80\%, com erros só de versão \\
+\midrule
+Q3 & a procedência é registrada, e os metadados reduzem erros no perfil & Parcialmente confirmada & procedência de sete campos registrada e lacunas expostas; na primeira \textit{playlist}, 2,8\% de afirmações erradas com metadados, contra 5,4\% e 6,5\% sem eles; menos erros que a variante ingênua nas três \textit{playlists}, mas não que a sem metadados na de \textit{shoegaze} \\
+\midrule
+Q4 & os usuários avaliam bem o sistema e se dispõem a usá-lo & Confirmada & formulário favorável, com moda 5 em todos os itens, sobre a ideia, antes do uso; nota SUS média de 91,0 no teste de uso, com 5 participantes \\
+\midrule
+Q5 & o Sonora entrega artistas menos populares que a LLM sozinha & Não confirmada & nas três execuções, mediana do percentil de 41,2 no Sonora e 44,4 na API do Gemini usada sozinha, mas 4,6\% das faixas do Sonora entre as 10\% mais populares, contra 2,5\%; na primeira execução, 41,2 no Sonora, 42,0 na API e 41,2 no Antigravity; sem diferença clara entre os lados \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026), com base nos resultados deste capítulo.}
+\end{table}
+
+Na questão Q1, o Planejador lê bem os pedidos claros, e os erros aparecem quando o pedido entra em conflito com o perfil ou consigo mesmo. Nesses casos, o gosto registrado pesa mais que a mensagem: o país do perfil entra no pedido, e um gênero evitado vira exclusão. Isso contraria a regra de que o perfil nunca gera uma marcação sozinho. Além disso, o Planejador prefere recomendar a perguntar. Assim, o objetivo 1 é atendido nos pedidos comuns, e a separação entre pedido e perfil é o ponto a reforçar.
+
+Na questão Q2, a garantia central do design se manteve: nenhuma faixa chega ao usuário sem ter sido encontrada num catálogo. Se parte das propostas descartadas for inventada, essa forma de alucinação~\cite{EPUREMUSIC25} é barrada antes da entrega, e o Antigravity mostra que o risco existe quando a LLM responde sozinha. O custo é maior na música de nicho: como ela é pouco documentada, menos faixas propostas são encontradas, e é justamente esse repertório que o sistema quer alcançar.
+
+Na questão Q3, a maior parte do ganho veio das regras do \textit{prompt} de produção, e não dos metadados. Os metadados ajudam onde a memória do modelo é fraca, como nas bandas de popularidade média, mas também levam os erros das fontes para o perfil. Como as etiquetas são atribuídas por ouvintes, algumas estão erradas. Por isso, a qualidade do perfil depende da qualidade das etiquetas.
+
+Na questão Q4, o formulário e o teste se completam. O formulário julgou uma descrição, sem uso do Sonora, e teve a menor concordância no pedido em texto livre. No teste, com o aplicativo, os participantes avaliaram que as músicas combinaram com o pedido (média 4,4), e a nota SUS média de 91,0 ficou bem acima da referência de 68. As explicações, porém, ficaram aquém da expectativa. No formulário, a afirmação de que saber por que a música foi recomendada ajuda a decidir teve média 4,1. No teste, com outro grupo e o aplicativo em uso, a afirmação de que as explicações ajudaram a decidir teve média 3,0. Assim, a hipótese se confirma, com a ressalva de apenas cinco participantes.
+
+Na questão Q5, a verificação em catálogo não mudou a popularidade das faixas. Como visto anteriormente, o \textit{pipeline} escolhe entre o que o Proponente sugere e não tem termo de popularidade na ordenação, então herda a popularidade da LLM. Garantir que a faixa existe não basta para diversificar. Mitigar o viés exigiria um mecanismo explícito, e essa mitigação segue como intenção de projeto sem efeito medido.
+
+\section{Limitações dos Experimentos}\label{sec:verif-limitacoes}
+
+Os experimentos deste capítulo têm limites que restringem o alcance das conclusões do capítulo seguinte. Eles se resumem em quatro pontos.
+
+\textbf{Tamanho da amostra.} As medições do Planejador, do Proponente e de popularidade usaram um único perfil de teste real, centrado em música japonesa e metal. Os resultados mostram como o sistema se comporta com esse perfil e não se estendem a outros gostos, outros idiomas ou usuários sem perfil. Os casos também foram poucos: 36 pedidos no Planejador, 20 no Proponente e na popularidade e três \textit{playlists} no experimento do perfil. Cada caso rodou três vezes, e o Antigravity, uma.
+
+\textbf{Modelos medidos.} Os resultados valem só para as LLMs usadas nas medições: o \texttt{gemini-2.5-flash-lite} no Planejador e o \texttt{gemini-3.8-flash} no Proponente, na geração do perfil e na comparação com a LLM usada sozinha. Outro modelo, ou uma nova versão do mesmo, pode dar outro resultado. Além disso, uma LLM não responde sempre igual, e a mesma combinação pode mudar numa nova execução.
+
+\textbf{Julgamentos manuais.} No experimento do perfil, LLMs fizeram um pré-julgamento das afirmações, com busca na web para as afirmações duvidosas, e uma revisão manual veio em seguida. A divisão em afirmações varia de um perfil para outro, e a fronteira entre um gênero parcialmente correto e um errado depende de julgamento. A conferência das 100 faixas do Proponente também foi manual.
+
+\clearpage
+\textbf{Avaliação com usuários.} A nota SUS se apoia em apenas cinco respostas. Os participantes são pessoas próximas que ouvem muita música, o que tende a favorecer a avaliação. O uso foi livre, sem tarefas, e nenhuma nota mínima foi fixada antes da coleta. Já o formulário teve 40 respostas, abaixo da meta, e avaliou uma descrição, não o aplicativo.
+
+Com esses limites, os resultados descrevem o Sonora na configuração medida e com o grupo avaliado, sem provar que o mesmo comportamento se repete em qualquer uso.

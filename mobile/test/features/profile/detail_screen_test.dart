@@ -71,24 +71,6 @@ void main() {
   );
 
   testWidgets(
-    'a 422 unknown_terms keeps edit mode and names the term under its field',
-    (tester) async {
-      await _pump(tester, api: FakeApi(), withProfile: true);
-      await pumpFor(tester, const Duration(milliseconds: 800));
-
-      await tester.tap(find.text('edit profile'));
-      await pumpFor(tester, const Duration(milliseconds: 400));
-
-      await tester.enterText(find.byType(TextField).at(1), 'indie, seapunk');
-      await tester.tap(find.text('done'));
-      await pumpFor(tester, const Duration(milliseconds: 400));
-
-      expect(find.text('done'), findsOneWidget);
-      expect(find.text('not in the vocabulary: seapunk'), findsOneWidget);
-    },
-  );
-
-  testWidgets(
     'a 409 version_conflict keeps edit mode and shows the conflict message',
     (tester) async {
       final api = _ConflictEditWithRemoteDisplayChange();

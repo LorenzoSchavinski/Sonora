@@ -16,7 +16,9 @@ class ReviewPanel extends StatelessWidget {
 
   final String statement;
   final List<String> body;
-  final VoidCallback onEdit;
+
+  /// Null disables the edit button.
+  final VoidCallback? onEdit;
 
   @override
   Widget build(BuildContext context) {
@@ -62,17 +64,21 @@ class ReviewPanel extends StatelessWidget {
             right: -4,
             child: Semantics(
               button: true,
+              enabled: onEdit != null,
               label: AppText.of(context).editProfileLabel,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: onEdit,
-                child: SizedBox.square(
-                  dimension: 44,
-                  child: Center(
-                    child: SonoraIcon(
-                      SonoraGlyph.pencil,
-                      size: 22,
-                      color: colors.moss,
+              child: Opacity(
+                opacity: onEdit == null ? 0.35 : 1,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onEdit,
+                  child: SizedBox.square(
+                    dimension: 44,
+                    child: Center(
+                      child: SonoraIcon(
+                        SonoraGlyph.pencil,
+                        size: 22,
+                        color: colors.moss,
+                      ),
                     ),
                   ),
                 ),

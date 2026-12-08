@@ -22,9 +22,15 @@ logger = logging.getLogger(__name__)
 
 
 def genre_vector(candidate: CandidateTrack) -> list[str]:
-    """The single genre representation: MB genres + Last.fm tags, lowercased.
-    Not deduplicated — every consumer takes a max over pairs, never a count."""
-    return [g.strip().lower() for g in (*candidate.genres, *candidate.tags) if g.strip()]
+    """Track genres and tags, then the artist's, lowercased; not deduplicated since consumers take a max."""
+    return [
+        g.strip().lower()
+        for g in (
+            *candidate.genres, *candidate.tags,
+            *candidate.artist_genres, *candidate.artist_tags,
+        )
+        if g.strip()
+    ]
 
 
 def apply_gates(
@@ -76,9 +82,8 @@ def _drop_reason(
     # metadata survives here and is penalized by the ranker instead.
     if any_overlap(set(vector), set(gates.exclude_genres)):
         return "exclude_genres"
-    # The profile's durable rejections bind on the same terms as a per-turn
-    # exclusion: same matching, same missing-metadata survival.
-    if any_overlap(set(vector), set(gates.avoid)):
+    # Durable rejections bind like per-turn exclusions.
+    if gates.avoids_artist(candidate.artist) or any_overlap(set(vector), set(gates.avoid)):
         return "avoid"
 
     if gates.genre_gate is not None:

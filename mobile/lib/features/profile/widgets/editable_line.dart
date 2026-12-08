@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../../app/theme/tokens.dart';
 import '../../../app/theme/typography.dart';
@@ -13,12 +14,16 @@ class EditableLine extends StatefulWidget {
     required this.style,
     required this.controller,
     this.error,
+    this.maxLength,
+    this.inputFormatters,
     super.key,
   });
 
   final String text;
   final TextStyle style;
   final TextEditingController? controller;
+  final int? maxLength;
+  final List<TextInputFormatter>? inputFormatters;
 
   /// Non null draws the error outline and a message below the field.
   final String? error;
@@ -69,11 +74,14 @@ class _EditableLineState extends State<EditableLine> {
             controller: controller,
             focusNode: _focus,
             maxLines: null,
+            maxLength: widget.maxLength,
+            inputFormatters: widget.inputFormatters,
             cursorColor: colors.moss,
             style: widget.style,
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               isCollapsed: true,
               border: InputBorder.none,
+              counterStyle: SonoraText.tiny.copyWith(color: colors.text3),
             ),
           ),
         ),

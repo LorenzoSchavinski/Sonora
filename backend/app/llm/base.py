@@ -170,8 +170,10 @@ class LLMProvider(ABC):
         messages: list[LLMMessage],
         temperature: float = 0.3,
         max_tokens: int = 2048,
+        *,
+        response_format: dict | None = None,
     ) -> dict:
-        """Generate structured JSON output. Used by planning agent."""
+        """Generate structured JSON output. Used by the profile role."""
         json_messages = list(messages)
         if json_messages and json_messages[-1].role == "user":
             json_messages[-1] = LLMMessage(
@@ -179,7 +181,12 @@ class LLMProvider(ABC):
                 content=json_messages[-1].content + "\n\nRespond ONLY with valid JSON, no markdown.",
             )
 
-        response = await self.generate(json_messages, temperature=temperature, max_tokens=max_tokens)
+        response = await self.generate(
+            json_messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_format=response_format,
+        )
 
         text = response.content.strip()
         logger.debug(f"Raw LLM response: {text[:500]}")

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../l10n/generated/app_localizations.dart';
 import '../fields/growing_field.dart';
+import '../fields/term_length_formatter.dart';
 import 'taste_field_labels.dart';
 
 /// One labelled field per taste list, keyed by its backend list key.
@@ -30,6 +31,7 @@ class TasteListFields extends StatelessWidget {
             child: GrowingField(
               label: tasteFieldLabel(text, list),
               controller: controller,
+              inputFormatters: const [TermLengthFormatter()],
               error: switch (unknownTerms[list]) {
                 final terms? => text.editorUnknownTerms(terms),
                 null => null,

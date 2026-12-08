@@ -9,16 +9,20 @@ from dataclasses import dataclass, field
 from app.catalog.search.candidate import CandidateTrack
 from app.llm.base import LLMMessage
 from app.llm.prompts.language import language_name
+from app.llm.prompts.recent_changes import recent_changes_lines
 from app.services.constraints.model import (
     GroundingContext,
     ResolvedArtist,
     ResponderDirectives,
 )
+from app.services.fuzzy_genre import token_list
+from app.services.genre_tags import clean_tags
 from app.services.planner import PlanFlags
 
 _JUSTIFICATION_MAX_CHARS = 180
-# Display cap on the per-candidate genre evidence, not a matching rule.
+# Display caps only; artist genres are a secondary hint, so they get fewer.
 _MAX_GENRES_SHOWN = 6
+_MAX_ARTIST_GENRES_SHOWN = 3
 
 
 @dataclass(frozen=True)
@@ -143,9 +147,9 @@ def _seed_artist_lines(artists: list[ResolvedArtist]) -> list[str]:
     for artist in artists:
         if artist.resolved:
             detail = f"The listener asked for music similar to {artist.name}"
-            evidence = [*artist.genres, *artist.tags][:_MAX_GENRES_SHOWN]
+            evidence = clean_tags([*artist.genres, *artist.tags], artist.name)
             if evidence:
-                detail += f" (known for: {', '.join(evidence)})"
+                detail += f" (known for: {', '.join(evidence[:_MAX_GENRES_SHOWN])})"
             lines.append(detail + ".")
             lines.extend(_background_line(artist))
         elif artist.lookup_failed:
@@ -243,9 +247,12 @@ def _framing_lines(
 def _profile_block(profile: ResponderDirectives | None, novelty: bool) -> str | None:
     """Who the reply is being written for — a fact about the listener, never evidence
     about a candidate. Under novelty it renders as the departure reference."""
-    genres = profile.profile_genres if profile else []
-    core_artists = profile.profile_core_artists if profile else []
-    if not genres and not core_artists:
+    if profile is None or not (
+        profile.profile_brief
+        or profile.profile_genres
+        or profile.profile_core_artists
+        or profile.recent_changes
+    ):
         return None
     if novelty:
         header = (
@@ -265,12 +272,27 @@ def _profile_block(profile: ResponderDirectives | None, novelty: bool) -> str | 
             "metadata and roles."
         )
     lines = [header]
-    if genres:
-        lines.append(f"Genres they listen to: {', '.join(genres)}.")
-    if core_artists:
-        lines.append(f"Artists they listen to: {', '.join(core_artists)}.")
+    if profile.profile_brief:
+        lines.append(f"In brief: {profile.profile_brief}")
+    if profile.profile_genres:
+        lines.append(f"Genres they listen to: {', '.join(profile.profile_genres)}.")
+    if profile.profile_core_artists:
+        lines.append(f"Artists they listen to: {', '.join(profile.profile_core_artists)}.")
+    if profile.recent_changes:
+        lines.extend(recent_changes_lines(profile.recent_changes))
     lines.append(rule)
     return "\n".join(lines)
+
+
+def _avoid_line(profile: ResponderDirectives | None) -> str | None:
+    """Kept out of the profile block so novelty never frames it as taste to leave."""
+    if profile is None or not profile.profile_avoid:
+        return None
+    return (
+        f"Standing restriction: the listener avoids {', '.join(profile.profile_avoid)}. "
+        "It is already enforced on the candidates; never mention it and never steer "
+        "the reply toward it."
+    )
 
 
 def _shortage_block(shortage: ShortageFacts, k_deliver: int) -> str:
@@ -287,15 +309,37 @@ def _shortage_block(shortage: ShortageFacts, k_deliver: int) -> str:
     return "\n".join(lines)
 
 
-def _candidate_line(index: int, candidate: CandidateTrack) -> str:
+def _contains_run(tokens: list[str], run: list[str]) -> bool:
+    """Contiguous match: "shoegaze" is in "shoegaze revival", "j-rock" never in "rock"."""
+    span = len(run)
+    return any(tokens[i:i + span] == run for i in range(len(tokens) - span + 1))
+
+
+def _requested_first(genres: list[str], requested: list[str]) -> list[str]:
+    """Requested genres lead so the cap never hides why a pick matched."""
+    wanted = [tokens for tokens in map(token_list, requested) if tokens]
+    return sorted(
+        genres, key=lambda g: not any(_contains_run(token_list(g), w) for w in wanted)
+    )
+
+
+def _candidate_line(index: int, candidate: CandidateTrack, requested: list[str]) -> str:
     parts = [f'{index}. "{candidate.title}" — {candidate.artist}']
     if candidate.release_year is not None:
         parts.append(f"({candidate.release_year})")
-    genres = list(dict.fromkeys(
-        g.strip().lower() for g in (*candidate.genres, *candidate.tags) if g.strip()
-    ))[:_MAX_GENRES_SHOWN]
-    if genres:
+    own = clean_tags([*candidate.genres, *candidate.tags], candidate.artist)
+    artist_level = [
+        g for g in clean_tags(
+            [*candidate.artist_genres, *candidate.artist_tags], candidate.artist
+        )
+        if g not in own
+    ]
+    if own:
+        genres = _requested_first(own, requested)[:_MAX_GENRES_SHOWN]
         parts.append(f"[genres:{', '.join(genres)}]")
+    if artist_level:
+        genres = _requested_first(artist_level, requested)[:_MAX_ARTIST_GENRES_SHOWN]
+        parts.append(f"[artist genres:{', '.join(genres)}]")
     if candidate.country:
         parts.append(f"[country:{candidate.country.upper()}]")
     if candidate.score_band:
@@ -327,11 +371,17 @@ def build_responder_prompt(
     profile_block = _profile_block(profile, novelty)
     if profile_block:
         parts.append(profile_block)
+    avoid_line = _avoid_line(profile)
+    if avoid_line:
+        parts.append(avoid_line)
     if shortage is not None:
         parts.append(_shortage_block(shortage, k_deliver))
+    requested = flags.genres_wanted.values
     parts.append(
-        "CANDIDATES (ranked, best first):\n"
-        + "\n".join(_candidate_line(i, c) for i, c in enumerate(candidates, start=1))
+        "CANDIDATES (ranked, best first; [artist genres] describe the artist, not the track):\n"
+        + "\n".join(
+            _candidate_line(i, c, requested) for i, c in enumerate(candidates, start=1)
+        )
     )
     parts.append(
         f"Select 1 to {k_deliver} picks by id and write the reply. "

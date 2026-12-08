@@ -1,5 +1,6 @@
 import 'proposal.dart';
 import 'recommendation.dart';
+import 'utc_time.dart';
 
 /// A conversation as the history list carries it.
 class ConversationSummary {
@@ -13,7 +14,7 @@ class ConversationSummary {
       ConversationSummary(
         id: json['id'] as int,
         title: json['title'] as String?,
-        updatedAt: _parseUtc(json['updated_at'] as String),
+        updatedAt: parseUtc(json['updated_at'] as String),
       );
 
   final int id;
@@ -61,6 +62,7 @@ class StoredRecommendation {
 /// One stored turn; an assistant turn also carries its cards and proposal.
 class ConversationMessage {
   const ConversationMessage({
+    required this.id,
     required this.role,
     required this.content,
     required this.createdAt,
@@ -71,11 +73,13 @@ class ConversationMessage {
   factory ConversationMessage.fromJson(Map<String, dynamic> json) {
     final proposal = json['proposal'];
     return ConversationMessage(
+      id: json['id'] as int,
       role: MessageRole.values.byName(json['role'] as String),
       content: json['content'] as String,
-      createdAt: _parseUtc(json['created_at'] as String),
+      createdAt: parseUtc(json['created_at'] as String),
       recommendations: [
-        for (final item in json['recommendations'] as List<dynamic>? ?? const [])
+        for (final item
+            in json['recommendations'] as List<dynamic>? ?? const [])
           StoredRecommendation.fromJson(item as Map<String, dynamic>),
       ],
       proposal: proposal is Map<String, dynamic>
@@ -84,6 +88,7 @@ class ConversationMessage {
     );
   }
 
+  final int id;
   final MessageRole role;
   final String content;
   final DateTime createdAt;
@@ -105,20 +110,4 @@ class ConversationTranscript {
 
   final int id;
   final List<ConversationMessage> messages;
-}
-
-/// The backend stamps in utc, so a payload without an offset is utc too, not local.
-DateTime _parseUtc(String value) {
-  final parsed = DateTime.parse(value);
-  if (parsed.isUtc) return parsed;
-  return DateTime.utc(
-    parsed.year,
-    parsed.month,
-    parsed.day,
-    parsed.hour,
-    parsed.minute,
-    parsed.second,
-    parsed.millisecond,
-    parsed.microsecond,
-  );
 }

@@ -99,9 +99,12 @@ def _directives(*, target_genres=(), target_countries=(), novelty=False) -> Rank
     )
 
 
-def test_genre_vector_merges_genres_and_tags_lowercased():
+def test_genre_vector_merges_track_and_artist_evidence_lowercased():
+    """Matching still sees the artist-level lists the display keeps apart."""
     candidate = _candidate(genres=["Shoegaze", " "], tags=["Dream Pop"])
-    assert genre_vector(candidate) == ["shoegaze", "dream pop"]
+    candidate.artist_genres = ["Noise Pop"]
+    candidate.artist_tags = ["british"]
+    assert genre_vector(candidate) == ["shoegaze", "dream pop", "noise pop", "british"]
 
 
 # -- artist blocks / track blocks ------------------------------------------
@@ -273,6 +276,18 @@ def test_profile_avoid_gates_out_the_rejected_genre():
     assert drops == {"avoid": 1}
 
 
+def test_profile_avoid_gates_out_the_rejected_artist():
+    """An avoid entry naming an artist drops that artist's tracks, whatever their genres."""
+    kept, drops = apply_gates(
+        [_candidate(artist="Sigur Rós!", genres=["post-rock"]), _candidate(artist="Ride")],
+        _gates(avoid=["Sigur Ros"]),
+        _directives(),
+        RankerContext(),
+    )
+    assert [c.artist for c in kept] == ["Ride"]
+    assert drops == {"avoid": 1}
+
+
 # -- genres_wanted ---------------------------------------------------------
 
 def test_exclusive_genre_gate_follows_the_evidence_trichotomy():
@@ -396,7 +411,7 @@ def test_focus_branch_still_applies_restriction_gates():
     assert drops == {"genre_gate": 1}
 
 
-# --- stem_jaccard order-independence (was verification/test_fuzzy_genre.py) --
+# --- stem_jaccard order-independence ---
 #
 # Token equivalence is not transitive ('synth' stems both 'synthpop' and
 # 'synthwave'), so the match count must be a true bipartite maximum and not a

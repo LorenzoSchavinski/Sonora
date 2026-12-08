@@ -1,7 +1,5 @@
-"""The auto-applied rewrite trigger: which window trips it (five accepted
-changes or thirty verdicts, each on its own), what anchors the next one, and
-what a single run writes.
-"""
+"""The auto-applied rewrite trigger: which window trips it (five accepted changes or thirty
+verdicts, each on its own), what anchors the next one, and what a single run writes."""
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -15,7 +13,6 @@ from app.services.profile_diff import ProfileDiff
 from app.services.profile_rewrite import ProfileRewriter
 from app.services.profile_service import ProfileUpdate
 from app.services.proposal_service import ProposalService
-from app.services.request_telemetry import NO_PERSIST, RequestRecord, requested
 from tests._profile_helpers import ScriptedLLM, delivered_reply, rock_profile
 
 SESSION = "rewrite-trigger"
@@ -27,7 +24,7 @@ class _VersionBumpingLLM:
     def __init__(self, db):
         self._db = db
 
-    async def generate_json(self, messages, temperature, max_tokens=None):
+    async def generate_json(self, messages, temperature, max_tokens=None, *, response_format=None):
         await self._db.execute(
             update(UserProfile)
             .where(UserProfile.user_id == SESSION)
@@ -36,8 +33,8 @@ class _VersionBumpingLLM:
         return {"profile_text": "now leans jazz", "display_text": "jazz"}
 
 
-async def _profile(db) -> int:
-    profile = await rock_profile(db, SESSION, taste_features='{"genres": ["rock"]}')
+async def _profile(db, **fields) -> int:
+    profile = await rock_profile(db, SESSION, **{"taste_features": '{"genres": ["rock"]}', **fields})
     db.add(profile)
     await db.flush()
     return profile.id
@@ -140,6 +137,19 @@ async def test_thirty_verdicts_trip_the_trigger_on_their_own(db, profile_id):
     assert await ProfileRewriter(db).should_rewrite(profile_id) is True
 
 
+async def test_the_verdict_before_the_wall_announces_the_rewrite(db, profile_id):
+    """The client shows the rewrite card from the moment it sends the tripping verdict."""
+    await _rate(db, profile_id, 28)
+    rewriter = ProfileRewriter(db)
+
+    assert await rewriter.should_rewrite(profile_id, added_verdicts=1) is False
+
+    await _rate(db, profile_id, 1, label="Last")
+
+    assert await rewriter.should_rewrite(profile_id, added_verdicts=1) is True
+    assert await rewriter.should_rewrite(profile_id) is False
+
+
 async def test_the_last_applied_rewrite_anchors_the_next_window(db, profile_id):
     """What an earlier rewrite already reconciled is spent."""
     before = datetime.now(timezone.utc) - timedelta(days=2)
@@ -198,13 +208,14 @@ async def test_a_recorded_addition_leaves_a_pending_proposal_pending(db, profile
 
 
 async def test_run_applies_the_rewrite_and_records_the_new_anchor(db, monkeypatch):
-    """One run writes the profile and leaves the applied row the next window anchors on."""
+    """One run writes the profile, keeping the stored avoid list whatever the
+    answer says, and leaves the applied row the next window anchors on."""
     llm = ScriptedLLM(
         [
             {
                 "profile_text": "now leans jazz",
                 "display_text": "jazz",
-                "taste_features": {"genres": ["Jazz"]},
+                "taste_features": {"genres": ["Jazz"], "avoid": ["pagode"]},
             }
         ]
     )
@@ -221,7 +232,7 @@ async def test_run_applies_the_rewrite_and_records_the_new_anchor(db, monkeypatc
     )
     stored = await profile_service.get_profile(db, SESSION)
     assert stored.profile_text == "now leans jazz"
-    assert json.loads(stored.taste_features) == {"genres": ["jazz"]}
+    assert json.loads(stored.taste_features) == {"genres": ["jazz"], "avoid": []}
 
     applied = await db.scalar(
         select(ProfileProposal).where(ProfileProposal.kind == "rewrite")
@@ -233,26 +244,36 @@ async def test_run_applies_the_rewrite_and_records_the_new_anchor(db, monkeypatc
     assert '+ "jazz"' in applied.summary
 
     prompt = "\n".join(message.content for message in llm.prompts[0])
+    assert "<current_display_text>\nrock\n</current_display_text>" in prompt
     assert "stop recommending pagode" in prompt
     assert "Rated Artist — Loved 0" in prompt
     assert "Rated Artist — Hated 0" in prompt
 
 
-async def test_run_keeps_the_list_moves_of_the_hand_edits_in_its_window(db, monkeypatch):
+async def test_run_keeps_the_lines_and_list_moves_of_the_hand_edits(db, monkeypatch):
     """The LLM may drop what a chat proposal moved, but a hand edit is the user's
-    explicit choice: its moves are re-applied over the rewritten lists."""
+    explicit choice: every edit's lines and moves are re-applied."""
     llm = ScriptedLLM([{
         "profile_text": "now leans jazz",
         "display_text": "jazz",
         "taste_features": {"genres": ["Jazz", "Rock"], "avoid": []},
     }])
     monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    profile_id = await _profile(db)
-    await _accept(db, profile_id, "+ genres: metal", diff={"features": {"genres": {"add": ["metal"]}}})
-    await _accept(
-        db, profile_id, "+ genres: blues\n+ avoid: pagode", kind="edit",
-        diff={"features": {"genres": {"add": ["blues"]}, "avoid": {"add": ["pagode"]}}},
+    profile_id = await _profile(
+        db,
+        display_text="rock\nloves blues",
+        taste_features='{"genres": ["metal", "blues"], "avoid": ["pagode"]}',
     )
+    await _accept(
+        db, profile_id, "+ loves blues\n+ genres: blues\n+ avoid: pagode", kind="edit",
+        resolved_at=datetime.now(timezone.utc) - timedelta(days=2),
+        diff={
+            "added": ["loves blues"],
+            "features": {"genres": {"add": ["blues"]}, "avoid": {"add": ["pagode"]}},
+        },
+    )
+    await _applied_rewrite(db, profile_id, datetime.now(timezone.utc) - timedelta(days=1))
+    await _accept(db, profile_id, "+ genres: metal", diff={"features": {"genres": {"add": ["metal"]}}})
     await _accept(
         db, profile_id, "- genres: rock", kind="edit",
         diff={"features": {"genres": {"remove": ["rock"]}}},
@@ -263,9 +284,35 @@ async def test_run_keeps_the_list_moves_of_the_hand_edits_in_its_window(db, monk
 
     assert outcome.applied is True
     stored = await profile_service.get_profile(db, SESSION)
+    assert stored.display_text == "jazz\nloves blues"
     assert json.loads(stored.taste_features) == {
         "genres": ["jazz", "blues"], "avoid": ["pagode"],
     }
+
+
+async def test_run_leaves_a_hand_edit_undone_by_a_later_change_undone(db, monkeypatch):
+    """A later accepted change outranks an older hand edit, so the rewrite must
+    not bring back what that change took out."""
+    llm = ScriptedLLM([{
+        "profile_text": "likes rock",
+        "display_text": "rock",
+        "taste_features": {"genres": ["Rock"]},
+    }])
+    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
+    profile_id = await _profile(db)
+    await _accept(
+        db, profile_id, "+ genres: metal", kind="edit",
+        diff={"features": {"genres": {"add": ["metal"]}}},
+    )
+    await _accept(
+        db, profile_id, "- genres: metal", diff={"features": {"genres": {"remove": ["metal"]}}},
+    )
+
+    outcome = await ProfileRewriter(db).run(profile_id)
+
+    assert outcome.applied is True
+    stored = await profile_service.get_profile(db, SESSION)
+    assert json.loads(stored.taste_features) == {"genres": ["rock"], "avoid": []}
 
 
 async def test_a_failed_rewrite_leaves_the_profile_and_the_window_alone(db, monkeypatch):
@@ -305,22 +352,4 @@ async def test_a_profile_edited_mid_rewrite_leaves_the_rewrite_unapplied(db, mon
         .where(UserProfile.user_id == SESSION)
     )
     assert stored.one() == ("likes rock", "edited elsewhere")
-    assert await db.scalar(select(func.count()).select_from(ProfileProposal)) == 0
-
-
-async def test_a_no_persist_run_spends_no_profile_call(db, monkeypatch):
-    """A run that may not write must not pay for a rewrite it would throw away."""
-    llm = ScriptedLLM([])
-    monkeypatch.setattr(profile_service, "get_llm_for_role", lambda _role: llm)
-    profile_id = await _profile(db)
-    await _rate(db, profile_id, 1)
-
-    outcome = await ProfileRewriter(db).run(
-        profile_id, RequestRecord(arms=requested(NO_PERSIST))
-    )
-
-    assert outcome.applied is False
-    assert llm.prompts == []
-    stored = await profile_service.get_profile(db, SESSION)
-    assert (stored.profile_text, stored.profile_version) == ("likes rock", 1)
     assert await db.scalar(select(func.count()).select_from(ProfileProposal)) == 0

@@ -1,0 +1,251 @@
+\chapter{Projeto da Solução}\label{cap:projeto}
+
+Este capítulo descreve o que o Sonora faz a cada pedido e por que tem esse design; ao final, registra onde ele se afastou da proposta.
+
+\section{Escopo e Delimitações}\label{sec:escopo}
+
+O usuário monta seu perfil de gosto importando uma \textit{playlist} ou escrevendo uma descrição livre. Depois, conversa com o sistema e recebe até cinco faixas por pedido, cada uma com justificativa e, quando disponíveis, capa e prévia de áudio. Cada faixa abre no serviço de música escolhido pelo usuário, quando esse serviço a tem. Curtidas, rejeições, comentários sobre o gosto e edições do perfil mudam as recomendações seguintes. A entrega é um aplicativo Android e iOS, apoiado por um \textit{backend} próprio.
+
+Ficaram fora do escopo, como trabalhos futuros, a filtragem por humor, andamento, época ou idioma, a semelhança por instrumento ou integrante de banda e as perguntas informativas sobre música. Também ficou fora a calibração da lista~\cite{STECK18}, em que a mistura de gêneros entregue segue a proporção do gosto do usuário. Duas limitações foram aceitas de forma deliberada. A importação considera só as primeiras 100 faixas da \textit{playlist}, o que cria um viés pela ordem. Além disso, o sistema depende de serviços externos, e uma fonte indisponível reduz metadados ou candidatos, nem sempre de forma visível ao usuário.
+
+\section{Visão Geral da Arquitetura}\label{sec:arquitetura}
+
+O Sonora segue uma arquitetura cliente-servidor, resumida na Figura~\ref{fig:arquitetura-sistema}. No \textit{backend}, os serviços de perfil e memória geram o perfil e guardam o histórico e o \textit{feedback}, e os serviços de recomendação executam o \textit{pipeline}, a sequência de etapas que atende cada pedido. A camada de catálogo e metadados verifica as faixas e busca seus metadados, e a persistência assíncrona grava os resultados em segundo plano. A camada de LLM atribui um papel fixo a cada chamada: Planejador, Proponente, Redator e perfil.
+
+\begin{figure}[!htbp]
+\centering
+\input{fig/diagramas/arquitetura_sistema}
+\caption[Arquitetura do Sonora em componentes]{Arquitetura do Sonora em componentes: o aplicativo móvel se comunica por HTTP/JSON com o \textit{backend} em FastAPI, que usa o banco SQLite e serviços externos de LLM, catálogo, metadados e tradução.}
+\label{fig:arquitetura-sistema}
+\fonte{elaboração própria (2026).}
+\end{figure}
+
+A Figura~\ref{fig:pipeline-recomendacao} mostra o caminho de um pedido de recomendação. Ele é atendido por uma única requisição síncrona, em que as chamadas de LLM do Planejador, do Proponente e do Redator se intercalam com etapas determinísticas, em sequência, cada uma à espera da anterior. O número de chamadas varia. O pedido ``mais do X'' dispensa o Proponente, e o Redator é chamado de novo quando a validação não deixa faixa a entregar. Quando o perfil acumula 30 reações ou 5 alterações aceitas, a reescrita automática ocorre na mesma requisição, como detalha adiante o ciclo de \textit{feedback}.
+
+\begin{figure}[p]
+\centering
+\input{fig/diagramas/pipeline_recomendacao}
+\caption[Pipeline de uma requisição de recomendação]{\textit{Pipeline} de uma requisição de recomendação: três chamadas de LLM intercaladas com etapas determinísticas de verificação, filtragem e ordenação. As marcações são indicações de intenção extraídas pelo Planejador, descritas na seção seguinte.}
+\label{fig:pipeline-recomendacao}
+\fonte{elaboração própria (2026).}
+\end{figure}
+
+Trata-se de um fluxo de trabalho roteado por intenção, e não de um agente autônomo, que escolhe sozinho as próprias ações: filtrar, ordenar e validar a escolha final cabem ao código. Todas as etapas seguem o princípio da degradação honesta. Quando faltam candidatos, o sistema entrega menos faixas e instrui o Redator a dizer isso. Ele não troca de estratégia, não afrouxa filtros, não completa a lista com faixas fora do pedido e não repete a busca em laço.
+
+\section{Modelo de Intenção}\label{sec:intencao}
+
+O Planejador recebe a mensagem, as quatro mensagens anteriores, um resumo do perfil e as recomendações recentes. Com isso, indica uma entre quatro ações, descritas a seguir, e preenche marcações (\textit{flags}) de intenção. Pelas regras do \textit{prompt}, as marcações só podem vir da mensagem, ou de mensagens anteriores a que o usuário se refere, como em ``mais parecido com aquilo''; o perfil nunca gera uma marcação sozinho. Assim, o pedido é interpretado a cada turno, isto é, a cada mensagem do usuário e sua resposta. O gosto guardado no perfil não é tratado como um pedido novo.
+
+A ação \texttt{recommend} atende todo pedido de música, mesmo vago, como ``toca algo aí''. Nesse ponto, o Sonora se afasta dos sistemas conversacionais vistos anteriormente, que fazem perguntas para refinar o pedido, à semelhança de um recomendador humano. Aqui, o perfil já existe antes da primeira conversa e preenche as lacunas do pedido vago. Por isso, o \textit{prompt} proíbe perguntar só porque o pedido é pouco específico.
+
+A \texttt{ask\_followup}, uma pergunta de volta, fica reservada a contradições explícitas e a intenções que não podem ser executadas. Fora desses casos, o sistema só pergunta quando o pedido conflita com uma exclusão do turno ou com o perfil, situação detectada pelo Construtor de restrições, a etapa em código que prepara os parâmetros do pedido, descrita adiante. A \texttt{update\_profile} transforma uma afirmação duradoura sobre o gosto em proposta de alteração do perfil, tratada adiante no ciclo de \textit{feedback}. A \texttt{chitchat} é a conversa sem pedido de música, respondida pelo Redator.
+
+Na mesma leitura, o Planejador identifica reações a faixas já recomendadas, como ``adorei a segunda''. Se ele falhar, o sistema não adivinha: uma saída inválida vira um pedido para reformular, e uma queda do provedor de LLM, um pedido de desculpas.
+
+Cada marcação trata de um aspecto independente do pedido, e a Tabela~\ref{tab:marcacoes} as resume em três grupos.
+
+\begin{table}[H]
+\centering
+\caption{\label{tab:marcacoes}Marcações de intenção extraídas pelo Planejador e o que cada uma configura nas etapas seguintes.}
+\vspace{4pt}
+\renewcommand{\arraystretch}{1.15}
+\renewcommand{\flag}[1]{{\def\_{\textunderscore\allowbreak}#1}}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{2.3cm} >{\raggedright\arraybackslash}p{3.5cm} >{\raggedright\arraybackslash}p{3.7cm} >{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Grupo} & \textbf{Marcação} & \textbf{Exemplo de pedido} & \textbf{O que configura} \\
+\midrule
+\multirow{3}{=}{\textbf{Moldam a recuperação}} & \flag{similar\_to\_artists} & ``algo tipo X'' & gêneros do artista de referência como alvo; o próprio artista é excluído \\
+\cmidrule[0.25pt](l){2-4}
+ & \flag{similar\_to\_songs} & ``músicas como Y'' & etiquetas da faixa de referência como alvo; a própria faixa é excluída \\
+\cmidrule[0.25pt](l){2-4}
+ & \flag{more\_by\_artist} & ``mais do X'', ``músicas do X que eu curtiria'' & dispensa o Proponente; candidatos vêm da discografia; limite por artista suspenso \\
+\midrule
+\multirow{4}{=}{\textbf{Restringem}} & \flag{exclude\_artists} & ``sem X'' & bloqueio rígido do artista neste turno \\
+\cmidrule[0.25pt](l){2-4}
+ & \flag{exclude\_genres} & ``nada de pagode'' & descarta faixas com evidência do gênero \\
+\cmidrule[0.25pt](l){2-4}
+ & \flag{genres\_wanted} & ``só jazz'', ``um pouco de jazz'' & gêneros-alvo; filtro rígido se exclusivo, inclinação na ordenação se não \\
+\cmidrule[0.25pt](l){2-4}
+ & \flag{countries} & ``só artistas brasileiros'' & países-alvo; filtro rígido se exclusivo, bônus de localidade se não \\
+\midrule
+\multirow{2}{=}{\textbf{Moldam a exploração}} & \flag{wants\_novelty} & ``me surpreenda'' (pedido de novidade) &inverte a afinidade com o perfil; remove os artistas centrais \\
+\cmidrule[0.25pt](l){2-4}
+ & \flag{wants\_fresh} & ``algo diferente'' (pedido de variação) &reforça a penalidade de exposição; favorece cantos pouco explorados do perfil \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026).}
+\end{table}
+
+O Construtor de restrições, uma etapa determinística, liga as marcações às etapas seguintes. Ele resolve os artistas citados no MusicBrainz, inclusive por nomes alternativos, de modo que ``Beatles'' e ``The Beatles'' sejam o mesmo artista. O Last.fm complementa as etiquetas, e o Discogs fornece uma breve biografia do artista, com o Last.fm como reserva. O Construtor também converte os países pedidos em códigos padronizados e reúne artistas relacionados para os pedidos ``tipo X'', um dos desvios da proposta registrados ao fim do capítulo. Da memória do usuário, lê as faixas bloqueadas, as contagens de exposição e o saldo de curtidas por artista. Daí saem os parâmetros do Proponente, dos filtros, da ordenação e do Redator.
+
+Além das contradições que o Planejador aponta, o Construtor detecta outras em código. Um pedido de ``mais do X'' para um artista excluído no mesmo turno, ou de um gênero ou artista que o perfil manda evitar pelo nome, vira uma pergunta de esclarecimento, sem busca. Nas demais sobreposições, a exclusão prevalece. Um ``sim'' no turno seguinte refaz o pedido liberando esses termos só para ele.
+
+\section{Ancoragem em Catálogos}\label{sec:ancoragem}
+
+Uma LLM que gera candidatos pode inventar faixas e artistas, a alucinação vista na fundamentação. Por isso, o Proponente recebe contexto recuperado de fontes musicais, na ideia de RAG, também vista na fundamentação, e suas sugestões passam por verificação em catálogo. Essa combinação reduz o risco de entregar faixas inexistentes, mas não garante correspondências corretas.
+
+O primeiro passo é a proposta. A cada pedido, o Proponente emite até trinta pares de artista e título. Para isso, recebe os gêneros e as etiquetas das referências, as restrições do turno e a lista de faixas bloqueadas, que não pode repetir. Nos pedidos ``tipo X'', recebe também artistas relacionados do MusicBrainz, do Last.fm e do Deezer. Esses nomes vêm rotulados como contexto opcional e de baixa confiança: nunca são candidatos nem prova de que uma faixa existe. O \textit{prompt} pede faixas já lançadas, na versão original e fáceis de achar em catálogo. Se poucas faixas cumprem todas as regras, o Proponente pode devolver menos de trinta, mas não deve inventar faixas só para chegar a esse número.
+
+Em seguida, cada proposta é buscada em paralelo nos catálogos configurados, por padrão o Deezer, o iTunes, o YouTube Music e o Spotify. A proposta só segue quando o artista e o título batem com uma faixa real de algum catálogo, pelas regras de comparação detalhadas no capítulo seguinte. O primeiro resultado da busca nunca é aceito só por vir primeiro, e a proposta sem correspondência é descartada. Assim, quem decide se a faixa existe é o catálogo, e não a LLM. A comparação aceita pequenas diferenças de escrita, como maiúsculas, acentos ou um complemento como ``ao vivo'' ou ``remasterizada'' no título. Essa tolerância evita perder faixas reais, mas pode ligar a proposta a outra gravação da mesma música, como uma versão ao vivo.
+
+O pedido ``mais do X'' chega à verificação por outro caminho, sem o Proponente. O sistema tira da discografia oficial do artista no MusicBrainz as faixas bloqueadas, as versões ao vivo, os \textit{remixes} e as coletâneas e sorteia até trinta títulos, de modo que pedidos repetidos percorrem a discografia. Sem o artista no MusicBrainz, a lista vem das faixas mais ouvidas no Last.fm ou no Deezer, também sorteadas, para que a ordem de popularidade não chegue ao usuário.
+
+Os dois caminhos respeitam a mesma lista de bloqueio. Ela reúne as faixas da \textit{playlist} importada e as já recomendadas, por 180 dias, e as faixas rejeitadas, sem prazo. É a lista enviada ao Proponente e descontada da discografia antes do sorteio. Uma repetição que escape ao \textit{prompt} ainda é barrada pelo filtro de faixas já vistas.
+
+Por fim, as faixas confirmadas passam pelo enriquecimento, que busca os metadados usados nos filtros, na ordenação e na justificativa. Uma faixa já enriquecida antes é lida do \textit{cache} local, uma cópia guardada no banco do Sonora. As demais consultam as fontes na ordem da Tabela~\ref{tab:enriquecimento}. A primeira fonte que fornece um campo o preenche, com a origem registrada, e um campo sem fonte fica vazio, sem ser presumido.
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Fontes do enriquecimento, na ordem de consulta.}
+\label{tab:enriquecimento}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{5.2cm}@{}}
+\toprule
+\textbf{Fonte} & \textbf{Campos} & \textbf{Quando entra} \\
+\midrule
+MusicBrainz & gêneros e etiquetas da faixa e do artista, país do artista, ano e instrumentos & sempre, como base \\
+\midrule
+Last.fm & etiquetas & quando ainda faltam etiquetas \\
+\midrule
+Deezer & gêneros & quando ainda falta gênero \\
+\midrule
+Discogs & gêneros, etiquetas, ano e instrumentos & quando a faixa segue sem gênero depois do Deezer \\
+\midrule
+iTunes & gênero amplo & por último, quando nenhuma fonte forneceu gênero \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026).}
+\end{table}
+
+Como nenhuma fonte cobre tudo, essa sequência de fontes amplia a cobertura e tolera a queda de uma delas.
+
+\section{Filtragem e Ordenação}\label{sec:filtragem}
+
+Com os metadados em mãos, o sistema decide quais faixas podem ser entregues e em que ordem. Primeiro, os filtros removem o que o pedido ou o perfil proíbe. Depois, a ordenação dá uma nota a cada faixa que sobrou.
+
+Os filtros rígidos removem, sem exceção:
+\begin{itemize}
+\item as faixas dos artistas excluídos no turno;
+\item as faixas dos artistas da lista do que evitar;
+\item as faixas dos artistas de referência dos pedidos ``tipo X'';
+\item a faixa de referência dos pedidos ``músicas como Y'';
+\item num pedido de novidade, as faixas dos artistas centrais do perfil.
+\end{itemize}
+
+Já os filtros de gênero e de país só removem uma faixa quando há prova contra ela. Numa exclusão como ``nada de pagode'', do turno ou do perfil, sai a faixa cujos metadados indicam pagode. A faixa sem gênero conhecido fica, porque a falta de dados é mais comum justamente no repertório menos conhecido.
+
+Num pedido exclusivo, como ``só jazz'', sai a faixa cujo gênero conhecido é outro. A faixa sem esse dado segue marcada como não verificada, perde pontos na ordenação e ainda pode ser entregue.
+
+Depois dos filtros, a ordenação dá uma nota a cada faixa com os termos da Tabela~\ref{tab:pesos}. Cada termo recebe um valor, em geral de 0 a 1, que indica o quanto a faixa atende àquele critério. Esse valor é multiplicado pelo peso do termo, e os resultados são somados. Uma faixa com gênero idêntico ao alvo, por exemplo, soma 0,55 no termo de gênero; com metade da semelhança, soma 0,275.
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Termos e pesos da ordenação determinística.}
+\label{tab:pesos}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3cm}>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Termo} & \textbf{Peso} & \textbf{Valor do termo} \\
+\midrule
+Gênero & 0,55 & semelhança com os gêneros-alvo ou, sem eles, com os do perfil; 0,5 (neutro) sem gênero conhecido nem pedido; zero sem gênero conhecido num pedido de gênero \\
+\midrule
+Recência & 0,10 & 1 (cheio) até 5 anos de lançamento, caindo aos poucos até zero aos 30 anos; 0,5 (neutro) sem ano conhecido \\
+\midrule
+Local & 0,10 & 1 se o país do artista está entre os pedidos; zero se não \\
+\midrule
+Artista central & 0,10 & 1 se o artista é central no perfil; subtrai num pedido de novidade \\
+\midrule
+Exposição & 0,15 (subtrai); 0,30 num pedido de variação & quanto o artista ou o gênero da faixa foi recomendado nos últimos 90 dias \\
+\midrule
+Sentimento & 0,15 & saldo de curtidas menos rejeições das faixas do artista, cheio a partir de três e negativo com mais rejeições; saldo positivo ignorado com novidade \\
+\midrule
+Bônus de variação & 0,10 (fixo) & somado, num pedido de variação, quando o gênero da faixa mais próximo do perfil não foi recomendado nos últimos 90 dias \\
+\midrule
+Penalidades & 0,30 e 0,05 (subtraem) & faixa não verificável sob filtro exclusivo; faixa sem gênero quando há gêneros excluídos \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026).}
+\end{table}
+
+Alguns termos reduzem a nota em vez de aumentá-la. A exposição e as penalidades sempre subtraem. O sentimento fica negativo quando o artista tem mais rejeições que curtidas. Num pedido de novidade, a semelhança com o perfil e o artista central também passam a subtrair, para afastar a lista do gosto conhecido.
+
+O valor neutro, 0,5, fica a meio caminho entre o mínimo e o máximo. Assim, a falta de dados não ajuda nem prejudica a faixa. A exceção é o gênero desconhecido num pedido que cita gênero: o termo vale zero, porque nada indica que a faixa atende ao pedido.
+
+O termo de maior peso é o de gênero, e o que ele mede depende do pedido. Sem gênero pedido, mede a semelhança com os gêneros das referências ou, sem referências, com os do perfil. Com pedido exclusivo, mede só a semelhança com os gêneros pedidos. Com pedido não exclusivo, 70\% do termo vem dos gêneros pedidos e 30\% do perfil.
+
+Num pedido de variação, como ``algo diferente'', dois mecanismos agem juntos. O peso da exposição dobra, o que afasta ainda mais o que foi recomendado há pouco. Além disso, a faixa ganha um bônus fixo de 0,10 quando o seu gênero mais próximo do perfil ainda não foi recomendado nos últimos 90 dias. Assim, a lista continua dentro do gosto, mas visita cantos do perfil pouco explorados.
+
+A ordenação não tem sorteio: as mesmas entradas geram sempre a mesma ordem. Em caso de empate, vence a faixa cujo artista ou gênero foi menos recomendado nos últimos 90 dias. Por fim, cada artista fica com no máximo duas faixas no topo da lista, e as demais vão para o fim, exceto no pedido ``mais do X''. As quinze primeiras faixas seguem para o Redator.
+
+A popularidade não é um termo da pontuação. Em vez de reordenar em favor de itens menos populares, estratégia estudada na literatura~\cite{ABDOLLAHPOURI19}, o Sonora penaliza a exposição e aplica um segundo limite, diferente do limite por artista: entre as faixas entregues, no máximo duas são de artistas centrais do perfil. A tendência das LLMs a favorecer o conteúdo popular, vista na fundamentação, permanece no Proponente, e o design busca ao menos não amplificá-la na ordenação. O capítulo de verificação discute adiante como medir quanto dela resta.
+
+O Redator escolhe de uma a cinco faixas entre os quinze candidatos e escreve uma justificativa para cada uma. O \textit{prompt} pede que ela se apoie nos metadados e no perfil, sem afirmar gênero ou país não verificados. Busca-se assim uma explicação baseada em características, que mostra ao usuário os atributos do item ligados ao seu perfil~\cite{ZHANG20}.
+
+Em seguida, a validação de saída remove escolhas inválidas, como faixas repetidas ou fora da lista, e aplica o limite de artistas centrais, que só cede quando não resta outra faixa. Depois, completa as vagas até cinco com as próximas faixas da ordenação, com uma justificativa padronizada. Se o Redator falhar, todas as vagas são completadas pela ordenação.
+
+Assim, a resposta traz cinco faixas sempre que ao menos cinco candidatos passam pelos filtros. Menos que isso só ocorre quando faltam candidatos, e então o Redator avisa o usuário. Entregar sempre cinco faixas é uma escolha de usabilidade: cada faixa a mais é uma chance de o usuário reagir, e mais reações dão ao sistema mais sinais para ajustar as recomendações seguintes.
+
+\section{Perfil de Gosto}\label{sec:perfil}
+
+Todo o fluxo depende do perfil de gosto, montado por um dos dois caminhos da Figura~\ref{fig:geracao-perfil}: a importação de uma \textit{playlist} do Spotify, do YouTube ou do Deezer, ou uma descrição livre.
+
+\begin{figure}[H]
+\centering
+\scalebox{0.84}{\input{fig/diagramas/geracao_perfil}}
+\caption[Geração do perfil de gosto]{Geração do perfil de gosto: a \textit{playlist} importada é enriquecida e deduplicada antes de a LLM gerar o perfil; a descrição em texto livre alimenta a LLM diretamente.}
+\label{fig:geracao-perfil}
+\fonte{elaboração própria (2026).}
+\end{figure}
+
+A importação aplica ao perfil a ideia de RAG, vista na fundamentação. O sistema enriquece cada faixa lida com metadados do MusicBrainz, do Deezer, do Last.fm e do Discogs e remove as repetidas. Só então uma LLM lê essa evidência e escreve o perfil, e o \textit{prompt} pede que ela marque como inferência o que não tem apoio nos metadados. O design também evita a partida fria~\cite{SCHEIN02}, a falta de histórico que impede recomendar, nos dois sentidos. Como o perfil é exigido antes da primeira conversa, um usuário novo já chega com o gosto registrado. E, como cada faixa é avaliada pelos seus metadados, e não por quem já a ouviu, uma faixa que ninguém ouviu no Sonora pode ser recomendada como qualquer outra.
+
+Uma chamada produz três partes. O texto do perfil é a forma longa, usada só na reescrita automática. O texto de exibição é o resumo curto mostrado ao usuário. Os atributos reúnem gêneros, instrumentos, artistas centrais, o que evitar e um resumo voltado à recomendação. Para gêneros e instrumentos, o \textit{prompt} pede termos de um vocabulário controlado, comparável por código com os metadados das faixas. A geração roda em segundo plano, como tarefa assíncrona, e o aplicativo acompanha o seu progresso, porque enriquecer uma \textit{playlist} longa pode levar minutos. Ao final, o usuário revisa o perfil já salvo, e cada edição vira uma nova versão. É a transparência da interação vista na fundamentação: o usuário entende e ajusta o que o sistema sabe dele.
+
+Depois de gravado, o perfil não chega inteiro a cada etapa do pedido; cada uma recebe só a parte de que precisa:
+\begin{itemize}
+\item o Planejador lê apenas o texto de exibição, como contexto para entender a mensagem;
+\item o Construtor de restrições lê os atributos e os entrega às demais etapas;
+\item o Proponente e o Redator recebem os atributos e também as alterações que o usuário aceitou desde a última reescrita automática, descrita adiante, porque o resumo voltado à recomendação só é refeito nessa reescrita.
+\end{itemize}
+
+O gosto pesa de modo diferente em cada etapa. Para o Proponente, ele só desempata: as referências do pedido e os filtros exclusivos vêm primeiro. Num pedido de novidade, o Proponente recebe o gosto como aquilo de que deve se afastar. O Redator usa o gosto para justificar cada faixa, e a ordenação usa os gêneros e os artistas centrais.
+
+A lista do que evitar barra faixas nos filtros rígidos e aparece também nas instruções do Proponente e do Redator. Por serem listas curtas, os atributos podem ser comparados por código com os metadados e dão às LLMs um contexto pequeno e controlado.
+
+\section{Ciclo de Feedback}\label{sec:feedback}
+
+O perfil evolui com o uso. As ações do usuário mudam as recomendações seguintes por três caminhos, descritos a seguir.
+
+O primeiro são as reações às faixas: curtir ou não curtir. O usuário reage pelo botão no cartão da recomendação, por uma frase na conversa, como ``adorei a segunda'', ou na biblioteca de faixas já recomendadas. Cada recomendação guarda uma única reação. A faixa rejeitada entra na lista de bloqueio e não volta. Além disso, cada artista acumula um saldo: as curtidas nas suas faixas somam, e as rejeições subtraem. Esse saldo é o termo de sentimento da ordenação, como visto anteriormente, e vale já no pedido seguinte. Assim, as faixas de um artista curtido sobem na lista, e as de um artista rejeitado descem.
+
+O segundo são os comentários sobre o gosto, como ``não gosto mais de sertanejo''. Uma chamada de LLM prepara uma proposta de alteração do perfil, mostrada como cartão. O chat fica bloqueado até o usuário aceitar, editar ou rejeitar a proposta. Sem essa decisão, nada muda no perfil.
+
+O terceiro é a edição direta na tela de perfil, gravada na hora como nova versão. Numa mesma edição, o usuário pode mudar o texto de exibição e as listas de gosto. As linhas que ele escreve ficam como escritas. Quando o texto muda, uma chamada de LLM apenas identifica os termos que essas linhas acrescentam ou retiram das listas; se o usuário também mudou uma lista à mão, vale a mudança dele.
+
+Os três caminhos convergem para uma consolidação, a reescrita automática do perfil. Ela ocorre após 30 reações ou 5 alterações aceitas, por proposta ou edição direta, contadas desde a reescrita automática anterior. Uma chamada de LLM reescreve então o perfil inteiro a partir do perfil atual, das alterações aceitas e das faixas curtidas e rejeitadas. Depois, o sistema reaplica as edições diretas que o perfil ainda mostra, o que preserva as mudanças que o usuário escreveu à mão.
+
+A lista do que evitar continua a mesma de antes da reescrita, porque só muda por decisão explícita do usuário. Se ele disser ``voltei a gostar de pagode'', o termo sai da lista quando ele aceita a proposta que o retira, e não na reescrita. O perfil pode, portanto, mudar sem confirmação explícita, mas só nessa reescrita automática e a partir de decisões que o usuário já tomou. A Figura~\ref{fig:ciclo-feedback} resume os três caminhos e a reescrita automática.
+
+\begin{figure}[H]
+\centering
+\input{fig/diagramas/ciclo_feedback}
+\caption[Ciclo de feedback]{Ciclo de \textit{feedback}: comentários sobre o gosto viram propostas que o usuário decide, edições diretas criam uma nova versão do perfil e reações às faixas agem sobre o bloqueio e a ordenação; acumulados, todos levam à reescrita automática do perfil.}
+\label{fig:ciclo-feedback}
+\fonte{elaboração própria (2026).}
+\end{figure}
+
+\clearpage
+\section{Desvios em Relação à Proposta}\label{sec:desvios}
+
+A construção seguiu a proposta em sua forma geral, com quatro desvios.
+
+O primeiro trata do \textit{feedback}. A proposta reescrevia o perfil a cada reação e não usava as reações na ordenação. O sistema faz o contrário. Cada reação muda, já no pedido seguinte, a nota das faixas do artista: as curtidas a aumentam, e as rejeições a reduzem. O perfil só passa pela reescrita automática, após 30 reações ou 5 alterações aceitas. Reescrever a cada clique exigiria uma chamada de LLM por reação, deixaria cada resposta mais lenta e cara e faria o perfil oscilar a todo momento.
+
+O segundo trata dos artistas semelhantes. A proposta descartava as listas das APIs externas, ordenadas por popularidade. O sistema as passa embaralhadas ao Proponente, para que a ordem de popularidade não pese, como contexto opcional e de baixa confiança. Isso porque a ancoragem só nos gêneros se mostrou imprecisa.
+
+O terceiro trata do filtro exclusivo, como em ``só jazz''. A proposta descartava toda faixa sem gênero conhecido. O sistema só penaliza essa faixa, pelo mesmo motivo das exclusões de gênero: a falta de dados é mais comum no repertório menos conhecido, que o filtro eliminaria sem prova.
+
+O quarto trata da diversidade da lista. A proposta esperava que a busca em vários catálogos variasse as faixas entregues. Na prática, os catálogos só confirmam as faixas que o Proponente sugere, e a mesma faixa achada em dois deles conta uma vez. Por isso, a diversidade vem do limite de duas faixas por artista, do limite de artistas centrais e da penalidade de exposição.

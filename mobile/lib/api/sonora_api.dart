@@ -2,6 +2,7 @@ import 'models/auth_user.dart';
 import 'models/chat_reply.dart';
 import 'models/conversation.dart';
 import 'models/generation_job.dart';
+import 'models/library.dart';
 import 'models/profile.dart';
 import 'models/proposal.dart';
 import 'models/recommendation.dart';
@@ -69,6 +70,19 @@ abstract class SonoraApi {
     required String source,
     required String sourceId,
     required Sentiment sentiment,
+  });
+
+  /// Sets the verdict on one stored row, as the library names it.
+  Future<VerdictResult> recommendationFeedback(
+    int recommendationId,
+    Sentiment sentiment,
+  );
+
+  /// Newest first; [cursor] is the previous page's `nextCursor`.
+  Future<LibraryPage> listLibrary({
+    required LibraryFilter filter,
+    String query = '',
+    int? cursor,
   });
 
   /// Reuses the newest empty conversation, so two calls without a turn in

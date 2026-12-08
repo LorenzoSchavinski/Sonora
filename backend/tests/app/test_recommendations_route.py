@@ -39,7 +39,9 @@ NO_MOVES = {name: {"add": [], "remove": []} for name in TASTE_LISTS}
 class _RewriteLLM:
     """Profile-role stand-in serving the rewrite the trigger asks for."""
 
-    async def generate_json(self, messages, temperature, max_tokens=None) -> dict:
+    async def generate_json(
+        self, messages, temperature, max_tokens=None, *, response_format=None
+    ) -> dict:
         return {"profile_text": "now leans jazz", "display_text": "jazz"}
 
 
@@ -56,7 +58,7 @@ def _plans(monkeypatch, decision: PlanDecision) -> dict:
 
     async def plan(
         _profile_id, _conversation_id, _message, _db, record=None,
-        recent_recommendations=(),
+        recent_recommendations=(), pending_terms=(),
     ):
         captured["recent_recommendations"] = recent_recommendations
         return decision
@@ -65,11 +67,19 @@ def _plans(monkeypatch, decision: PlanDecision) -> dict:
     return captured
 
 
-def _says(monkeypatch, reply: str) -> None:
-    async def respond(_message, _history, _record=None, *, language="en"):
+def _says(monkeypatch, reply: str) -> dict:
+    """Script the chitchat reply and capture the verdicts and summary it was handed."""
+    captured = {}
+
+    async def respond(
+        _message, _history, _record=None, *, language="en", verdicts=(), unmatched=0,
+        profile_summary="",
+    ):
+        captured.update(verdicts=verdicts, unmatched=unmatched, profile_summary=profile_summary)
         return reply
 
     monkeypatch.setattr(recommendations.responder, "respond_chitchat", respond)
+    return captured
 
 
 async def _profile(db, user_id: str, **fields) -> UserProfile:
@@ -458,7 +468,7 @@ async def test_update_profile_holds_a_proposal_and_leaves_the_profile(
             "genres": [], "artists_core": [], "instruments": [], "avoid": [],
         },
     }
-    assert result["summary"] == text("profile_proposal", "en").format(summary="+ jazz\n- rock")
+    assert result["summary"] == text("profile_proposal", "en")
     assert json.loads(pending.values) == {"display_text": "jazz"}
     assert json.loads(pending.diff) == {
         "added": ["jazz"],
@@ -511,12 +521,11 @@ async def test_feature_moves_ride_in_the_proposal_summary_and_its_fields(db, mon
         **NO_MOVES,
         "avoid": {"add": ["pagode", "sertanejo"], "remove": []},
     }
-    assert result["summary"] == text("profile_proposal", "en").format(summary=summary)
+    assert result["summary"] == text("profile_proposal", "en")
 
 
 async def test_the_proposal_reply_speaks_the_profiles_language(db, monkeypatch):
-    """A pt-BR profile gets the fixed proposal wording in Portuguese; the
-    summary lines inside it are whatever the profile service produced."""
+    """A pt-BR profile gets the fixed proposal sentence in Portuguese."""
     conversation = await _chat_in(db, "pt-turn", language="pt-BR")
     await db.commit()
     monkeypatch.setattr(
@@ -538,8 +547,7 @@ async def test_the_proposal_reply_speaks_the_profiles_language(db, monkeypatch):
 
     result = await _chat(db, conversation, "agora curto jazz")
 
-    assert result["summary"] == text("profile_proposal", "pt-BR").format(summary="+ jazz")
-    assert result["summary"].startswith("Essa é a mudança")
+    assert result["summary"] == text("profile_proposal", "pt-BR")
 
 
 @pytest.mark.parametrize(
@@ -734,11 +742,15 @@ async def test_a_verdict_on_a_chitchat_turn_is_recorded_and_the_reply_stands(db,
             ),
         ),
     )
-    _says(monkeypatch, "glad you liked it")
+    said = _says(monkeypatch, "glad you liked it")
 
     result = await _chat(db, conversation, "loved that one")
 
     assert await _verdicts(db, conversation.profile_id) == [(recommendation.id, "positive")]
+    assert said == {
+        "verdicts": [("Rec Artist", "Loved Song", "positive")], "unmatched": 0,
+        "profile_summary": "rock",
+    }
     # The envelope is the chitchat reply plus the rewrite block, nothing else.
     assert result == recommendations._envelope(
         "glad you liked it", conversation.id, result["message_id"]
@@ -790,11 +802,12 @@ async def test_a_verdict_naming_an_unknown_track_records_nothing(db, monkeypatch
             ),
         ),
     )
-    _says(monkeypatch, "tell me more")
+    said = _says(monkeypatch, "tell me more")
 
     result = await _chat(db, conversation, "loved the last one")
 
     assert await _verdicts(db, conversation.profile_id) == []
+    assert said == {"verdicts": [], "unmatched": 1, "profile_summary": "rock"}
     assert result == recommendations._envelope(
         "tell me more", conversation.id, result["message_id"]
     ) | {"profile_rewritten": False}

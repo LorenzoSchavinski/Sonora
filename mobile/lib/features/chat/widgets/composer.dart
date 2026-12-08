@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../../app/input_limits.dart';
 import '../../../app/theme/tokens.dart';
 import '../../../app/theme/typography.dart';
 import '../../../l10n/generated/app_localizations.dart';
@@ -58,6 +59,7 @@ class _ComposerState extends State<Composer> {
             Expanded(
               child: TextField(
                 controller: _controller,
+                maxLength: chatMessageMaxLength,
                 enabled: !widget.blocked,
                 cursorColor: colors.moss,
                 textInputAction: TextInputAction.send,
@@ -66,6 +68,7 @@ class _ComposerState extends State<Composer> {
                 decoration: InputDecoration(
                   isCollapsed: true,
                   border: InputBorder.none,
+                  counterText: '',
                   hintText: widget.placeholder,
                   hintStyle: SonoraText.body.copyWith(
                     color: colors.placeholder,

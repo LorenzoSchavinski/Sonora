@@ -10,16 +10,21 @@ import '../api/sonora_api.dart';
 import 'api_provider.dart';
 import 'login_generation_provider.dart';
 
+/// The surface whose write triggered a rewrite.
+enum RewriteOrigin { chat, library, edit }
+
 sealed class ProfileEvent {
-  const ProfileEvent();
+  const ProfileEvent(this.origin);
+
+  final RewriteOrigin origin;
 }
 
 final class ProfileRewriteStarted extends ProfileEvent {
-  const ProfileRewriteStarted();
+  const ProfileRewriteStarted(super.origin);
 }
 
 final class ProfileRewriteDone extends ProfileEvent {
-  const ProfileRewriteDone(this.version);
+  const ProfileRewriteDone(super.origin, this.version);
 
   final int version;
 }
@@ -31,6 +36,7 @@ class ProfileState {
     this.pendingProposal,
     this.rewriting = false,
     this.unreviewed = false,
+    this.savingCatalog = false,
   });
 
   final Profile? profile;
@@ -40,16 +46,24 @@ class ProfileState {
   /// True from a generation's success until review hands the profile to chat.
   final bool unreviewed;
 
+  /// True while a catalog save is in flight; overlapping saves could end on the wrong catalog.
+  final bool savingCatalog;
+
   bool get blocked => pendingProposal != null || rewriting;
 
   /// Carries the pending proposal through; clearing it needs a fresh state.
-  ProfileState copyWith({Profile? profile, bool? rewriting, bool? unreviewed}) =>
-      ProfileState(
-        profile: profile ?? this.profile,
-        pendingProposal: pendingProposal,
-        rewriting: rewriting ?? this.rewriting,
-        unreviewed: unreviewed ?? this.unreviewed,
-      );
+  ProfileState copyWith({
+    Profile? profile,
+    bool? rewriting,
+    bool? unreviewed,
+    bool? savingCatalog,
+  }) => ProfileState(
+    profile: profile ?? this.profile,
+    pendingProposal: pendingProposal,
+    rewriting: rewriting ?? this.rewriting,
+    unreviewed: unreviewed ?? this.unreviewed,
+    savingCatalog: savingCatalog ?? this.savingCatalog,
+  );
 }
 
 final profileProvider = AsyncNotifierProvider<ProfileController, ProfileState>(
@@ -66,6 +80,15 @@ class ProfileController extends AsyncNotifier<ProfileState> {
 
   /// Bumped on every rewrite so an older delayed reveal can't overwrite a newer one.
   int _rewriteGeneration = 0;
+
+  /// The session the current rewrite generation began in.
+  int? _rewriteSession;
+
+  /// Bumped by every profile install, so a reload that overlapped one fetches again.
+  int _profileUpdate = 0;
+
+  /// Bumped by every fetch start; only the latest fetch may install.
+  int _fetch = 0;
 
   late bool _disposed;
 
@@ -96,6 +119,7 @@ class ProfileController extends AsyncNotifier<ProfileState> {
 
   Future<void> load() async {
     final session = _session;
+    _fetch++;
     state = const AsyncValue.loading();
     final next = await AsyncValue.guard(() async => _loaded(await _api.me()));
     if (session != _session) return;
@@ -107,15 +131,17 @@ class ProfileController extends AsyncNotifier<ProfileState> {
       ProfileState(profile: me.profile, pendingProposal: me.pendingProposal);
 
   /// Takes a freshly generated profile, held unreviewed until review hands it to chat.
-  void setGenerated(Profile? profile) =>
-      state = AsyncValue.data(ProfileState(profile: profile, unreviewed: true));
+  void setGenerated(Profile? profile) {
+    _profileUpdate++;
+    state = AsyncValue.data(ProfileState(profile: profile, unreviewed: true));
+  }
 
   Future<void> saveDisplayText(String displayText) async {
     final session = _session;
     final result = await _api.editProfile(displayText: displayText);
     if (session != _session) return;
     _setProfile(result.profile);
-    applyRewrite(result.rewrite);
+    applyRewrite(result.rewrite, RewriteOrigin.edit);
   }
 
   /// Sends the taste lists against the loaded version; a conflict reloads the
@@ -133,27 +159,52 @@ class ProfileController extends AsyncNotifier<ProfileState> {
       );
       if (session != _session) return;
       _setProfile(result.profile);
-      applyRewrite(result.rewrite);
+      applyRewrite(result.rewrite, RewriteOrigin.edit);
     } on ApiError catch (error) {
       if (error.code == 'version_conflict') await load();
       rethrow;
     }
   }
 
+  /// Changes only the catalog field, so a rewrite reload that lands while the
+  /// save is in flight keeps its newer text and lists.
   Future<void> setCatalog(String catalog) async {
-    final previous = _current.profile!;
-    if (previous.preferredCatalog == catalog) return;
+    if (_current.savingCatalog) return;
+    final previous = _current.profile!.preferredCatalog;
+    if (previous == catalog) return;
     // The tile flips before the api answers.
-    _setProfile(previous.copyWith(preferredCatalog: catalog));
+    _setProfile(_current.profile!.copyWith(preferredCatalog: catalog));
+    state = AsyncValue.data(_current.copyWith(savingCatalog: true));
     final session = _session;
     try {
-      final result = await _api.editProfile(preferredCatalog: catalog);
+      final saved = (await _api.editProfile(preferredCatalog: catalog)).profile;
       if (session != _session) return;
-      _setProfile(result.profile);
+      final current = _current.profile!;
+      _setProfile(
+        saved.version > current.version
+            ? saved
+            : current.copyWith(preferredCatalog: saved.preferredCatalog),
+      );
     } on ApiError {
       if (session != _session) return;
-      _setProfile(previous);
+      final current = _current.profile!;
+      if (current.preferredCatalog != catalog) return;
+      _setProfile(current.copyWith(preferredCatalog: previous));
+    } finally {
+      // A new session's state is already fresh; clearing it would unlock its own save.
+      if (session == _session) {
+        state = AsyncValue.data(_current.copyWith(savingCatalog: false));
+      }
     }
+  }
+
+  /// Installs the profile the language save answers with, so the card text and version stay current.
+  Future<void> setLanguage(String wireCode) async {
+    final session = _session;
+    final saved = (await _api.editProfile(language: wireCode)).profile;
+    if (session != _session) return;
+    final current = _current.profile;
+    if (current == null || saved.version > current.version) _setProfile(saved);
   }
 
   void setPendingProposal(Proposal? proposal) {
@@ -165,6 +216,7 @@ class ProfileController extends AsyncNotifier<ProfileState> {
         pendingProposal: proposal,
         rewriting: current.rewriting,
         unreviewed: current.unreviewed,
+        savingCatalog: current.savingCatalog,
       ),
     );
   }
@@ -187,36 +239,62 @@ class ProfileController extends AsyncNotifier<ProfileState> {
     setPendingProposal(null);
     // Confirm carries display_text/version but not taste_features, so an
     // accepted proposal needs a full profile reload to stay in sync.
-    applyRewrite(result.rewrite, refreshProfile: result.accepted);
+    if (result.accepted && !result.rewrite.rewritten) unawaited(_reload());
+    // Proposals are only resolved from the chat.
+    applyRewrite(result.rewrite, RewriteOrigin.chat);
     return result;
   }
 
-  /// Applies the rewrite block an endpoint returned. A full rewrite reveals
-  /// after [rewriteDelay], which the chat animates against.
-  void applyRewrite(RewriteFields rewrite, {bool refreshProfile = false}) {
-    if (!rewrite.rewritten) {
-      unawaited(_apply(rewrite, refreshProfile));
-      return;
-    }
-    final generation = ++_rewriteGeneration;
-    _setRewriting(true);
-    _events.add(const ProfileRewriteStarted());
+  /// Reloads the full profile after [rewriteDelay], which the chat animates
+  /// against; the rewrite fields lack the taste lists, so they are never applied alone.
+  void applyRewrite(RewriteFields rewrite, RewriteOrigin origin) {
+    if (!rewrite.rewritten) return;
+    final generation = beginRewrite(origin);
     unawaited(
-      Future<void>.delayed(rewriteDelay).then((_) async {
-        if (_disposed || generation != _rewriteGeneration) return;
-        try {
-          await _apply(rewrite, refreshProfile);
-        } on ApiError {
-          // Reload failed: the composer must still unblock, on the old profile.
-        } finally {
-          if (!_disposed) {
-            _setRewriting(false);
-            _events.add(ProfileRewriteDone(_current.profile?.version ?? 0));
-          }
-        }
-      }),
+      Future<void>.delayed(
+        rewriteDelay,
+      ).then((_) => finishRewrite(generation, origin, rewritten: true)),
     );
   }
+
+  /// Raises the rewrite card; the returned generation is [finishRewrite]'s key.
+  int beginRewrite(RewriteOrigin origin) {
+    final generation = ++_rewriteGeneration;
+    _rewriteSession = _session;
+    _setRewriting(true);
+    _events.add(ProfileRewriteStarted(origin));
+    return generation;
+  }
+
+  /// Lowers the card [beginRewrite] raised, after reloading when the write
+  /// [rewritten] the profile; a newer rewrite owns the card instead.
+  Future<void> finishRewrite(
+    int generation,
+    RewriteOrigin origin, {
+    required bool rewritten,
+  }) async {
+    if (!_ownsRewrite(generation)) return;
+    try {
+      if (rewritten) await _reload();
+    } on ApiError {
+      // Reload failed: the composer must still unblock, on the old profile.
+    } finally {
+      // A newer rewrite or another session may have taken the card during the reload.
+      if (_ownsRewrite(generation)) {
+        _setRewriting(false);
+        if (rewritten) {
+          _events.add(
+            ProfileRewriteDone(origin, _current.profile?.version ?? 0),
+          );
+        }
+      }
+    }
+  }
+
+  bool _ownsRewrite(int generation) =>
+      !_disposed &&
+      generation == _rewriteGeneration &&
+      _rewriteSession == _session;
 
   void _setRewriting(bool rewriting) {
     // An AsyncError (e.g. a failed me() after logout) must stay visible, not
@@ -225,33 +303,21 @@ class ProfileController extends AsyncNotifier<ProfileState> {
     state = AsyncValue.data(_current.copyWith(rewriting: rewriting));
   }
 
-  void _setProfile(Profile profile) =>
-      state = AsyncValue.data(_current.copyWith(profile: profile));
-
-  Future<void> _apply(RewriteFields rewrite, bool refreshProfile) async {
-    if (refreshProfile) {
-      final session = _session;
-      final fresh = (await _api.me()).profile;
-      if (_disposed || fresh == null || session != _session) return;
-      _setProfile(fresh);
-      return;
-    }
-    if (_disposed) return;
-    _applyText(rewrite);
+  void _setProfile(Profile profile) {
+    _profileUpdate++;
+    state = AsyncValue.data(_current.copyWith(profile: profile));
   }
 
-  void _applyText(RewriteFields rewrite) {
-    final profile = _current.profile;
-    if (profile == null) return;
-    if (rewrite.displayText == null && rewrite.profileVersion == null) return;
-    // A later save may already have moved the version past this delayed reveal.
-    final version = rewrite.profileVersion == null
-        ? null
-        : rewrite.profileVersion! > profile.version
-        ? rewrite.profileVersion
-        : profile.version;
-    _setProfile(
-      profile.copyWith(displayText: rewrite.displayText, version: version),
-    );
+  /// An install during the fetch (a rollback, an older save answer) may be
+  /// behind the server, so the reload fetches again rather than dropping out.
+  Future<void> _reload() async {
+    final session = _session;
+    final fetch = ++_fetch;
+    final update = _profileUpdate;
+    final fresh = (await _api.me()).profile;
+    if (_disposed || session != _session || fetch != _fetch) return;
+    if (update != _profileUpdate) return _reload();
+    if (fresh == null) return;
+    _setProfile(fresh);
   }
 }

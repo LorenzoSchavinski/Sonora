@@ -9,6 +9,7 @@ enum SonoraGlyph {
   chevronDown,
   arrow,
   plus,
+  close,
   play,
   pause,
   eye,
@@ -17,6 +18,8 @@ enum SonoraGlyph {
   dislike,
   chat,
   settings,
+  library,
+  filter,
   note,
   noteSingle,
   check,
@@ -70,6 +73,7 @@ const Map<SonoraGlyph, _Glyph> _glyphs = <SonoraGlyph, _Glyph>{
   SonoraGlyph.chevronDown: _Glyph.stroked(1.8, <String>['M5 9l7 7 7-7']),
   SonoraGlyph.arrow: _Glyph.stroked(1.8, <String>['M4 12h16M13 5l7 7-7 7']),
   SonoraGlyph.plus: _Glyph.stroked(1.6, <String>['M12 5v14M5 12h14']),
+  SonoraGlyph.close: _Glyph.stroked(1.8, <String>['M6 6l12 12M18 6L6 18']),
   SonoraGlyph.play: _Glyph.filled(<String>['M6 4l14 8-14 8z']),
   SonoraGlyph.pause: _Glyph.filled(<String>['M6 4h4v16H6zM14 4h4v16h-4z']),
   SonoraGlyph.eye: _Glyph.stroked(
@@ -95,6 +99,10 @@ const Map<SonoraGlyph, _Glyph> _glyphs = <SonoraGlyph, _Glyph>{
     <String>['M4 8h9M17 8h3', 'M4 16h3M13 16h7'],
     circles: <_Dot>[_Dot(15, 8, 2.2), _Dot(9, 16, 2.2)],
   ),
+  SonoraGlyph.library: _Glyph.stroked(1.6, <String>[
+    'M5 4v16M10 4v16M14.5 4.5l4.5 15',
+  ]),
+  SonoraGlyph.filter: _Glyph.stroked(1.8, <String>['M4 7h16M7 12h10M10 17h4']),
   SonoraGlyph.note: _Glyph.stroked(
     1.6,
     <String>['M9 18V6l11-2v12'],

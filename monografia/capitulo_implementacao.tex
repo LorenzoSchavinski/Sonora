@@ -1,0 +1,264 @@
+\chapter{Implementação}\label{cap:implementacao}
+
+Este capítulo mostra como o Sonora foi construído. O código divide-se em duas partes. O \textit{backend}, em Python, concentra toda a lógica e expõe uma API HTTP. O aplicativo, em \textit{Flutter}, consome essa API e cuida apenas da sessão, da navegação entre telas e da reprodução das prévias. Os números citados neste capítulo e no anterior, como pesos e limites, são os do código entregue; quando um valor é configurável, cita-se o seu padrão.
+
+\section{Tecnologias}\label{sec:impl-tecnologias}
+
+A Tabela~\ref{tab:tecnologias} resume as tecnologias de cada camada, e os parágrafos seguintes justificam as escolhas principais. O \textit{backend} usa o FastAPI porque cada recomendação dispara muitas chamadas externas, e um servidor assíncrono permite fazê-las em paralelo. A verificação consulta os quatro catálogos ao mesmo tempo para cada faixa, e o enriquecimento processa várias faixas de uma vez.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\setlength{\aboverulesep}{0.2ex}\setlength{\belowrulesep}{0.3ex}
+\caption{Tecnologias usadas na implementação do Sonora, por camada.}
+\label{tab:tecnologias}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{6.4cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Camada} & \textbf{Tecnologia} & \textbf{Papel} \\
+\midrule
+Servidor & Python 3.11+, FastAPI, Uvicorn & API HTTP assíncrona e orquestração do \textit{pipeline} \\
+\midrule
+Persistência & SQLAlchemy 2 assíncrono, SQLite (aiosqlite), Alembic & modelo relacional e migrações de esquema \\
+\midrule
+Metadados & cópia local do MusicBrainz em PostgreSQL (Docker), asyncpg & enriquecimento principal e resolução de artistas \\
+\midrule
+LLM & biblioteca cliente openai sobre Gemini, Groq e Vercel AI Gateway & Planejador, Proponente, Redator e perfil \\
+\midrule
+Catálogos & httpx (Deezer, iTunes, Spotify), ytmusicapi (YouTube Music) & verificação em catálogo, capas, prévias e \textit{links} \\
+\midrule
+Enriquecimento & APIs do Last.fm, do Deezer e do Discogs & metadados que o MusicBrainz não cobre \\
+\midrule
+Texto multilíngue & pykakasi, hangulpy, pypinyin & romanização de japonês, coreano e chinês \\
+\midrule
+Segurança e tradução & argon2-cffi, API do DeepL & \textit{hash} de senhas; resumo do perfil em português \\
+\midrule
+Cliente & \textit{Flutter}, Riverpod, go\_router, just\_audio & aplicativo Android e iOS, estado, navegação e prévias \\
+\midrule
+Testes e ferramentas & pytest, pytest-asyncio, flutter\_test, uv, Git & testes, dependências e versionamento \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026).}
+\end{table}
+
+O banco é o SQLite num modo de gravação, o modo WAL, que permite ler enquanto se escreve. O SQLite guarda todo o banco num único arquivo e dispensa um servidor de banco separado. Isso basta porque o \textit{backend} roda num único processo e atende poucos usuários.
+
+O MusicBrainz, por sua vez, é consultado numa cópia local do seu banco, em PostgreSQL dentro de contêineres Docker, e não pela API pública. Há dois motivos para isso. O primeiro é o volume: o enriquecimento consulta muitas faixas de uma vez, e a API pública limita o número de consultas por segundo, enquanto a cópia local não tem limite. O segundo é poder criar tabelas próprias ao lado das originais.
+
+O Sonora usa essa liberdade no esquema \texttt{app\_search}, um conjunto de tabelas montado à parte a partir da cópia. Ele guarda já normalizados os nomes de artistas, de gravações e os nomes alternativos dos artistas: sem maiúsculas e sem acentos. Nomes em outros alfabetos ganham também a forma romanizada, isto é, escrita em letras latinas, como um nome japonês escrito como se pronuncia. Assim, a busca compara nomes já preparados, em vez de normalizar milhões de registros a cada consulta.
+
+Os três provedores de LLM registrados (Gemini, Groq e Vercel AI Gateway) expõem uma interface compatível com a da OpenAI e compartilham uma única classe de acesso, de modo que qualquer um deles pode ocupar cada papel. Na configuração implantada, os quatro papéis usam modelos Gemini, escolhidos porque, em testes informais, conheciam mais artistas de nicho e davam descrições mais ricas. O Planejador usa o Gemini 2.5 Flash-Lite, pelo Vercel AI Gateway. Os demais papéis usam o Gemini 3.8 Flash pela API do Google AI Studio.
+
+\section{Organização do Backend}\label{sec:impl-backend}
+O \textit{backend} separa as rotas HTTP da Tabela~\ref{tab:rotas}, as etapas do \textit{pipeline} e as regras de domínio, o acesso a dados musicais externos, a camada de LLM e o modelo de dados, com uma única responsabilidade por arquivo.
+
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Rotas HTTP do \textit{backend} do Sonora.}
+\label{tab:rotas}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{6.6cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Método} & \textbf{Rota} & \textbf{Função} \\
+\midrule
+POST, GET & {/api/auth/\{register, login, logout, me\}} & conta e sessão \\
+\midrule
+POST & {/api/profile/generate-from-\{text, playlist\}} & enfileira a geração do perfil \\
+\midrule
+GET & {/api/profile/jobs/\{id\}} & progresso e resultado da geração \\
+\midrule
+GET & {/api/profile/me} & perfil e proposta pendente \\
+\midrule
+POST & {/api/profile/edit} & edição manual do perfil \\
+\midrule
+POST & {/api/profile/confirm} & aceita, edita ou recusa uma proposta \\
+\midrule
+POST & {/api/recommendations} & processa um turno da conversa \\
+\midrule
+GET & {/api/recommendations/progress} & etapa do turno em andamento \\
+\midrule
+POST & {/api/feedback} & registra uma curtida ou rejeição \\
+\midrule
+PUT & {/api/feedback/\{recommendation\_id\}} & define a reação a uma recomendação \\
+\midrule
+GET & {/api/library} & lista as faixas já recomendadas \\
+\midrule
+POST, GET & {/api/conversations}, {/api/conversations/\{id\}} & cria, lista e abre conversas \\
+\midrule
+GET & {/health} & estado do esquema, do MusicBrainz, dos papéis e da fila \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026).}
+\end{table}
+
+Um turno de conversa é uma requisição a \texttt{/api/recommendations}. A rota carrega o perfil e a conversa, recusa o turno enquanto houver uma proposta de mudança do perfil pendente, chama o Planejador e desvia conforme a ação. Numa recomendação, seguem o Construtor de restrições e as demais etapas da Figura~\ref{fig:pipeline-recomendacao}, do Proponente à validação de saída.
+
+\section{Etapas do Pipeline}\label{sec:impl-pipeline}
+
+Esta seção mostra como foram implementadas as etapas do \textit{pipeline}, a sequência de chamadas de LLM e etapas determinísticas que atende cada pedido. Cada requisição carrega um objeto de registro, passado de função em função de forma explícita. Esse objeto conta quantas candidatas restam depois de cada filtro e anota as chamadas feitas às LLMs. Ao fim de cada turno, qualquer que seja a ação, esses dados são gravados num arquivo de registro JSON. O registro guarda ainda as fontes que falharam e os dados de cada faixa entregue.
+
+Antes de usar a resposta de uma LLM, o código a confere. No Planejador, a resposta precisa trazer todos os campos esperados, com o tipo certo, e nenhum campo a mais; do contrário, é recusada. O Proponente e o Redator respondem num formato JSON estrito, que o próprio provedor impõe. Se o provedor principal de um papel falhar de forma passageira, a chamada passa a um modelo reserva, em outro provedor.
+
+Depois da resposta do Proponente vem a verificação em catálogo, em que o código decide se um resultado de busca é a faixa proposta. Primeiro compara o artista. Ele precisa coincidir pelo nome normalizado ou pela forma romanizada, vistos na seção de tecnologias. Depois compara o título, em três níveis, do mais forte ao mais fraco. O primeiro é a igualdade, depois de remover qualificadores de versão como ``ao vivo'' ou ``remasterizada''. O segundo é a igualdade das formas romanizadas. O terceiro aceita um título do catálogo que começa pelo título proposto.
+
+Vence o resultado do nível mais forte, e propostas que levam à mesma faixa são fundidas numa só. Quando nenhum catálogo devolve resultado, o sistema não distingue uma faixa inventada de uma faixa ausente dos catálogos. Já uma faixa encontrada sem prévia de áudio recebe a de outro catálogo que tenha a mesma faixa. As prévias de áudio vêm só do Deezer e do iTunes, porque as outras fontes não as fornecem.
+
+A romanização serve só para comparar nomes e nunca entra nas chaves gravadas no banco. Nomes diferentes podem ter a mesma forma romanizada, e gravá-la juntaria artistas distintos numa só chave. Por isso, as chaves preservam o alfabeto original. Um nome em letras latinas e outro em japonês, coreano ou chinês só contam como o mesmo artista quando, entre os resultados, nenhum outro artista tem essa forma romanizada. Nomes em cirílico ou grego não passam por essa comparação.
+
+Os resultados do enriquecimento ficam na tabela \texttt{enrichment\_cache}, indexada pelas chaves normalizadas de artista e título e por suas formas romanizadas. Durante uma recomendação, um registro já gravado é usado como está, sem nova consulta às fontes, mesmo que seja antigo. Entre várias gravações possíveis no MusicBrainz, vence a de mais gêneros e etiquetas anotados.
+
+A gravação do turno tem duas partes. Dentro da requisição, as mensagens do usuário e do Redator são gravadas e confirmadas. As linhas de recomendação e os registros de enriquecimento viram uma tarefa na tabela \texttt{persistence\_jobs}. Um único processo em segundo plano (\textit{worker}) consome uma a uma as tarefas dessa fila, sem atrasar a resposta ao usuário. Cada tarefa é aplicada numa só transação, junto com a mudança do seu estado, isto é, ou tudo é gravado ou nada é.
+
+A geração do perfil é uma tarefa na tabela \texttt{generation\_jobs}: a rota responde de imediato com o seu identificador, e o cliente consulta o progresso. No Spotify, as faixas vêm da página pública de incorporação da \textit{playlist}, e não de uma API oficial, dependência discutida adiante entre os limites do sistema implantado. O perfil é gerado em inglês, e o resumo exibido é traduzido linha a linha pela API do DeepL, quando disponível.
+
+\section{Prompts}\label{sec:impl-prompts}
+
+Cada papel de LLM tem os seus \textit{prompts} num arquivo próprio do \textit{backend}. Esta seção apresenta as regras comuns a todos eles e, em duas tabelas, o que cada chamada recebe, devolve e qual é a sua regra principal.
+
+Todos os \textit{prompts} são escritos em inglês, e o perfil também é guardado em inglês, porque é lido pelos outros \textit{prompts}. A pergunta do Planejador e as respostas do Redator saem no idioma escolhido pelo usuário nos ajustes, por uma regra explícita. O texto digitado pelo usuário entra em blocos delimitados por marcas, como \texttt{<user\_message>}, e o código remove antes qualquer marca parecida. Isso impede que o usuário feche o bloco e dê ordens ao modelo, a injeção de \textit{prompt} vista anteriormente. Por fim, as regras que garantem o pedido não ficam só no \textit{prompt}: o código confere de novo os filtros rígidos nas faixas escolhidas pelo Redator e descarta um número fora da lista de candidatos. Com isso, o modelo não consegue entregar uma faixa barrada pelos filtros.
+
+A Tabela~\ref{tab:prompts-pedido} mostra as chamadas feitas durante um pedido na conversa.
+
+\begin{table}[!htb]
+\centering
+\footnotesize
+\caption{Chamadas de LLM de um pedido na conversa: o que cada uma recebe e devolve e a sua regra principal.}
+\label{tab:prompts-pedido}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{4.6cm}@{}}
+\toprule
+\textbf{Chamada} & \textbf{Recebe e devolve} & \textbf{Regra principal} \\
+\midrule
+Planejador & recebe a mensagem, as quatro anteriores, o resumo do perfil e as recomendações recentes; devolve a ação, as marcações e as reações & todo pedido de música, mesmo vago, é recomendação; o perfil nunca gera marcação \\
+\midrule
+Proponente & recebe a intenção, o contexto das referências, o gosto, as restrições e a lista de bloqueio, mas não a mensagem; devolve até trinta pares de artista e título & só faixas lançadas, na versão original; devolver menos em vez de inventar \\
+\midrule
+Redator, com candidatos & recebe a mensagem, até quinze candidatos com os seus metadados e o gosto; devolve a mensagem e de uma a cinco escolhas justificadas & escolher só da lista; justificar só pelos metadados \\
+\midrule
+Redator, sem candidatos & recebe a mensagem e os fatos que explicam a falta; devolve a mensagem, sem faixas & explicar a falta só com os fatos e pedir para refinar o pedido \\
+\midrule
+Conversa & recebe a mensagem, as anteriores, o resumo do perfil e as reações gravadas no turno; devolve uma ou duas frases & citar só faixas e artistas presentes no contexto \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026).}
+\end{table}
+
+\clearpage
+A Tabela~\ref{tab:prompts-perfil} mostra as chamadas que criam e mudam o perfil.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\caption{Chamadas de LLM do perfil: o que cada uma recebe e devolve e a sua regra principal.}
+\label{tab:prompts-perfil}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{4.6cm}@{}}
+\toprule
+\textbf{Chamada} & \textbf{Recebe e devolve} & \textbf{Regra principal} \\
+\midrule
+Perfil por descrição & recebe a descrição e o vocabulário controlado; devolve o texto do perfil, o texto de exibição e os atributos & marcar inferências; gêneros e instrumentos só do vocabulário \\
+\midrule
+Perfil por \textit{playlist} & recebe as faixas enriquecidas, os artistas mais frequentes e o vocabulário; devolve o mesmo da linha anterior & não inventar gêneros; gêneros e artistas centrais apoiados em duas ou mais faixas \\
+\midrule
+Proposta de mudança & recebe o texto de exibição, as listas de gosto e a mudança declarada; devolve as linhas e os termos acrescentados ou removidos & registrar só o que a mudança expressa \\
+\midrule
+Reescrita & recebe o perfil anterior, o resumo e as listas atuais, as alterações aceitas e as faixas curtidas e rejeitadas; devolve o mesmo da geração & reescrever do zero; alterações aceitas valem mais que tudo \\
+\bottomrule
+\end{tabularx}
+\fonte{elaboração própria (2026).}
+\end{table}
+
+\section{Modelo de Dados}\label{sec:impl-dados}
+
+O banco tem doze tabelas, agrupadas por responsabilidade na Figura~\ref{fig:modelo-dados}. O esquema muda por migrações, \textit{scripts} numerados que criam ou alteram tabelas, aplicadas com a ferramenta Alembic por um comando próprio. Ao iniciar, o servidor confere se o banco está na última migração e não sobe se estiver desatualizado; ele mesmo nunca cria nem altera tabelas.
+
+As senhas são guardadas como \textit{hash}, um valor calculado a partir da senha do qual não se recupera a senha original. A função usada é o Argon2id, projetada para guardar senhas, com os parâmetros recomendados no RFC 9106~\cite{RFC9106}. O \textit{token} de sessão é aleatório; o banco guarda só o seu \textit{hash} SHA-256.
+
+O perfil ocupa uma linha por usuário, com o texto completo, o resumo exibido e sua tradução, os atributos em JSON, o serviço de reprodução preferido, o idioma e um número de versão. A versão sustenta o controle de concorrência: toda atualização compara a versão lida com a atual e a incrementa numa só operação, de modo que uma escrita preparada sobre uma versão antiga é recusada.
+
+\begin{figure}[H]
+\centering
+\resizebox{!}{0.9\textheight}{\input{fig/diagramas/modelo_dados}}
+\caption[Modelo de dados]{Modelo de dados do Sonora, com as doze tabelas agrupadas por responsabilidade, suas chaves e as relações principais.}
+\label{fig:modelo-dados}
+\fonte{elaboração própria (2026).}
+\end{figure}
+
+A tabela de propostas serve também de histórico das mudanças aceitas no perfil. É a contagem dessas mudanças que dispara a reescrita automática. As restrições das tabelas refletem regras do domínio: uma reação por recomendação e perfil, só positiva ou negativa, e uma faixa vista por perfil, artista e título.
+
+\section{Aplicativo Móvel}\label{sec:impl-app}
+
+O aplicativo é escrito em \textit{Flutter} e roda em Android e iOS a partir do mesmo código. Esse código se divide em quatro partes: o acesso ao \textit{backend}, o estado, as telas e os componentes visuais compartilhados. O estado são os dados que várias telas usam, como a sessão, o perfil e a conversa.
+
+O estado é gerenciado com o Riverpod, uma biblioteca do \textit{Flutter} que guarda esses dados num só lugar. Quando um dado muda, ela redesenha apenas as telas que dependem dele. Os textos da interface ficam em arquivos de tradução em português e inglês.
+
+As telas foram prototipadas primeiro no Figma. Elas acompanham o caminho do usuário. Na entrada, ele cria uma conta ou faz \textit{login}. Uma conta sem perfil segue para a criação do perfil.
+
+Na criação do perfil, o usuário importa uma \textit{playlist}, colando o seu \textit{link}, ou descreve o gosto em texto livre. A tela de geração mostra o progresso enquanto o \textit{backend} monta o perfil. Se o aplicativo for fechado nesse meio-tempo, ao ser reaberto ele volta a essa tela pelo identificador salvo da geração. Ao final, o próprio usuário revisa o perfil gerado e pode editá-lo. Só depois dessa revisão a conversa é liberada. A Figura~\ref{fig:telas-criacao} mostra essas telas.
+
+\begin{figure}[t]
+\centering
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{fig/telas/criacao_texto.png}\\[2pt]{\small (a)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{fig/telas/criacao_playlist.png}\\[2pt]{\small (b)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{fig/telas/criacao_geracao.png}\\[2pt]{\small (c)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{fig/telas/criacao_revisao.png}\\[2pt]{\small (d)}
+\end{minipage}
+\caption[Telas de criação do perfil]{Criação do perfil: (a) texto livre; (b) \textit{playlist}; (c) progresso; (d) revisão.}
+\label{fig:telas-criacao}
+\fonte{elaboração própria (2026).}
+\end{figure}
+
+A Figura~\ref{fig:tela-chat} apresenta a tela de conversa. Nela, um toque no balão de digitação mostra as etapas do turno em andamento. Tocar num cartão de recomendação abre o \textit{link} da faixa, e curtir ou rejeitar envia a reação na hora. Um cartão anuncia cada reescrita automática, e um menu de histórico reabre conversas anteriores ou inicia uma nova.
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.32\textwidth}\centering
+\includegraphics[width=\linewidth]{fig/telas/chat_progresso.png}\\[2pt]{\small (a)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.32\textwidth}\centering
+\includegraphics[width=\linewidth]{fig/telas/chat_recomendacoes.png}\\[2pt]{\small (b)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.32\textwidth}\centering
+\includegraphics[width=\linewidth]{fig/telas/chat_proposta.png}\\[2pt]{\small (c)}
+\end{minipage}
+\caption[Tela de conversa]{Conversa: (a) progresso; (b) recomendações; (c) proposta de mudança.}
+\label{fig:tela-chat}
+\fonte{elaboração própria (2026).}
+\end{figure}
+
+\clearpage
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{fig/telas/perfil_ajustes.png}\\[2pt]{\small (a)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{fig/telas/perfil_edicao.png}\\[2pt]{\small (b)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{fig/telas/biblioteca_grade.png}\\[2pt]{\small (c)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{fig/telas/biblioteca_faixa.png}\\[2pt]{\small (d)}
+\end{minipage}
+\caption[Telas de perfil, configurações e biblioteca]{Perfil e biblioteca: (a) resumo e ajustes; (b) edição; (c) capas; (d) faixa.}
+\label{fig:telas-perfil-biblioteca}
+\fonte{elaboração própria (2026).}
+\end{figure}
+
+A barra de navegação tem três abas: Biblioteca, Chat e Ajustes. A Figura~\ref{fig:telas-perfil-biblioteca} mostra as telas das abas Ajustes e Biblioteca.
+
+Nos ajustes, o usuário vê o resumo do perfil e escolhe o serviço em que as faixas abrem, o tema e o idioma; o serviço e o idioma são gravados no \textit{backend} e valem para as respostas seguintes. A tela de perfil completo tem um modo de edição.
+
+A biblioteca reúne as faixas já recomendadas numa grade de capas agrupada por data, com busca e filtros de curtidas e de rejeitadas. Cada capa abre a página da música, com a justificativa, os botões de reação e o \textit{link} para ouvir a faixa.
+
+Com o sistema construído, o próximo capítulo verifica se essas partes atendem aos objetivos do trabalho.
