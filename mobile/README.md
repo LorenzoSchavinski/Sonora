@@ -1,36 +1,40 @@
 # sonora mobile
 
 Cliente Flutter do Sonora, o app de recomendação musical conversacional.
-Plataforma alvo: Android. Existe um scaffold iOS (`mobile/ios/`), mas não é
-buildado nem testado.
+Plataformas: Android e iOS, a partir do mesmo código.
 
 ## Requisitos
 
-- Flutter SDK `^3.11.5` (ver `pubspec.yaml`)
+- Flutter com Dart SDK `^3.11.5` (ver `pubspec.yaml`)
 - Emulador Android ou dispositivo físico
-
-## Configurando o backend
-
-O app aponta para a URL fixada em `lib/app/app_config.dart` (`apiBaseUrl`,
-padrão `http://34.151.219.130:8765`). Para apontar para outro backend, edite
-essa string diretamente; o http puro só é permitido para esse IP em
-`android/app/src/main/res/xml/network_security_config.xml`.
 
 ## Rodando contra o backend
 
-Na raiz do repositório, suba o backend na porta usada pelo app:
+1. Em `lib/app/app_config.dart`, defina `apiBaseUrl` como
+   `http://127.0.0.1:8765`. O valor versionado é o IP do servidor usado
+   durante o trabalho, que foi desligado.
+2. Suba o backend na porta 8765 seguindo "Como rodar" no `README.md` da raiz
+   (sync, `.env`, migração obrigatória e execução). Sem a migração, o backend
+   não sobe.
+3. Baixe as dependências e gere o código de l10n em `lib/l10n/generated/`:
 
 ```powershell
-uv run uvicorn app.main:app --reload --app-dir backend --host 0.0.0.0 --port 8765
+flutter pub get
 ```
 
-Com o backend no ar, encaminhe a porta para o emulador ou dispositivo e rode
-o app:
+4. No Android, encaminhe a porta para o emulador ou dispositivo e rode o app:
 
 ```powershell
 adb reverse tcp:8765 tcp:8765
 flutter run
 ```
+
+### iOS
+
+Exige macOS com Xcode. No simulador, `127.0.0.1` funciona. Num iPhone
+físico, use em `apiBaseUrl` o IP da máquina do backend na rede local (por
+exemplo `http://192.168.0.10:8765`). O `Info.plist` já libera http puro (ver
+"Build"). Depois, rode `flutter run`.
 
 ## Testes
 
@@ -44,9 +48,13 @@ real.
 
 ## Build
 
-Builds debug (`flutter run`) permitem HTTP puro só em modo debug
-(`android/app/src/debug/AndroidManifest.xml`, `usesCleartextTraffic`). Um
-build release precisa de HTTPS ou de uma configuração de cleartext própria.
+No Android, o http puro só é permitido para os hosts listados em
+`android/app/src/main/res/xml/network_security_config.xml` (o IP do servidor
+antigo, `127.0.0.1` e `localhost`). Qualquer outro servidor precisa de https
+ou de uma entrada nesse arquivo.
+
+No iOS, `ios/Runner/Info.plist` define `NSAllowsArbitraryLoads` como
+verdadeiro, o que libera http puro para qualquer host.
 
 ## Localização (l10n)
 

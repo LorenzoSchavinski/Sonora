@@ -212,7 +212,7 @@ async def lifespan(application: FastAPI):
             raise RuntimeError(first_shutdown_failure) from None
 
 
-app = FastAPI(title="Sonora Profile Demo", lifespan=lifespan)
+app = FastAPI(title="Sonora", lifespan=lifespan)
 
 
 @app.middleware("http")
