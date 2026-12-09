@@ -1,7 +1,7 @@
 [project]
 name = "sonora"
 version = "0.1.0"
-description = "Sonora — music recommendation profile generator demo"
+description = "Sonora: conversational music recommender (backend)"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",

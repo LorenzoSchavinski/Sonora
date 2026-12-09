@@ -44,4 +44,4 @@ Em `results/`, uma pasta por execução (`q3/`, `q3b/`, `q3c/`), cada uma com:
 - `hand_check.md`: conferência manual
 - `tracks/`: faixas usadas na execução
 
-Em `results/`: `q3_review.md` (revisão do dono das três execuções) e `q3_rescore.py` (recalcula as tabelas por versão).
+Em `results/`: `q3_review.md` (revisão manual das três execuções) e `q3_rescore.py` (recalcula as tabelas por versão).
