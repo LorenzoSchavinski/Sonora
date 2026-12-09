@@ -30,7 +30,7 @@ A Figura~\ref{fig:pipeline-recomendacao} mostra o caminho de um pedido de recome
 \fonte{elaboração própria (2026).}
 \end{figure}
 
-Trata-se de um fluxo de trabalho roteado por intenção, e não de um agente autônomo, que escolhe sozinho as próprias ações: filtrar, ordenar e validar a escolha final cabem ao código. Todas as etapas seguem o princípio da degradação honesta. Quando faltam candidatos, o sistema entrega menos faixas e instrui o Redator a dizer isso. Ele não troca de estratégia, não afrouxa filtros, não completa a lista com faixas fora do pedido e não repete a busca em laço.
+Trata-se de um fluxo de trabalho roteado por intenção, e não de um agente autônomo, que escolhe sozinho as próprias ações: filtrar, ordenar e validar a escolha final cabem ao código. Quando faltam candidatos, a piora do resultado fica visível ao usuário, em vez de ser escondida: o sistema entrega menos faixas e instrui o Redator a dizer isso. Ele não troca de estratégia, não afrouxa filtros, não completa a lista com faixas fora do pedido e não repete a busca em laço.
 
 \section{Modelo de Intenção}\label{sec:intencao}
 

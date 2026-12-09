@@ -367,15 +367,17 @@ Na questão Q5, a verificação em catálogo não mudou a popularidade das faixa
 
 \section{Limitações dos Experimentos}\label{sec:verif-limitacoes}
 
-Os experimentos deste capítulo têm limites que restringem o alcance das conclusões do capítulo seguinte. Eles se resumem em quatro pontos.
+Os experimentos deste capítulo têm limites que restringem o alcance das conclusões do capítulo seguinte. Eles se resumem em cinco pontos.
 
 \textbf{Tamanho da amostra.} As medições do Planejador, do Proponente e de popularidade usaram um único perfil de teste real, centrado em música japonesa e metal. Os resultados mostram como o sistema se comporta com esse perfil e não se estendem a outros gostos, outros idiomas ou usuários sem perfil. Os casos também foram poucos: 36 pedidos no Planejador, 20 no Proponente e na popularidade e três \textit{playlists} no experimento do perfil. Cada caso rodou três vezes, e o Antigravity, uma.
 
 \textbf{Modelos medidos.} Os resultados valem só para as LLMs usadas nas medições: o \texttt{gemini-2.5-flash-lite} no Planejador e o \texttt{gemini-3.8-flash} no Proponente, na geração do perfil e na comparação com a LLM usada sozinha. Outro modelo, ou uma nova versão do mesmo, pode dar outro resultado. Além disso, uma LLM não responde sempre igual, e a mesma combinação pode mudar numa nova execução.
 
-\textbf{Julgamentos manuais.} No experimento do perfil, LLMs fizeram um pré-julgamento das afirmações, com busca na web para as afirmações duvidosas, e uma revisão manual veio em seguida. A divisão em afirmações varia de um perfil para outro, e a fronteira entre um gênero parcialmente correto e um errado depende de julgamento. A conferência das 100 faixas do Proponente também foi manual.
+\textbf{Parâmetros das LLMs.} Os parâmetros de geração das LLMs ficaram fixos em todas as medições. Um exemplo é a temperatura, que regula o quanto a resposta varia de uma chamada para outra. Esses valores foram escolhidos sem comparação sistemática, e nenhuma medição os variou. O efeito deles na qualidade das respostas e na variação entre execuções não é conhecido.
 
 \clearpage
+\textbf{Julgamentos manuais.} No experimento do perfil, LLMs fizeram um pré-julgamento das afirmações, com busca na web para as afirmações duvidosas, e uma revisão manual veio em seguida. A divisão em afirmações varia de um perfil para outro, e a fronteira entre um gênero parcialmente correto e um errado depende de julgamento. A conferência das 100 faixas do Proponente também foi manual.
+
 \textbf{Avaliação com usuários.} A nota SUS se apoia em apenas cinco respostas. Os participantes são pessoas próximas que ouvem muita música, o que tende a favorecer a avaliação. O uso foi livre, sem tarefas, e nenhuma nota mínima foi fixada antes da coleta. Já o formulário teve 40 respostas, abaixo da meta, e avaliou uma descrição, não o aplicativo.
 
 Com esses limites, os resultados descrevem o Sonora na configuração medida e com o grupo avaliado, sem provar que o mesmo comportamento se repete em qualquer uso.

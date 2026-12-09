@@ -113,9 +113,19 @@ A gravação do turno tem duas partes. Dentro da requisição, as mensagens do u
 
 A geração do perfil é uma tarefa na tabela \texttt{generation\_jobs}: a rota responde de imediato com o seu identificador, e o cliente consulta o progresso. No Spotify, as faixas vêm da página pública de incorporação da \textit{playlist}, e não de uma API oficial, dependência discutida adiante entre os limites do sistema implantado. O perfil é gerado em inglês, e o resumo exibido é traduzido linha a linha pela API do DeepL, quando disponível.
 
+O diagrama de sequência da Figura~\ref{fig:sequencia-turno} mostra as etapas do \textit{pipeline} como mensagens trocadas entre as partes do sistema: quem fala com quem e em que ordem. A numeração das mensagens segue a ordem das etapas do \textit{pipeline} da Figura~\ref{fig:pipeline-recomendacao}. Num turno sem reescrita automática do perfil, a LLM é chamada três vezes, nos papéis de Planejador, Proponente e Redator. Ela nunca fala diretamente com os catálogos nem com o banco de dados; toda troca passa pelo \textit{backend}.
+
+\begin{figure}[H]
+\centering
+\input{fig/diagramas/sequencia_turno}
+\caption[Diagrama de sequência de um turno de recomendação]{Diagrama de sequência de um turno de recomendação, com as mensagens trocadas entre o aplicativo, o \textit{backend}, a LLM, os catálogos e fontes de metadados e o banco de dados.}
+\label{fig:sequencia-turno}
+\fonte{elaboração própria (2026).}
+\end{figure}
+
 \section{Prompts}\label{sec:impl-prompts}
 
-Cada papel de LLM tem os seus \textit{prompts} num arquivo próprio do \textit{backend}. Esta seção apresenta as regras comuns a todos eles e, em duas tabelas, o que cada chamada recebe, devolve e qual é a sua regra principal.
+Cada papel de LLM tem os seus \textit{prompts} num arquivo próprio do \textit{backend}. Esta seção apresenta as regras comuns a todos eles e, em duas tabelas, o que cada chamada recebe, devolve e qual é a sua regra principal. Trechos dos \textit{prompts}, transcritos do código, aparecem no Apêndice~\ref{anx:prompts}.
 
 Todos os \textit{prompts} são escritos em inglês, e o perfil também é guardado em inglês, porque é lido pelos outros \textit{prompts}. A pergunta do Planejador e as respostas do Redator saem no idioma escolhido pelo usuário nos ajustes, por uma regra explícita. O texto digitado pelo usuário entra em blocos delimitados por marcas, como \texttt{<user\_message>}, e o código remove antes qualquer marca parecida. Isso impede que o usuário feche o bloco e dê ordens ao modelo, a injeção de \textit{prompt} vista anteriormente. Por fim, as regras que garantem o pedido não ficam só no \textit{prompt}: o código confere de novo os filtros rígidos nas faixas escolhidas pelo Redator e descarta um número fora da lista de candidatos. Com isso, o modelo não consegue entregar uma faixa barrada pelos filtros.
 
@@ -169,6 +179,12 @@ Reescrita & recebe o perfil anterior, o resumo e as listas atuais, as alteraçõ
 \end{tabularx}
 \fonte{elaboração própria (2026).}
 \end{table}
+
+A primeira versão de cada \textit{prompt} das duas tabelas foi escrita manualmente, definindo o papel, as regras e o formato de saída de cada chamada. A partir dessa base, os \textit{prompts} foram revisados e refinados com o apoio de ferramentas baseadas em LLMs (Claude Code, da Anthropic, e Codex, da OpenAI). Alterações propostas com uma ferramenta eram revisadas pela outra, e cada sugestão era avaliada individualmente antes de entrar no código. Nem todas foram adotadas. Sugestões de enxugar regras que pareciam redundantes, como a que orienta o Planejador a recomendar direto em pedidos vagos que o perfil já pode nortear (reservando perguntas de volta para pedidos contraditórios ou impossíveis de executar), foram descartadas porque faziam o modelo voltar a pedir esclarecimentos desnecessários. Da mesma forma, enviar a lista do que evitar diretamente ao Planejador foi rejeitado por induzir exclusões indevidas de gêneros pedidos.
+
+O refinamento seguiu um ciclo iterativo. Um conjunto fixo de pedidos, distinto dos usados nas medições do Capítulo~\ref{cap:verificacao}, percorria o \textit{pipeline} completo com registro dos \textit{prompts} enviados e das respostas recebidas. Após cada alteração, os mesmos pedidos eram executados novamente e as saídas comparadas às anteriores. As mudanças adotadas partiam de falhas observadas nessas execuções. Quando pedidos de faixas de um artista específico acionavam busca por artistas parecidos, a regra do Planejador foi reescrita para separar as duas intenções. E quando a geração de perfil produzia símbolos de formatação exibidos literalmente na interface ou atribuía nacionalidade e gêneros sem apoio nos metadados, regras explícitas foram adicionadas ao \textit{prompt} de perfil.
+
+Esse processo alterou apenas a redação e a estrutura dos \textit{prompts}; as restrições rígidas continuam aplicadas de forma determinística no código. O experimento do perfil (Q3), na Seção~\ref{sec:verif-res-perfil}, compara o \textit{prompt} de perfil completo com uma versão simples.
 
 \section{Modelo de Dados}\label{sec:impl-dados}
 
