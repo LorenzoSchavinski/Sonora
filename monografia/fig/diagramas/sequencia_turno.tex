@@ -1,0 +1,91 @@
+% Sequência de um turno de conversa que termina em recomendação.
+\begin{tikzpicture}[
+  font=\footnotesize,
+  cabeca/.style={anchor=south, text width=23mm, minimum height=15mm,
+    execute at begin node={\hyphenpenalty10000 \exhyphenpenalty10000 }},
+  vida/.style={draw=black!35, thin, dashed},
+  ativacao/.style={draw, fill=black!4},
+  ativacaollm/.style={draw=blue!55, fill=blue!12, thick},
+  chamadallm/.style={seta, draw=blue!55!black},
+  retorno/.style={seta, dashed, -{Latex[length=2mm,open]}},
+  rotulo/.style={font=\scriptsize, fill=white, inner sep=1.5pt, above, yshift=2pt, align=center},
+  passo/.style={font=\scriptsize, fill=white, inner sep=1.5pt, anchor=west}
+]
+  % Posições horizontais das linhas de vida e meia largura das barras de ativação.
+  \def\xA{0}
+  \def\xB{3.6}
+  \def\xL{7.5}
+  \def\xC{10.6}
+  \def\xD{13.5}
+  \def\bw{0.11}
+
+  \node[es, cabeca] at (\xA,0.15) {\textbf{Aplicativo}};
+  \node[etapa, cabeca] at (\xB,0.15) {\textbf{\textit{Backend}}};
+  \node[llm, cabeca] at (\xL,0.15) {\textbf{LLM}};
+  \node[externo, cabeca] at (\xC,0.15) {\textbf{Catálogos e metadados}};
+  \node[dados, cabeca] at (\xD,0.15) {\textbf{Banco de dados}};
+
+  \foreach \x in {\xA, \xB, \xL, \xC, \xD}
+    \draw[vida] (\x,0.15) -- (\x,-17.2);
+
+  \draw[ativacao] (\xB-\bw,-0.65) rectangle (\xB+\bw,-16.8);
+  \foreach \ya/\yb in {-2.6/-3.25, -6.5/-7.15, -13.6/-14.25}
+    \draw[ativacaollm] (\xL-\bw,\ya) rectangle (\xL+\bw,\yb);
+
+  \draw[seta] (\xA,-0.65) -- node[rotulo] {\textbf{1}~mensagem do usuário} (\xB-\bw,-0.65);
+
+  \draw[seta] (\xB+\bw,-1.3) -- node[rotulo]
+    {\textbf{2}~leitura do perfil, do histórico e das recomendações recentes} (\xD,-1.3);
+  \draw[retorno] (\xD,-1.95) -- node[rotulo] {perfil e conversa} (\xB+\bw,-1.95);
+
+  \draw[chamadallm] (\xB+\bw,-2.6) -- node[rotulo] {\textbf{3}~\textit{prompt} do Planejador} (\xL-\bw,-2.6);
+  \draw[retorno, draw=blue!55!black] (\xL-\bw,-3.25) -- node[rotulo] {ação e marcações (JSON)} (\xB+\bw,-3.25);
+
+  \draw[seta] (\xB+\bw,-3.9) -- node[rotulo]
+    {\textbf{4}~resolução dos artistas e faixas citados} (\xC,-3.9);
+  \draw[retorno] (\xC,-4.55) -- node[rotulo]
+    {nomes canônicos, gêneros, artistas similares} (\xB+\bw,-4.55);
+
+  \draw[seta] (\xB+\bw,-5.2) -- node[rotulo] {\textbf{5}~leitura da memória} (\xD,-5.2);
+  \draw[retorno] (\xD,-5.85) -- node[rotulo]
+    {exposição, reações e lista de bloqueio} (\xB+\bw,-5.85);
+
+  \draw[chamadallm] (\xB+\bw,-6.5) -- node[rotulo] {\textbf{6}~\textit{prompt} do Proponente} (\xL-\bw,-6.5);
+  \draw[retorno, draw=blue!55!black] (\xL-\bw,-7.15) -- node[rotulo] {pares de artista e título} (\xB+\bw,-7.15);
+
+  \draw[seta] (\xB+\bw,-7.8) -- node[rotulo]
+    {\textbf{7}~busca de cada faixa proposta} (\xC,-7.8);
+  \draw[retorno] (\xC,-8.45) -- node[rotulo]
+    {faixas com correspondência confirmada} (\xB+\bw,-8.45);
+
+  \draw[seta] (\xB+\bw,-9.05) -- ++(0.45,0) -- ++(0,-0.38) -- (\xB+\bw,-9.43);
+  \node[passo] at (\xB+\bw+0.5,-9.24) {\textbf{8}~filtro de faixas já vistas};
+
+  \draw[seta] (\xB+\bw,-10.1) -- node[rotulo]
+    {\textbf{9}~consulta ao \textit{cache} de enriquecimento} (\xD,-10.1);
+  \draw[retorno] (\xD,-10.75) -- node[rotulo] {metadados em \textit{cache}} (\xB+\bw,-10.75);
+
+  \draw[seta] (\xB+\bw,-11.4) -- node[rotulo]
+    {\textbf{10}~enriquecimento das faixas fora do \textit{cache}} (\xC,-11.4);
+  \draw[retorno] (\xC,-12.05) -- node[rotulo]
+    {gêneros, ano, país, instrumentos} (\xB+\bw,-12.05);
+
+  \draw[seta] (\xB+\bw,-12.6) -- ++(0.45,0) -- ++(0,-0.38) -- (\xB+\bw,-12.98);
+  \node[passo] at (\xB+\bw+0.5,-12.79) {\textbf{11}~filtros rígidos e ordenação};
+
+  \draw[chamadallm] (\xB+\bw,-13.6) -- node[rotulo] {\textbf{12}~\textit{prompt} do Redator} (\xL-\bw,-13.6);
+  \draw[retorno, draw=blue!55!black] (\xL-\bw,-14.25) -- node[rotulo]
+    {mensagem e justificativas} (\xB+\bw,-14.25);
+
+  \draw[seta] (\xB+\bw,-14.8) -- ++(0.45,0) -- ++(0,-0.38) -- (\xB+\bw,-15.18);
+  \node[passo] at (\xB+\bw+0.5,-14.99) {\textbf{13}~validação de saída};
+
+  \draw[seta] (\xB+\bw,-15.85) -- node[rotulo]
+    {\textbf{14}~gravação do turno e da tarefa de persistência} (\xD,-15.85);
+
+  \draw[retorno] (\xB-\bw,-16.8) -- node[rotulo]
+    {resposta com faixas\\e justificativas} (\xA,-16.8);
+
+  \node[font=\footnotesize] at (\xA/2+\xD/2,-17.7)
+    {Em azul: chamadas de LLM \textbullet{} setas tracejadas: respostas};
+\end{tikzpicture}
