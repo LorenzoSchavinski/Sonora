@@ -1,0 +1,100 @@
+%----------------------------------------------------------------------------------
+% Undergraduate thesis - Lorenzo Schavinski Eulalio de Souza (English translation)
+% Program: Information Systems - PUCRS
+%----------------------------------------------------------------------------------
+
+\documentclass[english,oneside]{tcc}
+
+% Additional packages
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{booktabs}
+\usepackage{makecell}
+\usepackage[table]{xcolor}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{xltabular}
+\usepackage{pdflscape}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc,backgrounds,shapes.multipart}
+\input{fig/diagramas/estilos}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+
+% Macro for inline acronyms
+\makeatletter
+\newcommand{\usa}[1]{\textsc{#1}} % Acronym in small caps
+\makeatother
+
+% Intent flag names in monospace, with line breaks allowed at underscores
+\newcommand{\flag}[1]{\texttt{\def\_{\textunderscore\allowbreak}#1}}
+
+% Source line under figures and tables (NBR 14724)
+\newcommand{\fonte}[1]{\par\vspace{4pt}{\raggedright\footnotesize Source: #1\par}}
+
+%----------------------------------------------------------------
+% Author
+%----------------------------------------------------------------
+\author{Lorenzo Schavinski Eulalio de Souza}
+
+%----------------------------------------------------------------
+% Title: Portuguese and English
+%----------------------------------------------------------------
+\title{Sistema de Recomendação Musical Híbrido e Conversacional com LLMs}
+      {Hybrid and Conversational Musical Recommendation System with LLMs}
+
+%----------------------------------------------------------------
+% Type of work
+%----------------------------------------------------------------
+\tipotrabalho{\tcii}
+
+%----------------------------------------------------------------
+% Program
+%----------------------------------------------------------------
+\curso{\si}
+
+%----------------------------------------------------------------
+% Advisor
+%----------------------------------------------------------------
+\orientador{Michael da Costa Móra}
+
+%----------------------------------------------------------------
+\begin{document}
+
+%----------------------------------------------------------------
+% Abstract
+%----------------------------------------------------------------
+\begin{abstract}{Recommender Systems; Music Recommendation; Large Language Models; Retrieval-Augmented Generation; Conversational Systems}
+Music streaming recommendation uses implicit listening signals and gives listeners little control. Large Language Models (LLMs) allow natural conversation but bring two risks: hallucinated tracks and popularity bias. This work presents Sonora, a conversational music recommender with an Android and iOS app. Each request combines LLMs and deterministic steps: the Planner reads the intent, the Proposer suggests tracks, and the Writer justifies them. Every delivered track is checked in real catalogs; popularity does not affect ranking. Taste is kept in a visible, editable, periodically rewritten natural-language profile, built from a public Spotify, Deezer, or YouTube playlist link or a free description, and changed by likes, dislikes, and direct edits. In measurements without users, with one real profile, the Planner was right in 82.4\% of labelled calls, 78.3\% of LLM proposals were found in a catalog, as were all 285 delivered tracks. For profiles across three music scenes, the production prompt made fewer wrong claims than a simple one, but the metadata gain varied by scene. Alone in an agent environment, Sonora's LLM cited about one track in ten not found in consulted sources; Sonora delivered none, but its artists were as popular as the LLM's. A prior questionnaire with 40 responses showed favorable expectations of control, explanations, and profile transparency, and less agreement on free text. In a usability test with five participants, mean SUS was 91.0, above the reference of 68. Thus, catalog verification avoids nonexistent tracks but does not mitigate popularity bias.
+\end{abstract}
+
+%----------------------------------------------------------------
+% Lists and table of contents
+%----------------------------------------------------------------
+\listoffigures       % List of figures
+\listoftables        % List of tables
+\listofacronyms      % List of acronyms
+\tableofcontents     % Table of contents
+
+%----------------------------------------------------------------
+% Chapters
+%----------------------------------------------------------------
+\include{capitulo_introducao}
+\include{capitulo_fundamentacao}
+\include{capitulo_trabalhos_relacionados}
+\include{capitulo_projeto}
+\include{capitulo_implementacao}
+\include{capitulo_verificacao}
+\include{capitulo_conclusao}
+
+%----------------------------------------------------------------
+% Bibliography
+%----------------------------------------------------------------
+\bibliographystyle{tcc-alpha}
+\bibliography{bibliografia}
+
+\appendix
+\include{anexo_comparativo_2026_10}
+\include{anexo_prompts}
+
+\end{document}

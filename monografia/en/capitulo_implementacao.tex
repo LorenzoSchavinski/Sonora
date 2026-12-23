@@ -1,0 +1,280 @@
+\chapter{Implementation}\label{cap:implementacao}
+
+This chapter shows how Sonora was built. The code is divided into two parts. The backend, in Python, concentrates all the logic and exposes an HTTP API. The app, in Flutter, consumes this API and only handles the session, navigation between screens and playback of the previews. The numbers cited in this chapter and the previous one, such as weights and limits, are those of the delivered code; when a value is configurable, its default is cited.
+
+\section{Technologies}\label{sec:impl-tecnologias}
+
+Table~\ref{tab:tecnologias} summarizes the technologies of each layer, and the following paragraphs justify the main choices. The backend uses FastAPI because each recommendation triggers many external calls, and an asynchronous server allows them to be made in parallel. Verification queries the four catalogs at the same time for each track, and enrichment processes several tracks at once.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\setlength{\aboverulesep}{0.2ex}\setlength{\belowrulesep}{0.3ex}
+\caption{Technologies used in the implementation of Sonora, by layer.}
+\label{tab:tecnologias}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{6.4cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Layer} & \textbf{Technology} & \textbf{Role} \\
+\midrule
+Server & Python 3.11+, FastAPI, Uvicorn & asynchronous HTTP API and pipeline orchestration \\
+\midrule
+Persistence & asynchronous SQLAlchemy 2, SQLite (aiosqlite), Alembic & relational model and schema migrations \\
+\midrule
+Metadata & local copy of MusicBrainz in PostgreSQL (Docker), asyncpg & main enrichment and artist resolution \\
+\midrule
+LLM & openai client library over Gemini, Groq and Vercel AI Gateway & Planner, Proposer, Writer and profile \\
+\midrule
+Catalogs & httpx (Deezer, iTunes, Spotify), ytmusicapi (YouTube Music) & catalog verification, covers, previews and links \\
+\midrule
+Enrichment & Last.fm, Deezer and Discogs APIs & metadata that MusicBrainz does not cover \\
+\midrule
+Multilingual text & pykakasi, hangulpy, pypinyin & romanization of Japanese, Korean and Chinese \\
+\midrule
+Security and translation & argon2-cffi, DeepL API & password hashing; profile summary in Portuguese \\
+\midrule
+Client & Flutter, Riverpod, go\_router, just\_audio & Android and iOS app, state, navigation and previews \\
+\midrule
+Tests and tools & pytest, pytest-asyncio, flutter\_test, uv, Git & tests, dependencies and version control \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026).}
+\end{table}
+
+The database is SQLite in a write mode, WAL mode, that allows reading while writing. SQLite keeps the whole database in a single file and does not need a separate database server. This is enough because the backend runs in a single process and serves few users.
+
+MusicBrainz, in turn, is queried in a local copy of its database, in PostgreSQL inside Docker containers, not through the public API. There are two reasons for this. The first is volume: enrichment queries many tracks at once, and the public API limits the number of queries per second, while the local copy has no limit. The second is being able to create custom tables next to the original ones.
+
+Sonora uses this freedom in the \texttt{app\_search} schema, a set of tables built separately from the copy. It stores the names of artists and recordings and the alternative names of artists already normalized: without capitals and without accents. Names in other alphabets also get a romanized form, that is, written in Latin letters, such as a Japanese name written as it is pronounced. Thus, the search compares names already prepared, instead of normalizing millions of records on each query.
+
+The three registered LLM providers (Gemini, Groq and Vercel AI Gateway) expose an interface compatible with OpenAI's and share a single access class, so any of them can fill each role. In the deployed configuration, the four roles use Gemini models, chosen because, in informal tests, they knew more niche artists and gave richer descriptions. The Planner uses Gemini 2.5 Flash-Lite, through the Vercel AI Gateway. The other roles use Gemini 3.8 Flash through the Google AI Studio API.
+
+\section{Backend Organization}\label{sec:impl-backend}
+The backend separates the HTTP routes of Table~\ref{tab:rotas}, the pipeline steps and domain rules, access to external music data, the LLM layer and the data model, with a single responsibility per file.
+
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{HTTP routes of the Sonora backend.}
+\label{tab:rotas}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{6.6cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Method} & \textbf{Route} & \textbf{Function} \\
+\midrule
+POST, GET & {/api/auth/\{register, login, logout, me\}} & account and session \\
+\midrule
+POST & {/api/profile/generate-from-\{text, playlist\}} & queues the generation of the profile \\
+\midrule
+GET & {/api/profile/jobs/\{id\}} & progress and result of the generation \\
+\midrule
+GET & {/api/profile/me} & profile and pending proposal \\
+\midrule
+POST & {/api/profile/edit} & manual editing of the profile \\
+\midrule
+POST & {/api/profile/confirm} & accepts, edits or declines a proposal \\
+\midrule
+POST & {/api/recommendations} & processes a turn of the conversation \\
+\midrule
+GET & {/api/recommendations/progress} & step of the turn in progress \\
+\midrule
+POST & {/api/feedback} & records a like or dislike \\
+\midrule
+PUT & {/api/feedback/\{recommendation\_id\}} & sets the reaction to a recommendation \\
+\midrule
+GET & {/api/library} & lists the tracks already recommended \\
+\midrule
+POST, GET & {/api/conversations}, {/api/conversations/\{id\}} & creates, lists and opens conversations \\
+\midrule
+GET & {/health} & state of the schema, MusicBrainz, the roles and the queue \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026).}
+\end{table}
+
+A conversation turn is a request to \texttt{/api/recommendations}. The route loads the profile and the conversation, refuses the turn while there is a pending profile change proposal, calls the Planner and branches according to the action. In a recommendation, the Constraint Builder and the other steps of Figure~\ref{fig:pipeline-recomendacao} follow, from the Proposer to output validation.
+
+\section{Pipeline Steps}\label{sec:impl-pipeline}
+
+This section shows how the steps of the pipeline, the sequence of LLM calls and deterministic steps that handles each request, were implemented. Each request carries a record object, passed explicitly from function to function. This object counts how many candidates remain after each filter and notes the calls made to the LLMs. At the end of each turn, whatever the action, this data is written to a JSON log file. The log also stores the sources that failed and the data of each delivered track.
+
+Before using the response of an LLM, the code checks it. In the Planner, the response must contain all the expected fields, with the right type, and no extra fields; otherwise, it is refused. The Proposer and the Writer respond in a strict JSON format, enforced by the provider itself. If the main provider of a role fails temporarily, the call moves to a fallback model at another provider.
+
+After the Proposer's response comes catalog verification, in which the code decides whether a search result is the proposed track. It first compares the artist. The artist must match by the normalized name or by the romanized form, seen in the technologies section. It then compares the title, at three levels, from strongest to weakest. The first is equality, after removing version qualifiers such as ``live'' or ``remastered''. The second is equality of the romanized forms. The third accepts a catalog title that begins with the proposed title.
+
+The result at the strongest level wins, and proposals that lead to the same track are merged into one. When no catalog returns a result, the system does not distinguish an invented track from a track missing from the catalogs. A track found without an audio preview, however, receives the preview from another catalog that has the same track. Audio previews come only from Deezer and iTunes, because the other sources do not provide them.
+
+Romanization is used only to compare names and never enters the keys stored in the database. Different names can have the same romanized form, and storing it would merge distinct artists into a single key. For this reason, the keys preserve the original alphabet. A name in Latin letters and another in Japanese, Korean or Chinese only count as the same artist when, among the results, no other artist has that romanized form. Names in Cyrillic or Greek do not go through this comparison.
+
+The enrichment results are stored in the \texttt{enrichment\_cache} table, indexed by the normalized artist and title keys and by their romanized forms. During a recommendation, a record already stored is used as it is, without querying the sources again, even if it is old. Among several possible recordings in MusicBrainz, the one with the most annotated genres and tags wins.
+
+Saving the turn has two parts. Within the request, the messages of the user and the Writer are written and committed. The recommendation rows and the enrichment records become a job in the \texttt{persistence\_jobs} table. A single background process (worker) consumes the jobs in this queue one by one, without delaying the response to the user. Each job is applied in a single transaction, together with the change of its state, that is, either everything is saved or nothing is.
+
+Profile generation is a job in the \texttt{generation\_jobs} table: the route responds immediately with its identifier, and the client polls the progress. For Spotify, the tracks come from the public embed page of the playlist, not from an official API, a dependency discussed later among the limits of the deployed system. The profile is generated in English, and the displayed summary is translated line by line by the DeepL API, when available.
+
+The sequence diagram in Figure~\ref{fig:sequencia-turno} shows the steps of the pipeline as messages exchanged between the parts of the system: who talks to whom and in what order. The numbering of the messages follows the order of the pipeline steps in Figure~\ref{fig:pipeline-recomendacao}. In a turn without an automatic rewrite of the profile, the LLM is called three times, in the roles of Planner, Proposer and Writer. It never talks directly to the catalogs or the database; every exchange goes through the backend.
+
+\begin{figure}[H]
+\centering
+\input{fig/diagramas/sequencia_turno}
+\caption[Sequence diagram of a recommendation turn]{Sequence diagram of a recommendation turn, with the messages exchanged between the app, the backend, the LLM, the catalogs and metadata sources and the database.}
+\label{fig:sequencia-turno}
+\fonte{prepared by the author (2026).}
+\end{figure}
+
+\section{Prompts}\label{sec:impl-prompts}
+
+Each LLM role has its prompts in its own backend file. This section presents the rules common to all of them and, in two tables, what each call receives, what it returns and its main rule. Excerpts of the prompts, transcribed from the code, appear in Appendix~\ref{anx:prompts}.
+
+All prompts are written in English, and the profile is also stored in English, because it is read by the other prompts. The Planner's question and the Writer's responses come out in the language chosen by the user in the settings, by an explicit rule. Text typed by the user goes into blocks delimited by tags, such as \texttt{<user\_message>}, and the code first removes any similar tag. This prevents the user from closing the block and giving orders to the model, the prompt injection seen earlier. Finally, the rules that guarantee the request are not only in the prompt: the code checks the hard filters again on the tracks chosen by the Writer and discards a number outside the candidate list. With this, the model cannot deliver a track blocked by the filters.
+
+Table~\ref{tab:prompts-pedido} shows the calls made during a request in the conversation.
+
+\begin{table}[!htb]
+\centering
+\footnotesize
+\caption{LLM calls of a request in the conversation: what each one receives and returns and its main rule.}
+\label{tab:prompts-pedido}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{4.6cm}@{}}
+\toprule
+\textbf{Call} & \textbf{Receives and returns} & \textbf{Main rule} \\
+\midrule
+Planner & receives the message, the four previous ones, the profile summary and the recent recommendations; returns the action, the flags and the reactions & every request for music, even a vague one, is a recommendation; the profile never generates a flag \\
+\midrule
+Proposer & receives the intent, the context of the references, the taste, the constraints and the block list, but not the message; returns up to thirty pairs of artist and title & only released tracks, in the original version; return fewer instead of inventing \\
+\midrule
+Writer, with candidates & receives the message, up to fifteen candidates with their metadata and the taste; returns the message and one to five justified choices & choose only from the list; justify only by the metadata \\
+\midrule
+Writer, without candidates & receives the message and the facts that explain the shortage; returns the message, without tracks & explain the shortage only with the facts and ask the user to refine the request \\
+\midrule
+Conversation & receives the message, the previous ones, the profile summary and the reactions saved in the turn; returns one or two sentences & cite only tracks and artists present in the context \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026).}
+\end{table}
+
+\clearpage
+Table~\ref{tab:prompts-perfil} shows the calls that create and change the profile.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\caption{LLM calls of the profile: what each one receives and returns and its main rule.}
+\label{tab:prompts-perfil}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{4.6cm}@{}}
+\toprule
+\textbf{Call} & \textbf{Receives and returns} & \textbf{Main rule} \\
+\midrule
+Profile from description & receives the description and the controlled vocabulary; returns the profile text, the display text and the attributes & mark inferences; genres and instruments only from the vocabulary \\
+\midrule
+Profile from playlist & receives the enriched tracks, the most frequent artists and the vocabulary; returns the same as the previous row & do not invent genres; genres and core artists supported by two or more tracks \\
+\midrule
+Change proposal & receives the display text, the taste lists and the stated change; returns the lines and terms added or removed & record only what the change expresses \\
+\midrule
+Rewrite & receives the previous profile, the current summary and lists, the accepted changes and the liked and disliked tracks; returns the same as generation & rewrite from scratch; accepted changes outrank everything \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026).}
+\end{table}
+
+The first version of each prompt in the two tables was written by hand, defining the role, the rules and the output format of each call. From this base, the prompts were reviewed and refined with the support of LLM-based tools (Claude Code, from Anthropic, and Codex, from OpenAI). Changes proposed with one tool were reviewed by the other, and each suggestion was evaluated individually before entering the code. Not all were adopted. Suggestions to trim rules that seemed redundant, such as the one that tells the Planner to recommend directly on vague requests that the profile can already guide (reserving follow-up questions for requests that are contradictory or impossible to execute), were discarded because they made the model go back to asking for unnecessary clarifications. Likewise, sending the avoid list directly to the Planner was rejected because it induced undue exclusions of requested genres.
+
+Refinement followed an iterative cycle. A fixed set of requests, different from those used in the measurements of Chapter~\ref{cap:verificacao}, went through the complete pipeline with a record of the prompts sent and the responses received. After each change, the same requests were run again and the outputs compared with the previous ones. The changes adopted came from failures observed in these runs. When requests for tracks by a specific artist triggered a search for similar artists, the Planner's rule was rewritten to separate the two intents. And when profile generation produced formatting symbols displayed literally in the interface or assigned nationality and genres without support in the metadata, explicit rules were added to the profile prompt.
+
+This process changed only the wording and structure of the prompts; the hard constraints are still applied deterministically in the code. The profile experiment (Q3), in Section~\ref{sec:verif-res-perfil}, compares the complete profile prompt with a simple version.
+
+\section{Data Model}\label{sec:impl-dados}
+
+The database has twelve tables, grouped by responsibility in Figure~\ref{fig:modelo-dados}. The schema changes through migrations, numbered scripts that create or alter tables, applied with the Alembic tool by a separate command. On startup, the server checks whether the database is at the latest migration and does not start if it is outdated; the server itself never creates or alters tables.
+
+Passwords are stored as a hash, a value calculated from the password from which the original password cannot be recovered. The function used is Argon2id, designed for storing passwords, with the parameters recommended in RFC 9106~\cite{RFC9106}. The session token is random; the database stores only its SHA-256 hash.
+
+The profile takes up one row per user, with the full text, the displayed summary and its translation, the attributes in JSON, the preferred playback service, the language and a version number. The version supports concurrency control: every update compares the version read with the current one and increments it in a single operation, so that a write prepared on an old version is refused.
+
+\begin{figure}[H]
+\centering
+\resizebox{!}{0.9\textheight}{\input{fig/diagramas/modelo_dados}}
+\caption[Data model]{Data model of Sonora, with the twelve tables grouped by responsibility, their keys and the main relationships.}
+\label{fig:modelo-dados}
+\fonte{prepared by the author (2026).}
+\end{figure}
+
+The proposals table also serves as a history of the changes accepted in the profile. It is the count of these changes that triggers the automatic rewrite. The table constraints reflect domain rules: one reaction per recommendation and profile, only positive or negative, and one seen track per profile, artist and title.
+
+\section{Mobile App}\label{sec:impl-app}
+
+The app is written in Flutter and runs on Android and iOS from the same code. This code is divided into four parts: access to the backend, the state, the screens and the shared visual components. The state is the data that several screens use, such as the session, the profile and the conversation.
+
+The state is managed with Riverpod, a Flutter library that keeps this data in a single place. When a piece of data changes, it redraws only the screens that depend on it. The interface texts are in translation files in Portuguese and English.
+
+The screens were first prototyped in Figma. They follow the user's path. On entry, the user creates an account or logs in. An account without a profile goes on to profile creation.
+
+In profile creation, the user imports a playlist, by pasting its link, or describes their taste in free text. The generation screen shows the progress while the backend builds the profile. If the app is closed in the meantime, when reopened it returns to this screen through the saved identifier of the generation. At the end, the user reviews the generated profile and can edit it. Only after this review is the conversation unlocked. Figure~\ref{fig:telas-criacao} shows these screens.
+
+\begin{figure}[t]
+\centering
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{../fig/telas/criacao_texto.png}\\[2pt]{\small (a)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{../fig/telas/criacao_playlist.png}\\[2pt]{\small (b)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{../fig/telas/criacao_geracao.png}\\[2pt]{\small (c)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{../fig/telas/criacao_revisao.png}\\[2pt]{\small (d)}
+\end{minipage}
+\caption[Profile creation screens]{Profile creation: (a) free text; (b) playlist; (c) progress; (d) review.}
+\label{fig:telas-criacao}
+\fonte{prepared by the author (2026).}
+\end{figure}
+
+Figure~\ref{fig:tela-chat} presents the conversation screen. On it, a tap on the typing bubble shows the steps of the turn in progress. Tapping a recommendation card opens the link of the track, and liking or disliking sends the reaction immediately. A card announces each automatic rewrite, and a history menu reopens previous conversations or starts a new one.
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.32\textwidth}\centering
+\includegraphics[width=\linewidth]{../fig/telas/chat_progresso.png}\\[2pt]{\small (a)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.32\textwidth}\centering
+\includegraphics[width=\linewidth]{../fig/telas/chat_recomendacoes.png}\\[2pt]{\small (b)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.32\textwidth}\centering
+\includegraphics[width=\linewidth]{../fig/telas/chat_proposta.png}\\[2pt]{\small (c)}
+\end{minipage}
+\caption[Conversation screen]{Conversation: (a) progress; (b) recommendations; (c) change proposal.}
+\label{fig:tela-chat}
+\fonte{prepared by the author (2026).}
+\end{figure}
+
+\clearpage
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{../fig/telas/perfil_ajustes.png}\\[2pt]{\small (a)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{../fig/telas/perfil_edicao.png}\\[2pt]{\small (b)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{../fig/telas/biblioteca_grade.png}\\[2pt]{\small (c)}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.24\textwidth}\centering
+\includegraphics[width=\linewidth]{../fig/telas/biblioteca_faixa.png}\\[2pt]{\small (d)}
+\end{minipage}
+\caption[Profile, settings and library screens]{Profile and library: (a) summary and settings; (b) editing; (c) covers; (d) track.}
+\label{fig:telas-perfil-biblioteca}
+\fonte{prepared by the author (2026).}
+\end{figure}
+
+The navigation bar has three tabs: Library, Chat and Settings. Figure~\ref{fig:telas-perfil-biblioteca} shows the screens of the Settings and Library tabs.
+
+In the settings, the user sees the profile summary and chooses the service in which tracks open, the theme and the language; the service and the language are saved in the backend and apply to the following responses. The full profile screen has an editing mode.
+
+The library gathers the tracks already recommended in a grid of covers grouped by date, with search and filters for liked and disliked tracks. Each cover opens the page of the song, with the justification, the reaction buttons and the link to listen to the track.
+
+With the system built, the next chapter verifies whether these parts meet the objectives of the work.

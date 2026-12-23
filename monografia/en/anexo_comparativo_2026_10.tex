@@ -1,0 +1,39 @@
+\begin{landscape}
+\chapter{\label{anx:comparativo-2026-10}Comparison in October 2026}
+\begingroup
+\vspace{-3.5em}
+\centering
+\renewcommand{\arraystretch}{0.9}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{xltabular}{\linewidth}{>{\raggedright\arraybackslash}p{1.6cm} >{\raggedright\arraybackslash}p{4.2cm} >{\raggedright\arraybackslash}p{5.2cm} >{\centering\arraybackslash}p{2.3cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{4.4cm}}
+\caption{\label{tab:comparativo-2026-10}Feature comparison between streaming systems and Sonora, in October 2026.}\\
+\toprule
+\textbf{System} & \textbf{User profile} & \textbf{Interaction and feedback} & \makecell[c]{\textbf{Explain-}\\\textbf{ability}} & \textbf{Summary of the approach} & \textbf{Changes since March} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{System} & \textbf{User profile} & \textbf{Interaction and feedback} & \makecell[c]{\textbf{Explain-}\\\textbf{ability}} & \textbf{Summary of the approach} & \textbf{Changes since March} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\bottomrule
+\multicolumn{6}{@{}p{\linewidth}@{}}{\raggedright\vspace{0.5em}Beta indicates a feature in testing, restricted to the regions cited. Low explainability: the documented features do not justify each recommendation. Moderate: the justification is limited to the origin of the suggestion, such as the seed track or artist of the station. High: each track receives its own textual justification. In Sonora, the filler tracks, which complete the list, receive a justification from a fixed template. A feature not mentioned is an undocumented feature, not a nonexistent one. Changes are counted since March 2026, when the first survey was carried out. Comparison made on October 12, 2026, from the public documentation of the services.\fonte{prepared by the author (2026).}} \\
+\endlastfoot
+Spotify & Implicit by default. In Taste Profile, in beta in New Zealand~\cite{SPOTIFYTASTE26} and the US~\cite{SPOTIFYTASTEUS26}, users see the model of their taste and adjust it in natural language & Prompted Playlist (beta, in English, in the US, Canada, United Kingdom, Australia, Ireland, Sweden and New Zealand): text request, with prompt editing~\cite{SPOTIFYPROMPTEXP26}. Talk to Spotify (beta, US, Ireland and Sweden): continuous conversation by text or voice~\cite{SPOTIFYTALK26}. DJ with text and voice requests~\cite{SPOTIFYDJTXT25} & High in Prompted Playlist, with one sentence per track. Not documented in the other features & Editable profile, conversation and justification per track, in beta and by region, over the Spotify catalog & Taste Profile and Prompted Playlist absent from the March comparison. Taste Profile expanded to the US in September. Talk to Spotify in July. Prompted Playlist expanded to podcasts in April~\cite{SPOTIFYPROMPTPOD26}. DJ in four new languages, including Brazilian Portuguese~\cite{SPOTIFYDJLANG26} \\
+\midrule
+Deezer & Implicit, with manual adjustment of genres and subgenres in Flow Tuner~\cite{DEEZERTUNER26} & Implicit signals, like, dislike and skip. Playlist with AI, launched in beta in 2024: playlist from a prompt, without continuous dialogue~\cite{DEEZERPLAYLISTAI24} & Low & Explicit adjustment of genres, with no documented continuous conversation or justification per track & No recommendation feature launched from April to October, according to the service's news portal. Playlist with AI absent from the March comparison \\
+\midrule
+Pandora & Stations created from a seed track or artist~\cite{PANDORAHELPSTATION}, based on the Music Genome Project~\cite{PANDORAMGP}, and recorded preferences & Explicit binary feedback per station, with progressive personalization & Moderate & Personalization by the seed track or artist and by like or dislike indications, without broad conversational explanation & No new recommendation or AI feature in the news of the period \\
+\midrule
+Amazon Music & Implicit, with listening history. Editable profile not documented & Alexa+ in the app, for customers in the US: dialogue with follow-up questions and playlists by conversation~\cite{AMAZONALEXA25}. Maestro (beta, for some customers in the US): spoken or typed request~\cite{AMAZONMAESTRO24} & Low & Continuous conversation in the US, over the Amazon catalog. Outside the US, public sources do not confirm Alexa+ in the app up to October 2026 & Alexa+ in the app absent from the March comparison. No other new feature of Amazon Music itself in the period \\
+\midrule
+YouTube Music & Implicit, with listening history. Editable profile not documented & Ask Music, launched in 2024 for Premium subscribers: natural-language request to generate a radio station~\cite{NINETOFIVEASKMUSIC24} & Low & Conversation over the YouTube catalog, with no documented justification per music track & Service absent from the March comparison. Expanded version of Ask Music, for music and podcasts, announced on September 23 as ``coming soon''~\cite{YOUTUBEMUSIC26} \\
+\midrule
+Apple Music & Implicit, with listening history. Editable profile not documented & Playlist Playground (beta, US, English): playlist from a described mood, genre, activity or era~\cite{APPLEPLAYGROUND26} & Low & Playlist generation by prompt over the Apple catalog, with no documented justification per track & Service absent from the March comparison. Playlist Playground launched in iOS 26.4~\cite{APPLEIOS26} \\
+\pagebreak
+Sonora & Stated in natural language and editable by the user & Continuous text interaction, with like or dislike per track and profile change proposals confirmed by the user & High, except filler tracks & Requires each track to match in at least one catalog (Deezer, iTunes, YouTube Music or Spotify), enriches metadata with MusicBrainz, Last.fm, Deezer, Discogs and iTunes and justifies each suggestion with the retrieved evidence & Four departures from the proposal, seen earlier: reactions in the ranking, similar artists as context, exclusive filter that only penalizes and diversity by limits \\
+\end{xltabular}
+\endgroup
+\end{landscape}

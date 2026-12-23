@@ -1,0 +1,251 @@
+\chapter{Solution Design}\label{cap:projeto}
+
+This chapter describes what Sonora does on each request and why it has this design; at the end, it records where it departed from the proposal.
+
+\section{Scope and Boundaries}\label{sec:escopo}
+
+Users build their taste profile by importing a playlist or writing a free-form description. They then talk to the system and receive up to five tracks per request, each with a justification and, when available, a cover and an audio preview. Each track opens in the music service chosen by the user, when that service has it. Likes, dislikes, comments about taste and profile edits change the following recommendations. The deliverable is an Android and iOS app, supported by its own backend.
+
+Left out of scope, as future work, were filtering by mood, tempo, era or language, similarity by instrument or band member and informational questions about music. Calibration of the list~\cite{STECK18}, in which the mix of genres delivered follows the proportions of the user's taste, was also left out. Two limitations were deliberately accepted. The import considers only the first 100 tracks of the playlist, which creates an order bias. In addition, the system depends on external services, and an unavailable source reduces metadata or candidates, not always in a way visible to the user.
+
+\section{Architecture Overview}\label{sec:arquitetura}
+
+Sonora follows a client-server architecture, summarized in Figure~\ref{fig:arquitetura-sistema}. In the backend, the profile and memory services generate the profile and store the history and feedback, and the recommendation services run the pipeline, the sequence of steps that handles each request. The catalog and metadata layer verifies the tracks and fetches their metadata, and asynchronous persistence writes the results in the background. The LLM layer assigns a fixed role to each call: Planner, Proposer, Writer and profile.
+
+\begin{figure}[!htbp]
+\centering
+\input{fig/diagramas/arquitetura_sistema}
+\caption[Component architecture of Sonora]{Component architecture of Sonora: the mobile app communicates over HTTP/JSON with the FastAPI backend, which uses the SQLite database and external LLM, catalog, metadata and translation services.}
+\label{fig:arquitetura-sistema}
+\fonte{prepared by the author (2026).}
+\end{figure}
+
+Figure~\ref{fig:pipeline-recomendacao} shows the path of a recommendation request. It is handled by a single synchronous request, in which the LLM calls of the Planner, the Proposer and the Writer alternate with deterministic steps, in sequence, each waiting for the previous one. The number of calls varies. A ``more by X'' request skips the Proposer, and the Writer is called again when validation leaves no track to deliver. When the profile accumulates 30 reactions or 5 accepted changes, the automatic rewrite takes place in the same request, as detailed later in the feedback loop.
+
+\begin{figure}[p]
+\centering
+\input{fig/diagramas/pipeline_recomendacao}
+\caption[Pipeline of a recommendation request]{Pipeline of a recommendation request: three LLM calls alternating with deterministic steps of verification, filtering and ranking. The flags are indications of intent extracted by the Planner, described in the next section.}
+\label{fig:pipeline-recomendacao}
+\fonte{prepared by the author (2026).}
+\end{figure}
+
+This is a workflow routed by intent, not an autonomous agent, which chooses its own actions: filtering, ranking and validating the final choice are the job of the code. When candidates are lacking, the drop in the result is visible to the user instead of being hidden: the system delivers fewer tracks and instructs the Writer to say so. It does not switch strategies, loosen filters, complete the list with tracks outside the request or repeat the search in a loop.
+
+\section{Intent Model}\label{sec:intencao}
+
+The Planner receives the message, the four previous messages, a summary of the profile and the recent recommendations. With this, it indicates one of four actions, described below, and fills in intent flags. According to the rules of the prompt, flags can only come from the message, or from previous messages the user refers to, as in ``more like that''; the profile never generates a flag on its own. Thus, the request is interpreted on each turn, that is, on each user message and its response. The taste stored in the profile is not treated as a new request.
+
+The \texttt{recommend} action handles every request for music, even a vague one such as ``play something''. On this point, Sonora departs from the conversational systems seen earlier, which ask questions to refine the request, similar to a human recommender. Here, the profile already exists before the first conversation and fills the gaps of the vague request. For this reason, the prompt forbids asking just because the request is not very specific.
+
+The \texttt{ask\_followup} action, a follow-up question, is reserved for explicit contradictions and for intents that cannot be executed. Outside these cases, the system only asks when the request conflicts with an exclusion in the turn or with the profile, a situation detected by the Constraint Builder, the code step that prepares the parameters of the request, described below. The \texttt{update\_profile} action turns a lasting statement about taste into a proposed change to the profile, covered later in the feedback loop. The \texttt{chitchat} action is conversation without a request for music, answered by the Writer.
+
+In the same reading, the Planner identifies reactions to tracks already recommended, such as ``I loved the second one''. If it fails, the system does not guess: an invalid output becomes a request to rephrase, and an outage of the LLM provider, an apology.
+
+Each flag deals with an independent aspect of the request, and Table~\ref{tab:marcacoes} summarizes them in three groups.
+
+\begin{table}[H]
+\centering
+\caption{\label{tab:marcacoes}Intent flags extracted by the Planner and what each one configures in the following steps.}
+\vspace{4pt}
+\renewcommand{\arraystretch}{1.15}
+\renewcommand{\flag}[1]{{\def\_{\textunderscore\allowbreak}#1}}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{2.3cm} >{\raggedright\arraybackslash}p{3.5cm} >{\raggedright\arraybackslash}p{3.7cm} >{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Group} & \textbf{Flag} & \textbf{Example request} & \textbf{What it configures} \\
+\midrule
+\multirow{3}{=}{\textbf{Shape retrieval}} & \flag{similar\_to\_artists} & ``something like X'' & genres of the reference artist as target; the artist itself is excluded \\
+\cmidrule[0.25pt](l){2-4}
+ & \flag{similar\_to\_songs} & ``songs like Y'' & tags of the reference track as target; the track itself is excluded \\
+\cmidrule[0.25pt](l){2-4}
+ & \flag{more\_by\_artist} & ``more by X'', ``songs by X that I would like'' & skips the Proposer; candidates come from the discography; limit per artist suspended \\
+\midrule
+\multirow{4}{=}{\textbf{Restrict}} & \flag{exclude\_artists} & ``no X'' & hard block of the artist in this turn \\
+\cmidrule[0.25pt](l){2-4}
+ & \flag{exclude\_genres} & ``no pagode'' & discards tracks with evidence of the genre \\
+\cmidrule[0.25pt](l){2-4}
+ & \flag{genres\_wanted} & ``only jazz'', ``a bit of jazz'' & target genres; hard filter if exclusive, ranking tilt if not \\
+\cmidrule[0.25pt](l){2-4}
+ & \flag{countries} & ``only Brazilian artists'' & target countries; hard filter if exclusive, locality bonus if not \\
+\midrule
+\multirow{2}{=}{\textbf{Shape exploration}} & \flag{wants\_novelty} & ``surprise me'' (request for novelty) & inverts affinity with the profile; removes the core artists \\
+\cmidrule[0.25pt](l){2-4}
+ & \flag{wants\_fresh} & ``something different'' (request for variety) & reinforces the exposure penalty; favors little-explored corners of the profile \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026).}
+\end{table}
+
+The Constraint Builder, a deterministic step, connects the flags to the following steps. It resolves the cited artists in MusicBrainz, including by alternative names, so that ``Beatles'' and ``The Beatles'' are the same artist. Last.fm complements the tags, and Discogs provides a short biography of the artist, with Last.fm as a fallback. The Builder also converts the requested countries into standardized codes and gathers related artists for ``something like X'' requests, one of the departures from the proposal recorded at the end of the chapter. From the user's memory, it reads the blocked tracks, the exposure counts and the balance of likes per artist. From this come the parameters of the Proposer, the filters, the ranking and the Writer.
+
+Besides the contradictions pointed out by the Planner, the Builder detects others in code. A ``more by X'' request for an artist excluded in the same turn, or for a genre or artist that the profile says to avoid by name, becomes a clarification question, without a search. In other overlaps, the exclusion prevails. A ``yes'' in the next turn repeats the request, releasing those terms for that request only.
+
+\section{Grounding in Catalogs}\label{sec:ancoragem}
+
+An LLM that generates candidates may invent tracks and artists, the hallucination seen in the background chapter. For this reason, the Proposer receives context retrieved from music sources, following the idea of RAG, also seen in the background chapter, and its suggestions go through catalog verification. This combination reduces the risk of delivering nonexistent tracks but does not guarantee correct matches.
+
+The first step is the proposal. On each request, the Proposer issues up to thirty pairs of artist and title. For this, it receives the genres and tags of the references, the constraints of the turn and the list of blocked tracks, which it cannot repeat. In ``something like X'' requests, it also receives related artists from MusicBrainz, Last.fm and Deezer. These names are labeled as optional, low-trust context: they are never candidates or proof that a track exists. The prompt asks for tracks already released, in the original version and easy to find in a catalog. If few tracks satisfy all the rules, the Proposer may return fewer than thirty, but it must not invent tracks just to reach that number.
+
+Next, each proposal is searched in parallel in the configured catalogs, by default Deezer, iTunes, YouTube Music and Spotify. The proposal only moves on when the artist and title match a real track in some catalog, according to the comparison rules detailed in the next chapter. The first search result is never accepted just because it comes first, and a proposal without a match is discarded. Thus, the catalog decides whether the track exists, not the LLM. The comparison accepts small differences in writing, such as capitalization, accents or an addition such as ``live'' or ``remastered'' in the title. This tolerance avoids losing real tracks, but it may link the proposal to another recording of the same song, such as a live version.
+
+The ``more by X'' request reaches verification by another path, without the Proposer. From the artist's official discography in MusicBrainz, the system removes blocked tracks, live versions, remixes and compilations and randomly draws up to thirty titles, so that repeated requests move through the discography. If the artist is not in MusicBrainz, the list comes from the most played tracks on Last.fm or Deezer, also randomly drawn, so that the order of popularity does not reach the user.
+
+Both paths respect the same block list. It gathers the tracks of the imported playlist and those already recommended, for 180 days, and the disliked tracks, with no time limit. This is the list sent to the Proposer and subtracted from the discography before the draw. A repetition that escapes the prompt is still blocked by the filter of already seen tracks.
+
+Finally, the confirmed tracks go through enrichment, which fetches the metadata used in the filters, the ranking and the justification. A track enriched before is read from the local cache, a copy stored in Sonora's database. The others query the sources in the order of Table~\ref{tab:enriquecimento}. The first source that provides a field fills it, with the origin recorded, and a field without a source stays empty, without being assumed.
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Enrichment sources, in query order.}
+\label{tab:enriquecimento}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{5.2cm}@{}}
+\toprule
+\textbf{Source} & \textbf{Fields} & \textbf{When it is used} \\
+\midrule
+MusicBrainz & genres and tags of the track and the artist, artist country, year and instruments & always, as the base \\
+\midrule
+Last.fm & tags & when tags are still missing \\
+\midrule
+Deezer & genres & when genre is still missing \\
+\midrule
+Discogs & genres, tags, year and instruments & when the track still has no genre after Deezer \\
+\midrule
+iTunes & broad genre & last, when no source provided a genre \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026).}
+\end{table}
+
+Since no source covers everything, this sequence of sources expands coverage and tolerates the failure of one of them.
+
+\section{Filtering and Ranking}\label{sec:filtragem}
+
+With the metadata in hand, the system decides which tracks can be delivered and in what order. First, the filters remove what the request or the profile forbids. Then, the ranking gives a score to each remaining track.
+
+The hard filters remove, without exception:
+\begin{itemize}
+\item tracks by artists excluded in the turn;
+\item tracks by artists on the avoid list;
+\item tracks by the reference artists of ``something like X'' requests;
+\item the reference track of ``songs like Y'' requests;
+\item in a request for novelty, tracks by the core artists of the profile.
+\end{itemize}
+
+The genre and country filters, on the other hand, only remove a track when there is evidence against it. In an exclusion such as ``no pagode'', from the turn or the profile, tracks whose metadata indicate pagode are removed. A track with no known genre stays, because missing data is more common precisely in the less known repertoire.
+
+In an exclusive request, such as ``only jazz'', tracks whose known genre is different are removed. A track without this data continues, marked as unverified, loses points in the ranking and can still be delivered.
+
+After the filters, the ranking scores each track with the terms of Table~\ref{tab:pesos}. Each term receives a value, usually from 0 to 1, which indicates how well the track meets that criterion. This value is multiplied by the weight of the term, and the results are added up. A track with a genre identical to the target, for example, adds 0.55 in the genre term; with half the similarity, it adds 0.275.
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Terms and weights of the deterministic ranking.}
+\label{tab:pesos}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3cm}>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Term} & \textbf{Weight} & \textbf{Value of the term} \\
+\midrule
+Genre & 0.55 & similarity to the target genres or, without them, to those of the profile; 0.5 (neutral) with no known genre and no genre request; zero with no known genre in a genre request \\
+\midrule
+Recency & 0.10 & 1 (full) up to 5 years after release, gradually falling to zero at 30 years; 0.5 (neutral) with no known year \\
+\midrule
+Locality & 0.10 & 1 if the artist's country is among those requested; zero if not \\
+\midrule
+Core artist & 0.10 & 1 if the artist is core in the profile; subtracts in a request for novelty \\
+\midrule
+Exposure & 0.15 (subtracts); 0.30 in a request for variety & how much the artist or genre of the track was recommended in the last 90 days \\
+\midrule
+Sentiment & 0.15 & balance of likes minus dislikes of the artist's tracks, full from three upwards and negative with more dislikes; positive balance ignored with novelty \\
+\midrule
+Variety bonus & 0.10 (fixed) & added, in a request for variety, when the track genre closest to the profile was not recommended in the last 90 days \\
+\midrule
+Penalties & 0.30 and 0.05 (subtract) & track not verifiable under an exclusive filter; track with no genre when there are excluded genres \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026).}
+\end{table}
+
+Some terms reduce the score instead of increasing it. Exposure and penalties always subtract. Sentiment is negative when the artist has more dislikes than likes. In a request for novelty, similarity to the profile and the core artist term also subtract, to move the list away from the known taste.
+
+The neutral value, 0.5, is halfway between the minimum and the maximum. Thus, missing data neither helps nor harms the track. The exception is an unknown genre in a request that mentions a genre: the term is worth zero, because nothing indicates that the track meets the request.
+
+The term with the greatest weight is genre, and what it measures depends on the request. With no genre requested, it measures similarity to the genres of the references or, without references, to those of the profile. With an exclusive request, it measures only similarity to the requested genres. With a non-exclusive request, 70\% of the term comes from the requested genres and 30\% from the profile.
+
+In a request for variety, such as ``something different'', two mechanisms act together. The weight of exposure doubles, which pushes what was recently recommended even further away. In addition, the track earns a fixed bonus of 0.10 when its genre closest to the profile has not been recommended in the last 90 days. Thus, the list stays within the user's taste but visits little-explored corners of the profile.
+
+The ranking has no randomness: the same inputs always produce the same order. In case of a tie, the track whose artist or genre was least recommended in the last 90 days wins. Finally, each artist keeps at most two tracks at the top of the list, and the others go to the end, except in the ``more by X'' request. The first fifteen tracks go on to the Writer.
+
+Popularity is not a term of the score. Instead of reordering in favor of less popular items, a strategy studied in the literature~\cite{ABDOLLAHPOURI19}, Sonora penalizes exposure and applies a second limit, different from the limit per artist: among the delivered tracks, at most two are by core artists of the profile. The tendency of LLMs to favor popular content, seen in the background chapter, remains in the Proposer, and the design seeks at least not to amplify it in the ranking. The verification chapter later discusses how to measure how much of it remains.
+
+The Writer chooses from one to five tracks among the fifteen candidates and writes a justification for each one. The prompt asks for it to be based on the metadata and the profile, without stating unverified genres or countries. The aim is an explanation based on features, which shows the user the attributes of the item linked to their profile~\cite{ZHANG20}.
+
+Next, output validation removes invalid choices, such as repeated tracks or tracks outside the list, and applies the limit on core artists, which only gives way when no other track remains. It then fills the slots up to five with the next tracks in the ranking, with a standard justification. If the Writer fails, all slots are filled by the ranking.
+
+Thus, the response contains five tracks whenever at least five candidates pass the filters. Fewer than that only happens when candidates are lacking, and then the Writer tells the user. Always delivering five tracks is a usability choice: each additional track is a chance for the user to react, and more reactions give the system more signals to adjust the following recommendations.
+
+\section{Taste Profile}\label{sec:perfil}
+
+The entire flow depends on the taste profile, built by one of the two paths in Figure~\ref{fig:geracao-perfil}: importing a playlist from Spotify, YouTube or Deezer, or a free-form description.
+
+\begin{figure}[H]
+\centering
+\scalebox{0.84}{\input{fig/diagramas/geracao_perfil}}
+\caption[Generation of the taste profile]{Generation of the taste profile: the imported playlist is enriched and deduplicated before the LLM generates the profile; the free-text description feeds the LLM directly.}
+\label{fig:geracao-perfil}
+\fonte{prepared by the author (2026).}
+\end{figure}
+
+The import applies to the profile the idea of RAG, seen in the background chapter. The system enriches each track read with metadata from MusicBrainz, Deezer, Last.fm and Discogs and removes repeated ones. Only then does an LLM read this evidence and write the profile, and the prompt asks it to mark as inference anything not supported by the metadata. The design also avoids cold start~\cite{SCHEIN02}, the lack of history that prevents recommendation, in both senses. Since the profile is required before the first conversation, a new user already arrives with their taste recorded. And since each track is evaluated by its metadata, not by who has already listened to it, a track that nobody has heard on Sonora can be recommended like any other.
+
+One call produces three parts. The profile text is the long form, used only in the automatic rewrite. The display text is the short summary shown to the user. The attributes gather genres, instruments, core artists, what to avoid and a summary aimed at recommendation. For genres and instruments, the prompt asks for terms from a controlled vocabulary, which code can compare with the track metadata. Generation runs in the background, as an asynchronous job, and the app follows its progress, because enriching a long playlist can take minutes. At the end, the user reviews the already saved profile, and each edit becomes a new version. This is the transparency of the interaction seen in the background chapter: the user understands and adjusts what the system knows about them.
+
+Once saved, the profile does not reach each step of the request in full; each one receives only the part it needs:
+\begin{itemize}
+\item the Planner reads only the display text, as context to understand the message;
+\item the Constraint Builder reads the attributes and delivers them to the other steps;
+\item the Proposer and the Writer receive the attributes and also the changes that the user has accepted since the last automatic rewrite, described below, because the summary aimed at recommendation is only redone in that rewrite.
+\end{itemize}
+
+Taste carries a different weight in each step. For the Proposer, it only breaks ties: the references of the request and the exclusive filters come first. In a request for novelty, the Proposer receives the taste as what it should move away from. The Writer uses the taste to justify each track, and the ranking uses the genres and the core artists.
+
+The avoid list blocks tracks in the hard filters and also appears in the instructions of the Proposer and the Writer. Because they are short lists, the attributes can be compared with the metadata by code and give the LLMs a small, controlled context.
+
+\section{Feedback Loop}\label{sec:feedback}
+
+The profile evolves with use. The user's actions change the following recommendations in three ways, described below.
+
+The first is reactions to tracks: like or dislike. The user reacts with the button on the recommendation card, with a sentence in the conversation, such as ``I loved the second one'', or in the library of tracks already recommended. Each recommendation stores a single reaction. A disliked track enters the block list and does not come back. In addition, each artist accumulates a balance: likes on their tracks add, and dislikes subtract. This balance is the sentiment term of the ranking, as seen earlier, and it applies from the very next request. Thus, tracks by a liked artist move up the list, and those by a disliked artist move down.
+
+The second is comments about taste, such as ``I don't like sertanejo anymore''. An LLM call prepares a proposed change to the profile, shown as a card. The chat is blocked until the user accepts, edits or rejects the proposal. Without this decision, nothing changes in the profile.
+
+The third is direct editing on the profile screen, saved immediately as a new version. In the same edit, the user can change the display text and the taste lists. The lines they write stay as written. When the text changes, an LLM call only identifies the terms that these lines add to or remove from the lists; if the user also changed a list by hand, their change prevails.
+
+The three ways converge on a consolidation, the automatic rewrite of the profile. It happens after 30 reactions or 5 accepted changes, by proposal or direct edit, counted since the previous automatic rewrite. An LLM call then rewrites the entire profile based on the current profile, the accepted changes and the liked and disliked tracks. Afterwards, the system reapplies the direct edits that the profile still shows, which preserves the changes the user wrote by hand.
+
+The avoid list stays the same as before the rewrite, because it only changes by explicit decision of the user. If they say ``I like pagode again'', the term leaves the list when they accept the proposal that removes it, not in the rewrite. The profile can therefore change without explicit confirmation, but only in this automatic rewrite and based on decisions the user has already made. Figure~\ref{fig:ciclo-feedback} summarizes the three ways and the automatic rewrite.
+
+\begin{figure}[H]
+\centering
+\input{fig/diagramas/ciclo_feedback}
+\caption[Feedback loop]{Feedback loop: comments about taste become proposals that the user decides on, direct edits create a new version of the profile and reactions to tracks act on blocking and ranking; accumulated, they all lead to the automatic rewrite of the profile.}
+\label{fig:ciclo-feedback}
+\fonte{prepared by the author (2026).}
+\end{figure}
+
+\clearpage
+\section{Departures from the Proposal}\label{sec:desvios}
+
+The construction followed the proposal in its general form, with four departures.
+
+The first concerns feedback. The proposal rewrote the profile on each reaction and did not use reactions in the ranking. The system does the opposite. Each reaction changes, from the very next request, the score of the artist's tracks: likes increase it, and dislikes reduce it. The profile only goes through the automatic rewrite, after 30 reactions or 5 accepted changes. Rewriting on each click would require one LLM call per reaction, make each response slower and more expensive and make the profile fluctuate all the time.
+
+The second concerns similar artists. The proposal discarded the lists of the external APIs, ordered by popularity. The system passes them shuffled to the Proposer, so that the order of popularity carries no weight, as optional, low-trust context. This is because grounding only in genres proved imprecise.
+
+The third concerns the exclusive filter, as in ``only jazz''. The proposal discarded every track with no known genre. The system only penalizes such a track, for the same reason as in genre exclusions: missing data is more common in the less known repertoire, which the filter would eliminate without evidence.
+
+The fourth concerns the diversity of the list. The proposal expected that searching several catalogs would vary the tracks delivered. In practice, the catalogs only confirm the tracks that the Proposer suggests, and the same track found in two of them counts once. For this reason, diversity comes from the limit of two tracks per artist, the limit on core artists and the exposure penalty.

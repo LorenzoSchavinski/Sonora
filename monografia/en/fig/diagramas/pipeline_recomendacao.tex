@@ -1,0 +1,77 @@
+% Pipeline of a Sonora recommendation request, from message to response.
+\begin{tikzpicture}[
+  node distance=3mm,
+  every node/.style={font=\small, text width=6.5cm,
+    execute at begin node={\hyphenpenalty=10000 \exhyphenpenalty=10000 \spaceskip=0.25em \xspaceskip=0.25em }},
+  lado/.style={text width=3.1cm},
+  nota/.style={draw=none, fill=none, align=center, font=\scriptsize, text width=},
+  marca/.style={circle, fill=orange, draw=orange!45!black, semithick, inner sep=0pt,
+    minimum size=3mm, text width=}
+]
+  \node[es] (msg) {\textbf{User message}\\
+    {\scriptsize \texttt{POST /api/recommendations}; the route loads the profile and the conversation\par}};
+  \node[llm, below=of msg] (plan) {\textbf{Planner}\\
+    {\scriptsize reads message, history, profile summary and recent recommendations; returns action and flags\par}};
+  \node[etapa, below=of plan] (reg) {\textbf{Recording of reactions and rewrite}\\
+    {\scriptsize saves the reactions given in the message; at the limit, rewrites the profile (LLM call)\par}};
+  \node[etapa, below=of reg] (constr) {\textbf{Constraint Builder}\\
+    {\scriptsize flags become parameters; resolves artists in MusicBrainz; gathers similar artists and memory\par}};
+  \node[llm, below=of constr] (prop) {\textbf{Proposer}\\
+    {\scriptsize proposes candidate tracks by name\par}};
+  \node[etapa, below=of prop] (verif) {\textbf{Catalog verification}\\
+    {\scriptsize parallel search in Deezer, iTunes, YouTube Music and Spotify; tracks without a confirmed match are discarded\par}};
+  \node[etapa, below=10.5mm of verif] (vistas) {\textbf{Filter of already seen tracks}\\
+    {\scriptsize removes disliked tracks and those imported or recommended in the last 180 days\par}};
+  \node[etapa, below=of vistas] (enriq) {\textbf{Metadata enrichment}\\
+    {\scriptsize cache, MusicBrainz, Last.fm, Deezer, Discogs and iTunes; the first source fills each field\par}};
+  \node[etapa, below=of enriq] (gates) {\textbf{Hard filters}\\
+    {\scriptsize discard candidates that violate blocks, exclusions, the avoid list (genres and artists) or genre and country constraints\par}};
+  \node[etapa, below=7mm of gates] (rank) {\textbf{Ranking}\\
+    {\scriptsize weighted scoring, sensitive to flags and feedback\par}};
+  \node[llm, below=of rank] (red) {\textbf{Writer}\\
+    {\scriptsize chooses one to five tracks and justifies each one; without candidates, explains the cause\par}};
+  \node[etapa, below=of red] (valid) {\textbf{Output validation}\\
+    {\scriptsize removes duplicates and tracks outside the candidate set; fills up to five tracks from the ranking\par}};
+  \node[es, below=of valid] (saida) {\textbf{Justified recommendations}\\
+    {\scriptsize single JSON response with the tracks and the text\par}};
+
+  \begin{scope}[on background layer]
+    \node[grupo, inner xsep=4.5mm, fit={([yshift=2mm]vistas.north) (vistas) (enriq) (gates)}] (cand) {};
+  \end{scope}
+  \node[nota, fill=white, align=left, inner sep=1.5pt, anchor=west] (rotulo)
+    at ([xshift=1mm]cand.north west) {filtering and enrichment};
+
+  \node[es, lado, left=5mm of reg] (outras) {\textbf{Other actions}\\
+    {\scriptsize clarification question, profile update or conversation; they end the turn\par}};
+  \node[perfil, lado, below=4mm of outras] (perf) {\textbf{Taste profile}\\
+    {\scriptsize \tikz[baseline=-0.6ex]{\node[marca, minimum size=2.4mm] {};}~the Planner receives the display text;
+    each marked step receives only the relevant attributes (summary, genres, core artists,
+    instruments, avoid, recent changes), extracted by the Constraint Builder\par}};
+  \node[es, lado, right=7mm of reg] (conflito) {\textbf{Clarification question}\\
+    {\scriptsize conflict with exclusions or with the avoid list; ends the turn\par}};
+  \node[etapa, lado, right=7mm of prop] (disco) {\textbf{Artist discography}\\
+    {\scriptsize MusicBrainz; if the artist is not there, Last.fm or Deezer\par}};
+  \node[dados, lado, anchor=south west] (persist) at ([xshift=12mm]saida.south east)
+    {\textbf{Asynchronous persistence}\\
+    {\scriptsize outbox queue saves recommendations and cache in the background\par}};
+
+  \foreach \n in {plan, constr, prop, gates, rank, red, valid}
+    \node[marca] at ([shift={(3.6mm,-3.3mm)}]\n.north west) {};
+
+  \foreach \a/\b in {msg/plan, plan/reg, reg/constr, constr/prop, prop/verif, verif/vistas,
+                     vistas/enriq, enriq/gates, gates/rank, rank/red, red/valid, valid/saida}
+    \draw[seta] (\a) -- (\b);
+
+  \draw[seta, dashed] (reg) -- (outras);
+  \draw[seta, dashed] (constr.east) -- ++(3.5mm,0) |- (conflito.west);
+  \draw[seta, dashed] (constr.east) -| (disco.north);
+  \node[nota, anchor=south west, inner sep=1pt]
+    at ([xshift=7mm, yshift=1mm]constr.east) {\texttt{more\_by\_artist}};
+  \draw[seta, dashed] (disco.south) |- (verif.east);
+  \draw[seta, dashed] (valid.east) -- ++(5mm,0) |- (red.east)
+    node[nota, pos=0.25, anchor=west] {no candidates};
+  \draw[seta, dashed] (saida.east) -- (saida.east -| persist.west);
+
+  \node[nota, below=3mm of saida] (legenda)
+    {Steps in blue: LLM calls \textbullet{} other steps: deterministic};
+\end{tikzpicture}

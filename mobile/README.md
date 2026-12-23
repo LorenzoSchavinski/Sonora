@@ -1,5 +1,7 @@
 # sonora mobile
 
+[English version](README.en.md)
+
 Cliente Flutter do Sonora, o app de recomendação musical conversacional.
 Plataformas: Android e iOS, a partir do mesmo código.
 

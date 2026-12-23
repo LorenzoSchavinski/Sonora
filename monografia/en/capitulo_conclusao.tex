@@ -1,0 +1,59 @@
+\chapter{Conclusion}\label{cap:conclusao}
+
+This work started from the question of how to design a conversational and hybrid music recommender that suggests and justifies tracks based on a natural-language profile and seeks to mitigate popularity bias and hallucination. The answer built is Sonora. This chapter revisits the objectives, states the limits, summarizes the contributions and points to future work.
+
+\section{Objectives Revisited}\label{sec:conc-objetivos}
+
+Each objective is revisited below based on the conclusions of the hypotheses, seen in the previous chapter.
+
+\textbf{Specific objective 1: conversational architecture.} Met (Q1), with 82.4\% of Planner calls correct against the target of 80\%, and with reservations about follow-up questions and the country inherited from the profile.
+
+\textbf{Specific objective 2: catalogs and enrichment.} Met (Q2 and Q3): all delivered tracks were resolved in a catalog, and the matching errors were only about version. Provenance is recorded, and question Q3 was partially confirmed: the production prompt made fewer errors than the simple one. The gain from metadata, however, depends on the quality of the tags, which are sometimes wrong.
+
+\textbf{Specific objective 3: Android and iOS app in Flutter.} Met in construction and in the automated tests: the app offers the conversation, the editable profile, audio previews when the catalog provides them and a justification for each track.
+
+\textbf{Specific objective 4: evaluation with users.} Met (Q4). In the usability test with five participants, the mean SUS score~\cite{BROOKE96} was 91.0, above the reference of 68. Willingness to keep using Sonora had a mean of 4.4 out of 5.
+
+\textbf{General objective.} Met in construction. The measured gain is that no nonexistent tracks are delivered. In contrast, the LLM used by Sonora, when used alone, cited about one track in ten that was not found in the databases consulted. Mitigating popularity bias remained a design intention (Q5).
+
+\section{Limitations}\label{sec:conc-limitacoes}
+
+The limits of the experiments restrict the scope of the conclusions; those of the deployed system restrict its use.
+
+\subsection{Limits of the empirical experiments}\label{sec:conc-limites-experimentos}
+
+The verification chapter details these limits. The main one is the use of a single real test profile, which prevents the results from being generalized to other repertoires. The LLM generation parameters, such as temperature, were also not varied, and another configuration may lead to other results. In the evaluation with users, the group was small, close to the author and had no defined tasks, which prevents the SUS score from being generalized.
+
+\subsection{Limits of the deployed system}\label{sec:conc-limites-sistema}
+
+The following limits do not change the measured results, but they restrict the use of Sonora outside a controlled demonstration.
+
+\textbf{Data sent to third parties.} The text of the profile is sent to the external LLM providers and to DeepL, which translates it for display. Its handling then depends on the policies of each service.
+
+\textbf{Spotify import.} The tracks of a Spotify playlist are read from the public embed page, not from an official API. A change to that page may break the import without warning.
+
+\textbf{Simultaneous use.} The rate limits of the providers and catalogs apply to the entire server. With several users at the same time, latency may increase. In addition, external metadata may arrive late or not at all, and the recommendation loses the information it would bring.
+
+\textbf{Expired previews.} The system does not renew the addresses of the audio previews. In old conversations, previews may stop playing, because the addresses provided by Deezer expire.
+
+\textbf{One intent per message.} In a message that mixes a preference and a request, such as ``I love Iron Maiden, remember that, and recommend me some music'', only one part is handled. In general, the system recommends and does not save the preference; the workaround is to send the two things separately.
+
+\section{Contributions}\label{sec:conc-contribuicoes}
+
+The first contribution is Sonora itself, a conversational recommender that separates what the LLM decides from what the code decides. The LLM interprets, proposes and justifies; the code verifies matches in real catalogs, with its own comparison rules, and filters, ranks and validates. This division made the steps observable and allowed them to be verified separately in the verification chapter.
+
+The second is a taste profile in natural language, visible and editable, generated from enriched metadata. Changes suggested by the conversation only enter the profile with the user's confirmation. The exception is the automatic rewrite, applied without confirmation, but which the user can edit afterwards.
+
+\section{Future Work}\label{sec:conc-futuros}
+
+Future work addresses weaknesses observed in the verification and in the deployed system:
+\begin{itemize}
+\item improve the Planner's ability to ask follow-up questions, or replace the Planner's LLM with a structured decision model, such as Jev~\cite{TYPESAFE26}, which does not generate text and only classifies and routes;
+\item distinguish versions in the catalog comparison, so that live recordings, remixes and acoustic versions do not replace the proposed version;
+\item expand enrichment coverage for little-known artists;
+\item train or fine-tune a language model specialized in music knowledge, to expand what the system knows about artists and genres without depending only on external sources;
+\item reduce popularity bias, which was not mitigated in question Q5. One option is personalized re-ranking in favor of less popular items, studied by Abdollahpouri et al.~\cite{ABDOLLAHPOURI19}. In Sonora, popularity would be measured by the artist's number of listeners on Last.fm. The popularity measurement would then be repeated to check the effect;
+\item renew the addresses of the audio previews, so that they keep playing in old conversations.
+\end{itemize}
+
+In short, an LLM can conduct music recommendation through conversation without delivering unresolved tracks, as long as the code verifies each one in real catalogs. In a small group of users, the app was rated as easy to use, but the justifications still need to help more in the decision to listen.

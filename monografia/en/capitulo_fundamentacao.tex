@@ -1,0 +1,83 @@
+\chapter{\label{chap:fund}Theoretical Background}
+
+This chapter presents the concepts on which the design of Sonora is based. It starts with classic recommendation and moves on to music and popularity bias. It then covers conversation, LLMs, RAG, explanation and evaluation.
+
+\section{Recommender Systems: Foundations and Taxonomy}\label{sec:sr-fundamentos}
+
+A Recommender System (RS) helps users when there are too many options to examine one by one. It estimates how much each person would like items they do not yet know and suggests the most promising ones. Aggarwal~\cite{AGGARWAL16} describes the main families as collaborative filtering, content-based filtering, knowledge-based recommendation and hybrid approaches.
+
+Collaborative Filtering (CF) recommends based on the behavior of similar users: if two people liked the same items, what one approved tends to interest the other. It does not need descriptions of the content, but it requires a lot of usage data to be accurate~\cite{AGGARWAL16}.
+
+Content-Based Filtering (CBF) recommends items whose attributes, such as genre or artist, resemble those of items the user has already liked. Since it does not depend on other users, it handles new items well~\cite{AGGARWAL16}. On the other hand, it tends to repeat the same type of suggestion, which limits discovery~\cite{ADOMAVICIUS05}.
+
+Knowledge-based recommendation starts from what the user explicitly asks for. The system combines item attributes with domain rules to find what meets the stated need, and it therefore works even with little data about the user~\cite{BURKE02}. However, it rarely discovers unexpected tastes, because it only suggests associations foreseen in the knowledge base~\cite{BURKE02}.
+
+Hybrid systems combine more than one approach to compensate for the weaknesses of each~\cite{BURKE02}. Sonora combines content and knowledge: it crosses explicit taste signals, written in natural language in the user's profile, with track metadata.
+
+\section{Music Metadata and Cold Start}\label{sec:sr-conhecimento}
+
+Knowledge-based recommendation depends on structured information about the items~\cite{AGGARWAL16}. In music, this information is the metadata of each track, such as genre, artist, country of origin, year and instrumentation.
+
+An important source of metadata is social tags, free-form labels that listeners apply to artists, albums and tracks. The set of these tags is called a folksonomy~\cite{LAMERE08} and records aspects missing from editorial genre, such as mood and listening context. Its limit is uneven coverage: popular artists receive many tags, while new or niche artists receive few. For this reason, Sonora combines several databases, as detailed later.
+
+Metadata also addresses the cold-start problem, a situation in which items that nobody has rated yet must be recommended~\cite{SCHEIN02}. Without history, collaborative filtering cannot act, but the attributes of the item still allow similarities to be estimated. The problem also affects new users.
+
+\section{Music Recommendation and Popularity Bias}\label{sec:musica-vies}
+
+Schedl et al.~\cite{SCHEDL18} highlight characteristics specific to the music domain. One is the size of the catalog: streaming services offer tens of millions of tracks. Another is the strong cultural mark on taste, with preferences that, in some countries, are far from the global mainstream.
+
+Popularity in this catalog is very uneven. Celma~\cite{CELMA08} describes the long tail: a few artists concentrate most of the plays, while a huge number of niche artists receive little attention. Helping listeners discover good items in this tail is one of the goals of recommendation.
+
+Chen et al.~\cite{CHEN23} define popularity bias as the tendency to recommend popular items even more often than their popularity would justify. The bias worsens over time, because models learn from usage data that reflects what has already been shown. Popular items appear more, receive more attention and are recommended again, a cycle the authors call the Matthew effect. In music, the result is less exposure for niche repertoires~\cite{CELMA08}.
+
+The literature proposes three lines of mitigation:
+
+\begin{itemize}
+\item \textbf{Calibration:} the list should reflect the user's interests in their proper proportions~\cite{STECK18}. Someone who listens to seventy percent rock and thirty percent jazz, for example, should receive a mix close to that.
+\item \textbf{Novelty and diversity:} novelty is how much an item differs from what the user already knows, and diversity is how much the items in a list differ from each other. Items with high novelty usually come from the long tail~\cite{VARGAS11}.
+\item \textbf{Personalized re-ranking:} the list is reordered to promote long-tail items according to how much each user tolerates moving away from what is popular~\cite{ABDOLLAHPOURI19}.
+\end{itemize}
+
+\section{Conversational Recommender Systems}\label{sec:crs}
+
+Traditional recommender systems receive a profile and return a list in a single step. Jannach et al.~\cite{JANNACH21} define conversational systems as those that help users achieve recommendation goals through a multi-turn dialogue. Preferences are learned throughout the conversation, which helps when users do not yet know exactly what they want. The authors point to mixed initiative as the most common form: the system asks questions, and the user can also redirect the conversation.
+
+Christakopoulou et al.~\cite{CHRISTAK16} treat recommendation as an interactive process, similar to a human recommender. They show that, for new users, a few well-chosen questions already improve the result compared with a static model.
+
+Sonora adopts multi-turn dialogue but asks little. A vague request receives a recommendation, and the profile fills in what is missing. The system only asks back when it faces a contradiction, within the request itself or with the profile, or a request that cannot be fulfilled, as detailed later.
+
+\section{LLMs in Music Recommendation: Potential and Challenges}\label{sec:llms}
+
+According to Wu et al.~\cite{WU24}, large language models (LLMs) expand semantic understanding of preferences, contextual reasoning and text generation in recommender systems. In music, they allow users to describe their taste in free text instead of choosing genres from a list. They also make it possible to explain each recommendation in natural language and to refine the request during the conversation.
+
+Using the LLM alone to recommend, however, has serious limitations. The main one is hallucination, defined by Ji et al.~\cite{JI23} as generated content that is nonsensical or unfaithful to the provided source. In music recommendation, it appears as the invention of tracks and artists that do not exist~\cite{EPUREMUSIC25}. The same authors add to this risk the knowledge cutoff date, meaning that the model does not know what was released after its training. They also add non-deterministic answers, which change each time the same request is run.
+
+There is also a problem of accuracy and bias. Gagliano et al.~\cite{GAGLIANONL25} used listening data from real users to compare an LLM with a classic collaborative filtering model, matrix factorization. The task was to rank candidate artists. The LLM had lower accuracy and did better for those who listen to popular artists, a pattern absent from the classic model. The LLM is therefore less accurate precisely for the niche audience that this work also wants to serve. A likely origin of this bias is training, in which the LLM probably encountered popular content more often~\cite{LICHTENBERG24}.
+
+The use of LLMs also requires two practical precautions. The first is the output format. The system needs to read defined fields, such as artist and title. It therefore asks the model for a response in a fixed format, usually JSON. Constraining generation to a grammar guarantees this structure~\cite{GENG23}. Even so, the response is checked before use.
+
+The second is prompt injection. Since the LLM reads instructions and data in the same text, commands hidden in retrieved data can divert the behavior of the model~\cite{GRESHAKE23}. The same risk applies to text typed by the user. One mitigation is to place this text in a delimited block and remove from it any marks similar to the delimiters, so that it cannot pass as an instruction. No mitigation is complete, and for this reason important decisions are not left to the LLM alone.
+
+For these reasons, the LLM does not recommend on its own in Sonora: it acts within defined flows, and the code checks its choices, as detailed later.
+
+\section{RAG and Grounding}\label{sec:rag}
+
+Retrieval-Augmented Generation (RAG) tackles hallucination. Lewis et al.~\cite{LEWIS20} define it as the combination of the model's internal knowledge with an external source, consulted through retrieval. The model first searches for real evidence and then generates the text based on it. The authors show that this method produces more factual answers than those of a model that uses only its internal memory. According to the survey by Gao et al.~\cite{GAO23}, supporting generation with external knowledge reduces factually incorrect content.
+
+Sonora uses a variant in which verification comes after the proposal. The LLM proposes tracks with the support of some retrieved context, such as the genres and tags of the references in the request, and the code verifies them in the catalogs. Another LLM call chooses among the confirmed tracks and writes the justifications. Liu et al.~\cite{LIULLMERS24} describe LLM-enhanced recommender systems (LLMERS), in which the LLM improves a conventional recommender instead of replacing it. In these systems, however, the LLM is not called at recommendation time. Sonora keeps the idea of support but calls the LLM on every request, during the conversation. In the taxonomy of Lin et al.~\cite{LIN25}, it controls the flow (Planner), generates items without a prior set of candidates (Proposer) and writes the justifications. The catalog verification of each item and the final re-ranking are done in code.
+
+\section{Explainability and Transparency}\label{sec:explicabilidade}
+
+Zhang and Chen~\cite{ZHANG20} define explainable recommendation as one that, besides suggesting an item, clarifies why it was suggested. Good explanations increase transparency, trust and user satisfaction.
+
+In a conversational system, what matters most is the transparency of the interaction: that users understand the result and can adjust it. Sonora seeks this in two ways. The first is a taste profile in natural language, visible and editable, in which users correct what the system understood by removing one genre or adding another. Gagliano et al.~\cite{GAGLIANONL25} point out that these profiles can be read and edited, which gives users control over the recommendations.
+
+The second is to justify each recommendation by the attributes that the track shares with the user's taste, such as tags or genres~\cite{LAMERE08}.
+
+\section{Evaluation of Recommender Systems}\label{sec:avaliacao-sr}
+
+A recommender system can be evaluated offline or with users. Offline evaluation compares the outputs of the system with a known reference~\cite{RICCI11}. The reference can be a set of items consumed by the user and hidden from the system, to see whether it recovers them. It can also be an objective check, such as confirming whether each recommended track is found in a catalog. Popularity can be measured in the same way, by the percentile of each item in a reference collection. This type of evaluation does not need real users and allows many variants of the system to be compared at low cost~\cite{RICCI11}.
+
+Evaluation with users measures what the reference cannot reach: whether people find the system useful and easy to use. A common instrument is the System Usability Scale (SUS), a ten-item questionnaire that results in a score from 0 to 100~\cite{BROOKE96}. It is often accompanied by statements on a Likert scale, a scale of agreement in points from strongly disagree to strongly agree, with which users indicate how much they agree about the usefulness of the recommendations and their willingness to keep using the system.
+
+The two forms complement each other. Offline evaluation does not capture satisfaction: an accurate list may be obvious and not very useful~\cite{MCNEE06}. Evaluation with users captures this perception but requires more effort and depends on subjective answers. For music recommenders with LLMs, Epure et al.~\cite{EPUREMUSIC25} argue that accuracy metrics are not enough and that explicit signals must be collected from users.

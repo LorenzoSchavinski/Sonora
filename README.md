@@ -1,5 +1,7 @@
 # Sonora
 
+[English version](README.en.md)
+
 Trabalho de Conclusão de Curso em Sistemas de Informação (PUCRS), de Lorenzo
 Schavinski Eulalio de Souza, orientado por Michael da Costa Móra. A monografia
 está em [`monografia/monografia.pdf`](monografia/monografia.pdf), com o
@@ -9,6 +11,14 @@ Sistema de recomendação musical conversacional. O usuário descreve seu gosto 
 linguagem natural ou importa uma playlist pública (Spotify, YouTube Music ou
 Deezer); o Sonora gera um perfil de gosto persistente e, a cada mensagem do chat,
 responde com faixas verificadas em catálogos reais e ranqueadas de acordo com esse perfil.
+
+O sistema usa a Geração Aumentada por Recuperação (RAG) de duas formas:
+
+- **RAG padrão, ao importar uma playlist:** cada faixa é enriquecida com metadados do
+  MusicBrainz, do Deezer, do Last.fm e do Discogs, e só então a LLM escreve o perfil
+  de gosto com base nesses dados.
+- **Variante de RAG, ao propor músicas:** a LLM recebe contexto buscado em fontes
+  musicais, propõe as faixas, e cada uma é verificada nos catálogos antes de aparecer.
 
 Backend em FastAPI com SQLAlchemy assíncrono sobre SQLite. O cliente é o app
 Flutter em `mobile/`.

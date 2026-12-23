@@ -1,0 +1,51 @@
+\chapter{\label{chap:relacionados}Related Work}
+
+This chapter compares Sonora first with commercial streaming services and then with academic work. The comparison criteria appear in Table~\ref{tab:relacionados-academicos}, at the end of the chapter.
+
+\section{\label{sec:streaming}Existing Streaming Systems}
+
+The major streaming services already recommend music at scale. Table~\ref{tab:comparativo-2026-10}, in Appendix~\ref{anx:comparativo-2026-10}, compares their documented features with those of Sonora in October 2026 and records the changes since March 2026, when the first survey was carried out.
+
+In most of these features, the user profile is implicit, that is, built from listening behavior. Two exceptions are partial. On Pandora, users choose a seed track or artist to create a station and indicate whether or not they liked each track, with a reaction similar to Sonora's~\cite{PANDORAHELPSTATION}. On Deezer, they adjust genres in Flow Tuner~\cite{DEEZERTUNER26}.
+
+In 2026, several services began to accept conversational requests. Amazon Music offers dialogue with Alexa+ in its app, confirmed in public sources only in the United States~\cite{AMAZONALEXA25}. YouTube Music announced an expanded version of Ask Music~\cite{YOUTUBEMUSIC26}. Apple Music launched Playlist Playground, in beta in the United States and in English, which builds a playlist from a described mood, genre, activity or era~\cite{APPLEPLAYGROUND26}. Spotify went further, with three separate features, all still in the testing phase (beta).
+
+The first is Prompted Playlist, tested since December 2025. Users describe a mood or situation in text, and Spotify builds a playlist with a sentence explaining each track~\cite{SPOTIFYPROMPTEXP26}. The second is Taste Profile, announced in March 2026. It shows Spotify's summary of the user's taste, which the user can adjust through requests. The feature started in New Zealand~\cite{SPOTIFYTASTE26} and reached the United States in September~\cite{SPOTIFYTASTEUS26}. The third is Talk to Spotify, launched in July. It is a text or voice chat that plays music, adjusts the selection and answers questions about artists~\cite{SPOTIFYTALK26}.
+
+Together, these features come close to Sonora, which brings together in a single flow the conversational request, the profile editable in natural language and the justification for each track. Even so, there are four differences. First, Taste Profile shapes the home screen of the Spotify app~\cite{SPOTIFYTASTEUS26}. In Sonora, the profile guides every recommendation and is rewritten based on the user's reactions. A change suggested in the conversation only enters the profile after the user accepts it. Second, Spotify's documentation does not say what evidence supports the justifications in Prompted Playlist. Sonora's come from metadata enriched from several sources, with the origin of each field recorded. Third, in Sonora, what the profile says to avoid is blocked by filters in the code and does not depend only on the LLM. Finally, each service recommends only from its own catalog, by design. Sonora verifies the proposals in several catalogs, and each track opens in the music service chosen by the user, when that service has it.
+
+\section{Academic Work}
+
+In academia, the closest work deals with music recommendation with LLMs, conversational recommendation and the use of LLMs in recommender systems.
+
+Gagliano et al.~\cite{GAGLIANONL25} also use natural-language taste profiles to recommend music with LLMs. The study, however, uses the LLM to rank candidate artists that are already given, without having it propose new items. Epure et al.~\cite{EPUREMUSIC25} discuss the challenges of music recommendation with LLMs, such as hallucination. Both motivate Sonora's catalog verification, detailed later.
+
+In conversational movie recommendation, He et al.~\cite{HE23} show that LLMs suggest items outside the catalog and favor popular items. This is the closest motivation for Sonora's catalog verification and for its measures against popularity bias.
+
+Classic conversational systems recommend from a closed set of items, so grounding in a catalog is not a problem for them. The problem arises when an LLM generates the items freely, as in He et al. Sonora combines conversation with this grounding.
+
+Peng et al.~\cite{PENGSURVEY25} review recommenders based on LLM agents. An autonomous agent plans and chooses its own actions~\cite{WANG24}. A workflow, in contrast, executes fixed steps defined in code~\cite{ANTHROPIC24}. Sonora is a workflow, as detailed later.
+
+Table~\ref{tab:relacionados-academicos} compares the implemented systems. In it, ``Measures'' indicates that the source quantifies the problem without proposing a measure against it, and ``Not applicable'' indicates that the aspect is not part of the task studied. The other works are left out of the table because they discuss the field without describing a system of their own.
+
+\begin{table}[H]
+\centering
+\caption{\label{tab:relacionados-academicos}Central aspects described by the closest academic systems and by this work.}
+\renewcommand{\arraystretch}{1.15}
+\footnotesize
+\renewcommand\cellalign{cc}
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{3.0cm} *{5}{>{\centering\arraybackslash}X}}
+\toprule
+\textbf{System} & \makecell{\textbf{Catalog}\\\textbf{verification}} & \makecell{\textbf{Measures}\\\textbf{against}\\\textbf{pop. bias}} & \makecell{\textbf{Editable}\\\textbf{natural-}\\\textbf{language}\\\textbf{profile}} & \makecell{\textbf{Justification}\\\textbf{per item}} & \makecell{\textbf{Conver-}\\\textbf{sational}} \\
+\midrule
+Gagliano et al. & Not applicable & Measures & Yes & No & No \\
+\midrule
+He et al. & Measures & Measures & No & No & Yes \\
+\midrule
+\textbf{This work} & \textbf{Yes} & \textbf{Yes (artist concentration)} & \textbf{Yes} & \textbf{Yes} & \textbf{Yes} \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026), based on \cite{GAGLIANONL25} and on \cite{HE23}.}
+\end{table}
+
+None of the systems cited, commercial or academic, combines track verification in multiple catalogs, measures against popularity bias, an editable natural-language profile and a justification for each track. Sonora combines these elements in a continuous conversational app for Android and iOS. Its measures against the bias, described later, seek to reduce the concentration of recommendations on certain artists.

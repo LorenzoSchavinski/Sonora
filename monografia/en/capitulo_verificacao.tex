@@ -1,0 +1,383 @@
+\chapter{Verification}\label{cap:verificacao}
+
+This chapter verifies whether Sonora meets the objectives described earlier: interpreting requests, verifying tracks in catalogs with the provenance of the metadata, offering an Android and iOS app and evaluating it with users. Specific objectives 1, 2, 3 and 4 and the intention of mitigating popularity bias become five questions, from Q1 to Q5.
+
+Objective 3, building the app, does not have a question of its own, because it is a construction objective. The app described in the previous chapter and its automated tests demonstrate it. Q4 evaluates this app with users and therefore addresses objectives 3 and 4.
+
+The questions use the two forms of evaluation seen earlier: offline, with a known reference, and evaluation with users.
+
+In three questions, the right answer is known in advance. This right answer is called the ground truth. In Q1, the ground truth is the labels with the expected action and flags, written before the Planner ran. In Q2, it is the existence of the track in real catalogs. In Q3, it is the external sources that confirm or do not confirm each claim in the profile.
+
+The other two questions do not have a known right answer. Q4 depends on the opinion of users. Q5 compares Sonora with an LLM used alone, and neither side serves as an answer key. For this reason, the conclusions of these two questions are weaker, as the limitations at the end of the chapter show.
+
+\section{Method}\label{sec:verif-metodo}
+
+The method defines what each question verifies and the conditions common to the measurements. How each question is measured appears later, next to its result.
+
+\subsection{Questions and hypotheses}\label{sec:verif-questoes}
+
+Table~\ref{tab:verif-questoes} links each question to an objective and presents the hypothesis to be verified. It also indicates the evidence used and the reference with which this evidence is compared. Questions Q1 and Q2 have numerical targets, presented later with the method of each one. In the discussion, at the end of the chapter, each hypothesis receives a conclusion: confirmed, partially confirmed, not confirmed or pending.
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Verification questions, with the hypothesis, the evidence and the type of reference of each one.}
+\label{tab:verif-questoes}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.6cm}>{\raggedright\arraybackslash}p{1.3cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{3.1cm}@{}}
+\toprule
+\textbf{Q} & \textbf{Obj.} & \textbf{Hypothesis} & \textbf{Evidence} & \textbf{Reference} \\
+\midrule
+Q1 & 1 & In the labeled requests, the Planner's output passes the action and flag checks in most calls. & Planner measurement & expected labels \\
+\midrule
+Q2 & 2 & Every delivered track was resolved in a catalog by the system's comparison rules, and most of the LLM's proposals resolve without violating the structural rules. & Proposer measurement & resolution in real catalogs; structural rules \\
+\midrule
+Q3 & 2 & Enrichment records provenance and exposes the gaps. Beyond the objective, it is examined whether metadata reduces wrong claims in the profile. & enrichment code; profile experiment & external sources, by sampling \\
+\midrule
+Q4 & 3 and 4 & Users rate the usability and the justifications favorably and declare themselves willing to use the system. & questionnaire; usability test with SUS & user responses \\
+\midrule
+Q5 & general & Sonora delivers tracks by less popular artists than an LLM used alone, on the same requests, which would indicate mitigation of popularity bias. & offline popularity measurement & LLM used alone, on the same requests \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026), based on the objectives of the work.}
+\end{table}
+
+\subsection{Measurement conditions}\label{sec:verif-condicoes}
+
+The bench measurements run without users, with the LLMs configured in Sonora, described in the implementation chapter. The Planner, Proposer and popularity measurements use a single real test profile, centered on Japanese music and metal. The evaluation with users combines a questionnaire and a test with the app.
+
+Besides the measurements, automated tests check rules with a known result, such as routes, catalogs and persistence. Simulated substitutes take the place of the LLMs and catalogs, so the tests do not measure the quality of the recommendations. The 684 backend tests and the 87 app tests pass on the most recent version of the Sonora code.
+
+\section{Measurements and Results}\label{sec:verif-resultados}
+
+Each subsection deals with one question, in the order of the hypothesis table. First, it says what is measured and why; then, how it was measured; finally, it presents the result.
+
+\subsection{Interpreting intent (Q1)}\label{sec:verif-res-intencao}
+
+The measurement verifies whether the Planner understands the request. It matters because the action and flags it chooses guide all the following steps.
+
+For 36 requests, the expected action and flags, such as requested genre, artist to exclude and country, were written before the run. Each request ran three times, for a total of 108 calls. A call is correct when the action and all the checked flags match what was expected, and an unreadable output counts as an error. The target was 80\% of calls correct.
+
+Of the Planner's 108 calls, 89 (82.4\%) got the action and all the checked flags right, above the target. Table~\ref{tab:verif-acoes} shows how often the action was correct, broken down by expected action.
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Planner correctness by expected action, over the three runs.}
+\label{tab:verif-acoes}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}p{4.6cm}@{}}
+\toprule
+\textbf{Expected action} & \textbf{Correct action} & \textbf{Output in the errors} \\
+\midrule
+Recommend (\texttt{recommend}) & 86 of 87 & unreadable output (1) \\
+\midrule
+Chat (\texttt{chitchat}) & 6 of 6 & -- \\
+\midrule
+Update the profile (\texttt{update\_profile}) & 9 of 9 & -- \\
+\midrule
+Ask back (\texttt{ask\_followup}) & 0 of 3 & recommend (3) \\
+\midrule
+\textbf{Action and all flags correct} & \textbf{89 of 108 (82.4\%)} & \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026), based on the Planner measurement (\path{backend/scripts/measurement/planner_accuracy/results/q1/report.md}, Sonora repository). One of the 36 requests had no checked action, so the actions add up to 105 calls.}
+\end{table}
+
+The action only failed on the follow-up question, which had a single request: songs that the user knows by heart but has never heard. In all three runs, the Planner recommended instead of asking. The other errors came from the flags and were concentrated in a few requests, almost always repeated in the three runs. Table~\ref{tab:verif-marcacoes} shows these flags. For each flag, the table shows two counts: how many times it was on when it should be on and how many times it stayed off when it should be off.
+
+\clearpage
+\begin{table}[!t]
+\centering
+\small
+\caption{Planner flags with three or more errors, in calls with readable output.}
+\label{tab:verif-marcacoes}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{3.6cm}>{\raggedleft\arraybackslash}p{3.6cm}@{}}
+\toprule
+\textbf{Flag} & \textbf{Expected on: correct} & \textbf{Expected off: stayed off} \\
+\midrule
+Country (\texttt{countries}) & 6 of 6 & 89 of 98 \\
+\midrule
+Reference artist (\texttt{similar\_to\_artists}) & 6 of 6 & 92 of 98 \\
+\midrule
+More by the artist (\texttt{more\_by\_artist}) & 9 of 12 & 92 of 92 \\
+\midrule
+Artist to exclude (\texttt{exclude\_artists}) & 8 of 11 & 93 of 93 \\
+\midrule
+Requested genre (\texttt{genres\_wanted}) & 23 of 26 & 78 of 78 \\
+\midrule
+Genre to exclude (\texttt{exclude\_genres}) & 6 of 6 & 95 of 98 \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026), based on the Planner measurement (\path{backend/scripts/measurement/planner_accuracy/results/q1/report.md}, Sonora repository). The other flags were wrong at most once.}
+\end{table}
+
+The most frequent error was flagging Japan in nine calls whose request did not mention a country. The Planner copied the country from the test profile, which is centered on Japanese music.
+
+\subsection{Catalog verification (Q2)}\label{sec:verif-res-catalogo}
+
+The measurement verifies whether the tracks suggested by the LLM exist in real catalogs, since it is this verification that prevents the delivery of invented tracks. Because the pipeline already discards unresolved proposals, the measurable question is how many proposals the comparison rules resolve in real catalogs.
+
+Twenty fixed requests went through the complete flow three times, and each run delivers five tracks. Three of the 60 runs were discarded because Last.fm failed, leaving 57. The count is of how many proposals the verifier described in the previous chapter resolves in a catalog without violating the structural rules: no item malformed, blocked, repeated or equal to the reference of the request. The targets were every delivered track resolved and at least 70\% of proposals resolved. A sample of 100 delivered tracks was checked by hand, to see whether the recording found is the one proposed, with a target of 80\% correct.
+
+Table~\ref{tab:verif-catalogo} shows that the three checks met the target: all 285 delivered tracks were resolved in a catalog, 78.3\% of the proposals passed without violating the structural rules and 86 of the 100 tracks checked were the proposed recording.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Result of the Proposer measurement in the 57 valid runs.}
+\label{tab:verif-catalogo}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{3.6cm}>{\raggedleft\arraybackslash}p{1.8cm}@{}}
+\toprule
+\textbf{Check} & \textbf{Result} & \textbf{Target} \\
+\midrule
+Delivered tracks resolved in a catalog & 285 of 285 (100\%) & 100\% \\
+\midrule
+Proposals resolved without violating the structural rules & 1,274 of 1,628 (78.3\%) & 70\% \\
+\midrule
+Tracks checked by hand with the proposed recording & 86 of 100 (86\%) & 80\% \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026), based on the Proposer measurement (\path{backend/scripts/measurement/catalog_resolution/results/q2/}, files \path{report.md} and \path{hand_check.md}, Sonora repository).}
+\end{table}
+
+No proposal came malformed or blocked. Of those not resolved, only one was lost to a search error, and the others found no strict match in any catalog.
+
+In the manual check, the 14 errors were all the right song in another version, such as live, remix or acoustic, and none got the song or artist wrong. Most came from Deezer, because Spotify refused part of the searches due to too many requests during the measurement. In the runs without this refusal, 36 of 38 were correct.
+
+\subsection{Enrichment and profile (Q3)}\label{sec:verif-res-perfil}
+
+The question has two parts. The first verifies whether enrichment records the provenance of the metadata and exposes the gaps, as objective 2 requires. The second verifies whether metadata reduces wrong claims in the profile generated from a playlist, since the profile guides every recommendation.
+
+The first part is checked in the enrichment code. It records the source of seven fields (genres and tags of the track and the artist, country, year and instruments) in the log of each turn, described in the implementation. This log serves to audit the delivery, such as attributing a genre error to its source; and a field without a source stays empty, as seen earlier, which exposes the gaps.
+
+In the first playlist of the experiment described below, 69\% of the tracks received a genre, 57\% a tag and 62\% a country. Among little-known artists, genre coverage fell to 32\%, but tag coverage rose to 88\%.
+
+For the second part, an experiment compares three variants of the profile. The normal variant uses the production prompt, with the enriched tracks. The no-metadata variant receives only title, artist and album, and two sentences in the prompt ask for genres and instruments to come from the model's own knowledge. The naive variant also receives no metadata and uses a simple prompt, without the rules on evidence and against invention.
+
+The experiment used three playlists: the first, of Japanese rock and metal, with 99 tracks; the second, of Japanese shoegaze, with 50 tracks; and the third, of underground metal, with 60 tracks. The first was also divided by the artist's number of fans on Deezer into popular, intermediate and little known. Each combination ran three times.
+
+An LLM split each profile into simple claims, such as the genre or country of an artist. The country was checked in MusicBrainz when it was recorded there. The others went through a pre-judgment by LLMs with web search. Then, a manual review checked them without knowing which variant they came from, supported by automatic queries to the metadata databases. Each claim was classified as correct, partially correct, wrong or not verifiable, and those not verifiable were left out of the rates.
+
+Table~\ref{tab:verif-afirmacoes} shows the share of wrong claims of each variant in the three playlists. The naive variant was wrong more often than the normal one in all of them. The normal variant was wrong less often than the no-metadata one in two of them, but not in the shoegaze playlist. In all cases, there were few errors, from 1 to 29 per variant.
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Share of wrong claims among the verifiable ones, by profile variant and playlist.}
+\label{tab:verif-afirmacoes}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{3.2cm}>{\raggedleft\arraybackslash}p{3.2cm}>{\raggedleft\arraybackslash}p{3.2cm}@{}}
+\toprule
+\textbf{Variant} & \textbf{Japanese rock and metal} & \textbf{Japanese shoegaze} & \textbf{Underground metal} \\
+\midrule
+Normal & 14 of 496 (2.8\%) & 3 of 88 (3.4\%) & 1 of 85 (1.2\%) \\
+\midrule
+No metadata & 22 of 411 (5.4\%) & 1 of 78 (1.3\%) & 5 of 75 (6.7\%) \\
+\midrule
+Naive & 29 of 443 (6.5\%) & 20 of 159 (12.6\%) & 6 of 70 (8.6\%) \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026), based on the profile experiment of October 2026 (\path{backend/scripts/measurement/profile_ablation/results/}, folders \path{q3}, \path{q3b} and \path{q3c}, Sonora repository).}
+\end{table}
+
+For the first playlist, Table~\ref{tab:verif-recortes} separates the errors by the popularity of the artists. The largest difference appears in the intermediate ones. Without metadata, the model confused the genres of metal bands of medium popularity, calling some of them post-hardcore. For these artists, the model's memory is weaker, and the metadata corrects it.
+
+\begin{table}[!htb]
+\centering
+\small
+\caption{Share of wrong claims among the verifiable ones in the first playlist, by profile variant and part of the playlist.}
+\label{tab:verif-recortes}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{2.3cm}>{\raggedleft\arraybackslash}p{2.0cm}>{\raggedleft\arraybackslash}p{2.4cm}>{\raggedleft\arraybackslash}p{2.4cm}@{}}
+\toprule
+\textbf{Variant} & \textbf{Entire playlist} & \textbf{Popular} & \textbf{Intermediate} & \textbf{Little known} \\
+\midrule
+Normal & 4\% & 1\% & 5\% & 0\% \\
+\midrule
+No metadata & 6\% & 1\% & 11\% & 4\% \\
+\midrule
+Naive & 6\% & 4\% & 10\% & 5\% \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026), based on the profile experiment of October 2026 (\path{backend/scripts/measurement/profile_ablation/results/q3/report.md}, Sonora repository). The rates count the occurrences of wrong claims in the three runs; those not verifiable are left out.}
+\end{table}
+
+The errors of the normal variant often came from a wrong tag in the sources, copied into the profile. Tags are assigned by people, the listeners themselves, and some were wrong. In these cases, the variant followed the wrong tag, which explains five of its 14 error occurrences. For little-known artists, it got none of the 64 verifiable claims wrong but left 12 with no possible verification, most of them guesses derived from tags.
+
+The other two playlists show both sides of metadata. In the shoegaze one, the three errors of the normal variant were the same claim, post-hardcore for the entire playlist, carried over from the genre of a single artist. In the metal one, the no-metadata variant, without the country of each band, placed bands from Australia, Brazil and Colombia in a European scene.
+
+The rules of the production prompt also matter beyond the error rate. In the entire playlist, the naive variant cited, in the median of the runs, only 53\% of the artists with two or more tracks, against all of them in the other two variants.
+
+\subsection{Evaluation with users (Q4)}\label{sec:verif-res-usuarios}
+
+The question verifies whether people find the system useful and easy to use, something the bench measurements cannot reach.
+
+A questionnaire, answered before any use, measures expectations about the idea of the system, after a description that was the same for everyone. Eight statements on a five-point Likert scale cover control, value of the explanations, transparency and intention to use. The questionnaire also asks about listening habits and willingness to pay and has two open questions. According to the plan recorded before data collection, each statement is described by the median and the mode of the responses. The target was about 50 responses, by convenience.
+
+\textbf{Evaluation questionnaire.} From September 8 to October 28, 2026, the questionnaire received 40 responses, below the target. Of the respondents, 29 use streaming every day. About the recommendations of current apps, 16 said that they usually match their taste and 11, that they rarely do. Six of the eight free-text answers to this question complained about repetition.
+
+Table~\ref{tab:verif-formulario} summarizes each statement, grouped by the aspect it measures, such as control or transparency, on the scale from 1 (strongly disagree) to 5 (strongly agree). Agreement is the share of respondents who chose 4 or 5, that is, agree or strongly agree.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Responses to the statements of the evaluation questionnaire, by aspect, with 40 responses.}
+\label{tab:verif-formulario}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{1.1cm}>{\raggedleft\arraybackslash}p{1.6cm}>{\raggedleft\arraybackslash}p{1.1cm}>{\raggedleft\arraybackslash}p{2.6cm}@{}}
+\toprule
+\textbf{Aspect} & \textbf{Statement} & \textbf{Mean} & \textbf{Median} & \textbf{Mode} & \textbf{Agreement} \\
+\midrule
+\textbf{Control} & Describing in my own words what I want to hear & 3.9 & 4 & 5 & 68\% \\
+\cmidrule[0.25pt](l){2-6}
+ & Describing what I do not want to hear & 4.5 & 5 & 5 & 88\% \\
+\cmidrule[0.25pt](l){2-6}
+ & Editing the music profile & 4.3 & 5 & 5 & 80\% \\
+\midrule
+\textbf{Value of the explanations} & Knowing why the song was recommended helps me decide & 4.1 & 4.5 & 5 & 80\% \\
+\cmidrule[0.25pt](l){2-6}
+ & The explanation helps me give clearer feedback & 4.1 & 4.5 & 5 & 70\% \\
+\midrule
+\textbf{Transparency} & Understanding which preferences had an influence & 4.0 & 4 & 5 & 70\% \\
+\cmidrule[0.25pt](l){2-6}
+ & Seeing the music profile as text & 4.3 & 5 & 5 & 78\% \\
+\midrule
+\textbf{Intention to use} & Trying the app to discover music & 4.3 & 5 & 5 & 78\% \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026), based on the responses received up to October 28, 2026.}
+\end{table}
+
+Agreement was highest for describing what one does not want to hear, with 88\%, followed by editing the profile and knowing why the song was recommended, with 80\% each. It was lowest for describing in one's own words what one wants to hear, with 68\%. Just above, with 70\% each, were using the explanation when giving feedback and understanding which preferences had an influence.
+
+On willingness to pay, 24 of the 40 respondents chose some price range, none above R\$~20, and 9 would not pay.
+
+In the open questions, the most cited deciding factor was quality and ease of use, with seven mentions, followed by the discovery of little-known music, with six. Next came integration with the player and the catalog, with five, price, with three, and privacy, with one. The most frequent suggestions, with four mentions each, were generating playlists that can be saved and player features, such as a queue and offline listening. Playback features are outside the scope of Sonora, which recommends and plays only previews.
+
+\textbf{Usability test.} Five participants used the app freely for a few days, without a task script. They were people close to the author who listen to a lot of music, chosen by convenience, and they gave verbal consent. On Android, the app was installed from a file sent directly; on iOS, through TestFlight, Apple's test distribution. In both cases, it used the backend hosted in the cloud.
+
+From October 16 to 26, 2026, the participants answered an online questionnaire. It contains the Portuguese version of the ten SUS items~\cite{BROOKE96}, six extra statements on a five-point Likert scale and two open questions. No minimum score was set before data collection. For this reason, the group's score is compared with the reference mean of 68, widely used in the literature~\cite{SAURO11}.
+
+The participants' SUS scores were 90.0, 97.5, 85.0, 87.5 and 95.0. The group mean was 91.0, and the median, 90.0. Even the lowest score, 85.0, was well above the reference of 68.
+
+Table~\ref{tab:verif-sus-extras} shows the mean of the extra statements, on the same scale from 1 to 5 as the evaluation questionnaire. The explanations showed why each song was recommended but helped little in deciding whether it was worth listening to. The profile described the participants' taste well, and willingness to keep using Sonora was 4.4.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Mean of the extra statements in the usability test, with five responses.}
+\label{tab:verif-sus-extras}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{1.6cm}@{}}
+\toprule
+\textbf{Statement} & \textbf{Mean} \\
+\midrule
+The explanations helped me decide whether I wanted to listen & 3.0 \\
+\midrule
+From the explanations, I understood why the songs were recommended & 4.8 \\
+\midrule
+The recommended songs matched what I asked for & 4.4 \\
+\midrule
+The profile described my music taste well & 4.8 \\
+\midrule
+I was able to change my profile the way I wanted & 4.4 \\
+\midrule
+I would keep using Sonora to discover new music & 4.4 \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026), based on the responses received from October 16 to October 26, 2026.}
+\end{table}
+
+In the open questions, the participants highlighted updating the profile through the conversation and being able to see the generated profile. They also mentioned the like and dislike buttons in the library. According to them, the conversation history and the library allowed them to get back to the songs they liked. The only complaint was having to open each song separately, with the suggestion of gathering the recommended ones in a playlist.
+
+\subsection{Popularity of the delivered tracks (Q5)}\label{sec:verif-res-popularidade}
+
+The measurement verifies whether Sonora delivers less popular artists than an LLM used alone. It tests the design intention of mitigating popularity bias.
+
+The 20 Proposer requests were answered in three ways. The first is Sonora itself, in the 57 runs. The second is the \texttt{gemini-3.8-flash} API used alone, without verification, once per Sonora run, with the same request, the same profile and the same number of tracks. The third is the same model in Google Antigravity, an agent environment that can consult the web, once per request.
+
+The popularity of each track comes from its artist's number of listeners on Last.fm. This number becomes a percentile, the position from 0 to 100 of the artist in a fixed sample of one thousand MusicBrainz artists, from various genres. Each side is summarized by the median of the percentiles and by the share of tracks among the 10\% most popular in the sample. The lower these values, the less popular the artists delivered.
+
+Table~\ref{tab:verif-popularidade} summarizes the measurement. In the three runs combined, Sonora's median was below the API's median, but Sonora had more tracks among the 10\% most popular. The medians of each run overlap: from 41.2 to 46.0 for Sonora and from 41.2 to 46.6 for the API. In the first run, Antigravity was at the same level as the other two sides. Of its 100 tracks, however, 10 were invented.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Popularity of the artists delivered by Sonora, by the \texttt{gemini-3.8-flash} API used alone and by Antigravity.}
+\label{tab:verif-popularidade}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X>{\raggedleft\arraybackslash}p{1.8cm}>{\raggedleft\arraybackslash}p{2.2cm}>{\raggedleft\arraybackslash}p{2.2cm}@{}}
+\toprule
+\textbf{Measure} & \textbf{Sonora} & \textbf{API alone} & \textbf{Antigravity} \\
+\midrule
+Median percentile, three runs & 41.2 & 44.4 & -- \\
+\midrule
+Tracks among the 10\% most popular, three runs & 4.6\% & 2.5\% & -- \\
+\midrule
+Median percentile, first run & 41.2 & 42.0 & 41.2 \\
+\midrule
+Tracks among the 10\% most popular, first run & 4.0\% & 3.0\% & 2.0\% \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026), based on the popularity measurement (\path{backend/scripts/measurement/popularity_baseline/results/q5/}, files \path{report.md} and \path{web_report.md}, Sonora repository). Antigravity was queried only once. The lower the value, the less popular the artists.}
+\end{table}
+
+The difference between requests was much larger than the difference between sides. In the first run, the difference between Antigravity and Sonora varied with the request: from 33 percentile points less to 23 points more. The three sides were below the median of the reference, because the test profile itself points to niche artists, Japanese and metal. With this sample, no ordering between the sides holds up.
+
+\section{Discussion}\label{sec:verif-discussao}
+
+Table~\ref{tab:verif-vereditos} summarizes the conclusion of each hypothesis. After it, the meaning of the results for the objectives of the system is interpreted.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\caption{Conclusion of each verification hypothesis.}
+\label{tab:verif-vereditos}
+\vspace{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.5cm}>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Q} & \textbf{Hypothesis} & \textbf{Conclusion} & \textbf{Reason} \\
+\midrule
+Q1 & the Planner gets the action and flags right & Confirmed, with a reservation & 89 of 108 calls (82.4\%) correct, above the target of 80\%; the follow-up question failed in the three runs, and the country of the profile carried over to requests without a country \\
+\midrule
+Q2 & the delivered tracks exist in real catalogs & Confirmed & all 285 delivered tracks resolved in a catalog; 78.3\% of proposals resolved, above the target of 70\%; 86 of 100 matches correct, above the target of 80\%, with errors only of version \\
+\midrule
+Q3 & provenance is recorded, and metadata reduces errors in the profile & Partially confirmed & provenance of seven fields recorded and gaps exposed; in the first playlist, 2.8\% of claims wrong with metadata, against 5.4\% and 6.5\% without it; fewer errors than the naive variant in the three playlists, but not than the no-metadata one in the shoegaze playlist \\
+\midrule
+Q4 & users rate the system well and are willing to use it & Confirmed & favorable questionnaire, with mode 5 on all items, about the idea, before use; mean SUS score of 91.0 in the usability test, with 5 participants \\
+\midrule
+Q5 & Sonora delivers less popular artists than the LLM alone & Not confirmed & in the three runs, median percentile of 41.2 for Sonora and 44.4 for the Gemini API used alone, but 4.6\% of Sonora's tracks among the 10\% most popular, against 2.5\%; in the first run, 41.2 for Sonora, 42.0 for the API and 41.2 for Antigravity; no clear difference between the sides \\
+\bottomrule
+\end{tabularx}
+\fonte{prepared by the author (2026), based on the results of this chapter.}
+\end{table}
+
+In question Q1, the Planner reads clear requests well, and the errors appear when the request conflicts with the profile or with itself. In these cases, the recorded taste outweighs the message: the country of the profile enters the request, and an avoided genre becomes an exclusion. This goes against the rule that the profile never generates a flag on its own. In addition, the Planner prefers recommending to asking. Thus, objective 1 is met for common requests, and the separation between request and profile is the point to reinforce.
+
+In question Q2, the central guarantee of the design held: no track reaches the user without having been found in a catalog. If part of the discarded proposals is invented, this form of hallucination~\cite{EPUREMUSIC25} is blocked before delivery, and Antigravity shows that the risk exists when the LLM answers alone. The cost is higher in niche music: since it is poorly documented, fewer proposed tracks are found, and this is precisely the repertoire the system wants to reach.
+
+In question Q3, most of the gain came from the rules of the production prompt, not from the metadata. Metadata helps where the model's memory is weak, as with bands of medium popularity, but it also carries the errors of the sources into the profile. Since tags are assigned by listeners, some are wrong. For this reason, the quality of the profile depends on the quality of the tags.
+
+In question Q4, the questionnaire and the test complement each other. The questionnaire judged a description, without use of Sonora, and had the lowest agreement on the free-text request. In the test, with the app, the participants rated the songs as matching the request (mean 4.4), and the mean SUS score of 91.0 was well above the reference of 68. The explanations, however, fell short of expectations. In the questionnaire, the statement that knowing why the song was recommended helps in deciding had a mean of 4.1. In the test, with another group and the app in use, the statement that the explanations helped in deciding had a mean of 3.0. Thus, the hypothesis is confirmed, with the reservation of only five participants.
+
+In question Q5, catalog verification did not change the popularity of the tracks. As seen earlier, the pipeline chooses among what the Proposer suggests and has no popularity term in the ranking, so it inherits the popularity of the LLM. Guaranteeing that the track exists is not enough to diversify. Mitigating the bias would require an explicit mechanism, and this mitigation remains a design intention with no measured effect.
+
+\section{Limitations of the Experiments}\label{sec:verif-limitacoes}
+
+The experiments in this chapter have limits that restrict the scope of the conclusions in the next chapter. They can be summarized in five points.
+
+\textbf{Sample size.} The Planner, Proposer and popularity measurements used a single real test profile, centered on Japanese music and metal. The results show how the system behaves with this profile and do not extend to other tastes, other languages or users without a profile. The cases were also few: 36 requests for the Planner, 20 for the Proposer and popularity and three playlists in the profile experiment. Each case ran three times, and Antigravity, once.
+
+\textbf{Models measured.} The results are valid only for the LLMs used in the measurements: \texttt{gemini-2.5-flash-lite} for the Planner and \texttt{gemini-3.8-flash} for the Proposer, profile generation and the comparison with the LLM used alone. Another model, or a new version of the same one, may give another result. In addition, an LLM does not always answer the same way, and the same combination may change in a new run.
+
+\textbf{LLM parameters.} The LLM generation parameters stayed fixed in all measurements. One example is temperature, which regulates how much the response varies from one call to another. These values were chosen without systematic comparison, and no measurement varied them. Their effect on the quality of the responses and on the variation between runs is not known.
+
+\clearpage
+\textbf{Manual judgments.} In the profile experiment, LLMs made a pre-judgment of the claims, with web search for doubtful claims, and a manual review followed. The division into claims varies from one profile to another, and the boundary between a partially correct genre and a wrong one depends on judgment. The check of the 100 Proposer tracks was also manual.
+
+\textbf{Evaluation with users.} The SUS score rests on only five responses. The participants are people close to the author who listen to a lot of music, which tends to favor the evaluation. Use was free, without tasks, and no minimum score was set before data collection. The questionnaire, in turn, had 40 responses, below the target, and evaluated a description, not the app.
+
+With these limits, the results describe Sonora in the configuration measured and with the group evaluated, without proving that the same behavior is repeated in any use.

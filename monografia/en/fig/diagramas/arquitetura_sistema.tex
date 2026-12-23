@@ -1,0 +1,69 @@
+% Component architecture of Sonora: client, backend (with SQLite database) and external services.
+\begin{tikzpicture}[
+  every node/.style={font=\small, anchor=north west, execute at begin node={\hyphenpenalty=10000 }},
+  titulo/.style={font=\small\bfseries, text width=, inner sep=1pt},
+  rotulo/.style={font=\scriptsize, text width=, inner sep=1pt},
+  dupla/.style={seta, {Latex[length=2mm]}-{Latex[length=2mm]}}
+]
+  \node[es, text width=9.6cm] (app) at (2.8,0) {\textbf{Client: mobile app (Flutter, Android and iOS)}\\[1.5pt]
+    {\scriptsize onboarding, profile review, chat, library, profile and settings screens\par}};
+
+  \node[etapa, text width=15.14cm] (api) at (0,-2.9) {\textbf{API layer (REST)}\\[1.5pt]
+    {\scriptsize authentication \textbullet{} profile \textbullet{} recommendations \textbullet{} feedback \textbullet{} library \textbullet{} conversations\par}};
+
+  \node[etapa, text width=4.94cm, minimum height=25mm] (perf) at (0,-5.3) {\textbf{Profile and memory services}\\[3pt]
+    {\scriptsize profile generation (asynchronous job)\\ profile update proposals\\ memory: already seen tracks, feedback and conversation history\par}};
+  \node[etapa, text width=9.44cm, minimum height=25mm] (rec) at (5.7,-5.3) {\textbf{Recommendation services}\\[3pt]
+    {\scriptsize Planner $\rightarrow$ Constraint Builder $\rightarrow$ Proposer $\rightarrow$\\
+     catalog verification $\rightarrow$ filter of already seen tracks $\rightarrow$\\
+     enrichment $\rightarrow$ filters $\rightarrow$ ranking $\rightarrow$\\
+     Writer $\rightarrow$ Output validation\par}};
+
+  \node[llm, text width=4.7cm, minimum height=26mm] (llm) at (2.1,-9.0) {\textbf{LLM layer}\\[1.5pt]
+    {\scriptsize one role per call: Planner, Proposer, Writer and profile; provider independent, with optional fallback\par}};
+  \node[etapa, text width=3.4cm, minimum height=26mm] (cat) at (7.5,-9.0) {\textbf{Catalog and metadata layer}\\[1.5pt]
+    {\scriptsize track search and verification; metadata enrichment\par}};
+  \node[dados, text width=2.8cm, minimum height=26mm] (fila) at (11.6,-9.0) {\textbf{Asynchronous persistence}\\[1.5pt]
+    {\scriptsize outbox queue and process that writes in the background\par}};
+
+  \node[dados, text width=4.87cm, minimum height=15mm] (db) at (10.0,-12.1) {\textbf{SQLite database}\\[1.5pt]
+    {\scriptsize profile, conversations, recommendations, feedback, metadata cache and queues\par}};
+
+  \node[externo, rectangle split, rectangle split parts=2, text width=8.1cm, inner ysep=2.5mm]
+    (fontes) at (7.2,-15.4) {\textbf{Catalogs}\\[1.5pt]
+    {\scriptsize Deezer, iTunes, YouTube Music, Spotify\par}
+    \nodepart{two}\textbf{Metadata sources}\\[1.5pt]
+    {\scriptsize MusicBrainz (local PostgreSQL database, in Docker), Last.fm, Deezer, Discogs, iTunes\par}};
+  \node[externo, text width=2.6cm, minimum height=26mm] (deepl) at (0,-15.4) {\textbf{DeepL}\\[1.5pt]
+    {\scriptsize translation of the profile text\par}};
+  \node[externo, text width=3.4cm, minimum height=26mm] (prov) at (3.2,-15.4) {\textbf{LLM providers}\\[1.5pt]
+    {\scriptsize external APIs\par}};
+
+  \begin{scope}[on background layer]
+    \node[grupo, inner sep=2mm, fit=(perf)(rec), anchor=center] (serv) {};
+    \draw[grupo] ([shift={(-3.5mm,8mm)}]api.north west) rectangle ([shift={(3.5mm,-4mm)}]api.east |- db.south);
+    \draw[grupo] ([shift={(-2mm,2mm)}]deepl.north west) rectangle ([shift={(2mm,-7mm)}]fontes.east |- deepl.south);
+  \end{scope}
+
+  \node[titulo, anchor=south west] at ([shift={(-1.5mm,2mm)}]api.north west) {Backend (FastAPI, Python)};
+  \node[titulo] at ([shift={(0mm,-1.5mm)}]deepl.south west) {External services};
+
+  \draw[dupla] (app.south) -- (app.south |- api.north)
+    node[rotulo, pos=0.3, right=1.5mm, anchor=west] {HTTP/JSON};
+  \draw[seta] (api.south) -- (api.south |- serv.north);
+
+  \draw[seta] (3.6,0 |- perf.south) -- (3.6,0 |- llm.north);
+  \draw[seta] (6.5,0 |- rec.south) -- (6.5,0 |- llm.north);
+  \draw[seta] (cat.north |- rec.south) -- (cat.north);
+  % Label under the line: above it, the dashed services box crosses the text.
+  \draw[seta] (4.7,0 |- perf.south) |- (8.1,-8.6) -- (8.1,0 |- cat.north);
+  \node[rotulo, anchor=north west] at (4.8,-8.63) {import};
+  \draw[seta] (fila.north |- rec.south) -- (fila.north);
+
+  % Long arrows to the external services: they cross the backend border.
+  \draw[seta] (0.9,0 |- perf.south) -- (0.9,0 |- deepl.north);
+  \draw[seta] (llm.south) -- (llm.south |- prov.north);
+  \draw[seta] (cat.south) -- (cat.south |- fontes.north);
+  \draw[seta] (fila.south) -- (fila.south |- db.north);
+  \draw[dupla] (14.8,0 |- serv.south) -- (14.8,0 |- db.north);
+\end{tikzpicture}
